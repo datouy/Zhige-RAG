@@ -1,0 +1,72 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: chineseragkb-connector-sync
+  namespace: chineseragkb
+  labels:
+    app: chineseragkb
+    component: connector-sync
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: chineseragkb
+            component: connector-sync
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+          containers:
+            - name: sync
+              image: chineseragkb/api:0.3.0
+              imagePullPolicy: Always
+              command: ["python", "scripts/sync_connectors.py", "--all"]
+              env:
+                - name: DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: chineseragkb-secrets
+                      key: DATABASE_URL
+                - name: REDIS_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: chineseragkb-secrets
+                      key: REDIS_URL
+                      optional: true
+                - name: ZHIGE_SECRETS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: chineseragkb-secrets
+                      key: ZHIGE_SECRETS_KEY
+                      optional: true
+              envFrom:
+                - configMapRef:
+                    name: chineseragkb-config
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 512Mi
+                limits:
+                  cpu: "2"
+                  memory: 4Gi
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: chineseragkb-data
+            - name: tmp
+              emptyDir: {}

@@ -46,10 +46,11 @@
 | **d1 决策层** | 可选：用决策原语（`noul`/`choice`/`score`）增强**重排 / 意图路由 / Agent 工具调度 / 答案校验 / 检索充分性 / 差评分流 / 入库质检**七处；支持原生 d1-3B 或用现有本地模型模拟 |
 | **扫描件 OCR** | 图片型 PDF（扫描件 / 拍照件 / 传真件）自动补 OCR，**混合型 PDF 逐页补齐** |
 | **网页导入** | 粘贴 URL 直接入库，自动提取正文并剥离导航/页脚噪声；内置 SSRF 防护 |
+| **增量数据源** | GitHub / S3 兼容存储 / 飞书 Wiki / Confluence，加密保存凭据、按游标只重嵌变更内容 |
 | **多知识库** | 按主题分库（人事制度 / 产品手册 / 客户合同），各自独立向量库，互不串数据 |
 | **会话管理** | 会话列表 / 自动标题 / 历史回看 / 重命名 / 删除，问答持久化 |
 | **知识图谱** | 可选 GraphRAG，支持 SQLite / Neo4j 双后端，含 Cypher 注入防护 |
-| **引文可验证** | 答案标注来源片段，并校验引用覆盖率与接地性 |
+| **引文可验证** | 答案标注来源片段，并校验引用覆盖率；PDF 引用展示页码、版面坐标和高亮页面预览 |
 | **证据卡** | 每次回答展示可信状态、句子引用率、来源数、检索 / 首字 / 总耗时；拒答可直接补资料 |
 | **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话 |
 | **质量闭环** | 差评分类与纠错、自动知识缺口、处理指派、审计和评估回归入口 |
@@ -59,7 +60,7 @@
 | **Agent** | 内置 ReAct 多步推理与工具调用 |
 | **多模型后端** | `local` / `ollama` / `openai`，LLM 与 Embedding 各自独立配置 |
 | **双界面** | Web 前端（`ui/web`）+ Streamlit 控制台（`ui/`），共用同一套 REST API |
-| **生产配套** | 限流、审计日志、Prometheus 指标、健康/就绪探针与 k8s 清单 |
+| **单节点生产配套** | 限流、审计日志、Prometheus 指标、健康/就绪探针与 k8s 清单 |
 
 ---
 
@@ -125,7 +126,7 @@ python -m venv .venv
 source .venv/bin/activate
 
 # 一次装齐：服务 + 文档解析（PDF/Word/Excel/PPT/MD/TXT）+ 扫描件 OCR，不含 torch
-pip install -r requirements.txt
+pip install -r requirements.lock.txt
 ```
 
 > 不确定缺什么就跑 python scripts/doctor.py，它会逐项告诉你。
@@ -286,6 +287,40 @@ ZHIGE_AUTH_MODE=team
 > 优先级：**环境变量 > 界面设置 > config.yaml**。
 > 若某项已被环境变量指定，保存时界面会明确提醒你（避免"点了保存却没生效"的困惑）。
 
+### 增量数据源
+
+左下角 **模型设置 → 增量数据源** 可以配置 GitHub、S3/MinIO、飞书 Wiki 和
+Confluence。连接器会保存上一次扫描状态，只重新解析和嵌入发生变化或新增的文档；
+远程删除的资料也会同步删除对应分块。凭据整体使用 Fernet 加密保存，接口仅返回
+脱敏后的 `***`。
+
+常用配置示例：
+
+```json
+{"repo":"owner/repository","branch":"main","path":"docs","max_files":50}
+```
+
+```json
+{"bucket":"knowledge","prefix":"policies/","endpoint_url":"https://minio.example.com","region":"us-east-1","max_files":100}
+```
+
+```json
+{"app_id":"cli_xxx","app_secret":"...","space_id":"wikcn_xxx","max_documents":100}
+```
+
+```json
+{"base_url":"https://example.atlassian.net/wiki","space":"DOCS","username":"me@example.com","api_token":"...","max_pages":100}
+```
+
+自动同步可交给任意调度器调用：
+
+```bash
+python scripts/sync_connectors.py --all
+python scripts/sync_connectors.py --id <connector-id> --force
+```
+
+Kubernetes 提供 `k8s/connector-sync-cronjob.yaml`，默认每小时执行一次。
+
 ---
 
 ## d1 决策层（可选加速与增强）
@@ -338,7 +373,7 @@ data_quality:
 
 ## 可选能力安装
 
-默认 requirements.txt 已覆盖开箱即用能力（服务、文档解析、扫描件 OCR）。以下能力默认不装，需要时再单独安装：
+默认 `requirements.lock.txt` 已覆盖开箱即用能力（服务、文档解析、扫描件 OCR）。以下能力默认不装，需要时再单独安装：
 
 - 本地生成式大模型（llm.backend: local，完全离线）：pip install "torch>=2.0,<2.5" "transformers>=4.40,<4.46" sentence-transformers；NVIDIA 4bit 量化再加 pip install bitsandbytes。
 - 重排模型（reranker.backend: bge）：pip install FlagEmbedding。
@@ -418,18 +453,32 @@ curl http://127.0.0.1:8000/api/ready         # DB + Chroma 就绪
 
 ### 检索与回答评估
 
-默认评估集覆盖 easy / medium / hard、多事实、比较、错误前提和无答案题：
+固定评估流程会先在隔离工作区创建专用评测库。来源文件缺失、集合选错或数据
+与评估集漂移时直接失败，不再产生“0 指标但流水线通过”的结果：
 
 ```bash
+# 创建固定语料库
+python scripts/seed_eval_corpus.py
+
 # 检索指标：Recall、HitRate、NDCG、MRR、证据覆盖率
-python scripts/evaluate.py --retrieval-only --no-archive
+python scripts/evaluate.py \
+  --dataset data/eval/enterprise_readiness_v1.jsonl \
+  --retrieval-only \
+  --kb-name "可信问答示例（评测）" \
+  --min-source-coverage 1 \
+  --fail-on-source-mismatch \
+  --no-archive
 
 # 完整链路：同时调用当前回答后端并校验拒答与引用
-python scripts/evaluate.py --no-archive
+python scripts/evaluate.py \
+  --dataset data/eval/enterprise_readiness_v1.jsonl \
+  --kb-name "可信问答示例（评测）" \
+  --fail-on-source-mismatch \
+  --no-archive
 ```
 
 门禁会检查可回答样本数、hard 样本数、拒答样本数、检索覆盖率、可验证率和
-应答题误拒率。当前 22 条样例集只服务于仓库内示例知识库；更换语料后应重新
+应答题误拒率。CI 固定使用 42 条 `enterprise_readiness_v1` 样例集；更换语料后应重新
 标注，而不是直接沿用旧结论。
 
 ### 真实 HTTP 压测
@@ -468,6 +517,16 @@ compose 默认配置为 `LLM_BACKEND=extractive` + `EMBEDDING_BACKEND=onnx`，
 
 Kubernetes 清单见 `k8s/`。
 
+### 生产边界
+
+当前正式支持的是**单节点生产**。Chroma 向量库、知识图谱和部分运行状态仍是
+本地单写存储，因此 Kubernetes 使用 `Recreate` 更新策略并固定单副本；发布时会
+有短暂中断，不支持多副本滚动升级或横向扩容。`/api/health` 会明确返回
+`deployment.ha_supported=false`，避免监控系统误判为高可用部署。
+
+代码保留了 pgvector 适配层，但集中式图谱、跨节点任务锁和 pgvector 端到端回归
+尚未形成正式发布路径，不能仅切换一个配置项就宣称可多副本运行。
+
 ---
 
 ## 项目结构
@@ -481,6 +540,7 @@ Zhige-RAG/
 ├── src/                     领域层
 │   ├── rag_pipeline.py      检索 → 重排 → 组装上下文 → 生成 → 校验
 │   ├── decision_provider.py d1 决策原语（noul/choice/score）抽象与后端
+│   ├── connectors/           GitHub / S3 / Feishu / Confluence 增量同步
 │   ├── reranker.py          重排（bge 交叉编码 / d1 决策打分）
 │   ├── feedback_router.py   差评自动分流（choice 原语 → 处理环节）
 │   ├── ingest_guard.py      入库质检 / 合规门禁（score + noul 原语）
@@ -499,13 +559,17 @@ Zhige-RAG/
 │   ├── doctor.py            环境自检 ← 出问题先跑这个
 │   ├── ingest.py            文档入库
 │   ├── evaluate.py          效果评估
+│   ├── seed_eval_corpus.py  固定评测语料
+│   ├── sync_connectors.py   外部增量数据源同步
 │   └── preload_llm.py       模型预下载
 ├── ui/                      界面
 │   ├── web/                 Web 前端（由 FastAPI 挂载在 /）
 │   └── app.py               Streamlit 控制台
 ├── config/config.yaml       主配置
 ├── data/                    知识库、向量库、上传文件
-├── requirements.txt         开箱即用依赖（服务 + 文档解析 + OCR）
+├── requirements.txt         直接依赖声明
+├── requirements.lock.txt    锁定的运行依赖（含哈希）
+├── requirements-dev.txt     CI 与开发工具依赖
 └── tests/                   测试
 ```
 
@@ -532,8 +596,8 @@ Zhige-RAG/
 效果显著优于小参数量本地推理。
 
 **Q：上传 PDF 没反应**
-上传 PDF / Word / Excel / PPT 的解析、扫描件 OCR 都已包含在 requirements.txt 里。
-若 PDF 仍是扫描件提取不出文本，说明依赖没装全，pip install -r requirements.txt
+上传 PDF / Word / Excel / PPT 的解析、扫描件 OCR 都已包含在锁定依赖里。
+若 PDF 仍是扫描件提取不出文本，说明依赖没装全，pip install -r requirements.lock.txt
 后重新入库（OCR 只在入库时补文本，不会回头处理已入库的旧文件）。
 
 **Q：切换了 Embedding 模型后检索结果不对**
@@ -545,10 +609,15 @@ Zhige-RAG/
 
 ## 已知限制
 
-- **扫描件依赖 OCR**：图片型 PDF 的文本提取需要 OCR（已包含在 requirements.txt 中）。
+- **扫描件依赖 OCR**：图片型 PDF 的文本提取需要 OCR（已包含在锁定依赖中）。
 - **网页导入只覆盖静态 HTML**：纯前端渲染（SPA）的页面抓不到正文。
-- **向量库仅 ChromaDB**：单机 / 中小规模够用，未接入 pgvector、Milvus 等。
-  索引检查、备份、隔离与恢复见 [docs/OPERATIONS.md](docs/OPERATIONS.md)。
+- **连接器按轮询同步**：当前不接收 GitHub/Feishu/Confluence Webhook，适合由
+  界面手动触发，或通过 `scripts/sync_connectors.py` 与 CronJob 定时运行。
+- **连接器凭据不随备份导出**：恢复工作区时需要保持同一个 `ZHIGE_SECRETS_KEY`
+  或密钥文件，否则需重新填写外部数据源凭据。
+- **正式支持的向量后端是 ChromaDB**：适合单节点 / 中小规模。代码包含 pgvector
+  适配层，但尚未纳入正式高可用发布路径；多副本部署需要同时迁移向量库、图谱、
+  任务锁与共享缓存。
 - **工作区恢复需要重启**：恢复包先校验并隔离暂存，下一次启动、数据库初始化前
   才应用；应用前会自动再生成当前数据备份。
 - **MCP 仍运行在本机**：审批解决“谁能启用”的问题，不提供跨机器沙箱隔离。
@@ -565,16 +634,18 @@ Zhige-RAG/
 
 ## 最近更新
 
-- 2026-11-23：新增首次体验示例库、证据卡、质量治理、团队角色、MCP 审批、
-  Agent 模板、文档生命周期与安全备份恢复。
+- 2026-11-29：评测语料固定并加入来源缺失硬门禁；依赖锁和覆盖率门禁上线；
+  PDF 表格/版面坐标与原文预览；复杂问题规则拆解；接入 GitHub、S3、飞书和
+  Confluence 增量数据源；核心路由与检索策略完成模块拆分。
 - 2026-11-25：健康检查按真实后端展示；评估门禁加入无答案题与数据集审计；
   对比题保留第二来源，拒答结果隐藏来源；入库任务稳定排序；压测区分限流与故障。
+- 2026-11-23：新增首次体验示例库、证据卡、质量治理、团队角色、MCP 审批、
+  Agent 模板、文档生命周期与安全备份恢复。
 
 ## 开发
 
 ```bash
-pip install -r requirements.txt
-pip install ruff
+pip install -r requirements-dev.txt
 
 ruff check src/ api/ scripts/ ui/                # 代码检查
 python -m compileall -q src api scripts ui       # 语法闸门

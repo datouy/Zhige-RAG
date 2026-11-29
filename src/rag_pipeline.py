@@ -36,12 +36,20 @@ from .llm import LocalLLM
 from .http_client import RemoteServiceError
 from .llm_concurrency import LLMConcurrencyLimitError, LLMConcurrencyTimeoutError
 from .memory import ContextAssembler, rewrite_query_for_retrieval
+from .pdf_layout import parse_bbox
 from .prompt_template import PromptTemplate
 from .query_router import (
     SECURITY_REFUSAL_ANSWER,
     classify_query,
     is_aggregate_query,
     is_security_boundary_query,
+)
+from .query_expansion import rule_based_query_variants
+from .retrieval_utils import (
+    allocate_context_budget,
+    order_hits_by_position,
+    preserve_source_diversity,
+    rrf_fuse_hits,
 )
 from .reranker import BgeReranker
 from .utils import Timer, get_logger, load_config, merge_dict
@@ -144,15 +152,6 @@ _QUERY_FILLER_PREFIX_RE = re.compile(
     r"告诉我"
     r")[:：,，。\s]*"
 )
-
-# 对比/多实体问题即使重排器只留下一个来源，也保留一个初检阶段强相关的
-# 其他来源。交叉编码器对长比较句可能给出极低分，但混合检索名次仍然可靠。
-_CROSS_SOURCE_QUERY_RE = re.compile(
-    r"一致|相同|不同|区别|差异|对比|比较|分别|各自|两者|双方|"
-    r"与.{0,30}是否|和.{0,30}是否"
-)
-_SOURCE_DIVERSITY_MIN_RAW_RATIO = 0.85
-
 
 def _strip_breadcrumb(text: str) -> str:
     """Remove a leading breadcrumb such as 【章节路径】 from display text."""
@@ -383,12 +382,34 @@ class RAGPipeline:
         """用 d1 ``noul`` 原语判定"检索到的片段是否足以回答"。
 
         返回三态：``True`` 充分 / ``False`` 明显不充分 / ``None`` 不判断。
-        仅在 ``decision.retrieval_sufficiency.enabled`` 打开且 provider 可用时
-        才做判断，其余情况一律返回 ``None``（调用方保持原行为）。
+        比较/枚举类问题先做零 LLM 的子查询覆盖检查；更细的三态判断仅在
+        ``decision.retrieval_sufficiency.enabled`` 打开且 provider 可用时执行。
 
         保守性：阈值 ``min_probability`` 取得较低——只有当决策模型相当确信"这些
         片段答不了"时才走拒答，避免误伤边界查询。
         """
+        retrieval_cfg = self.config.get("retrieval", {}) or {}
+        variants = (
+            rule_based_query_variants(question, max_variants=5)
+            if retrieval_cfg.get("complex_query_expansion", True)
+            else []
+        )
+        if len(variants) > 1 and hits:
+            contexts = [{"content": str(hit.text or "")} for hit in hits]
+            supported = 0
+            for variant in variants[1:]:
+                evidence = assess_extractive_evidence(
+                    variant, contexts, candidate_limit=1
+                )
+                if evidence.best_term_hits > 0:
+                    supported += 1
+            if supported == 0:
+                logger.info(
+                    "复杂问题子查询均未在候选片段中找到依据，按检索不足处理：%s",
+                    (question or "")[:40],
+                )
+                return False
+
         dcfg = (self.config.get("decision", {}) or {}).get("retrieval_sufficiency", {}) or {}
         if not dcfg.get("enabled") or not hits:
             return None
@@ -884,6 +905,14 @@ class RAGPipeline:
             variant = f"{query} 具体模型名称 参数量 量化方式 Embedding Reranker"
             if variant not in variants:
                 variants.append(variant)
+        if retrieval_cfg.get("complex_query_expansion", True):
+            try:
+                variants = rule_based_query_variants(
+                    query,
+                    max_variants=max_v,
+                ) + variants[1:]
+            except Exception as exc:
+                logger.debug("规则查询拆解失败：%s", exc)
         # 第3路：HyDE——用LLM生成假设答案再检（缩写/别称查询召回+明显）
         if retrieval_cfg.get("hyde_enabled") and len(variants) < max_v:
             try:
@@ -892,7 +921,7 @@ class RAGPipeline:
                     variants.append(hyde)
             except Exception as exc:
                 logger.debug("HyDE生成失败，退回双路召回: %s", exc)
-        return variants[:max_v]
+        return list(dict.fromkeys(variants))[:max_v]
 
     def _hyde_passage(self, query: str) -> str:
         """生成假设性答案段落（HyDE），无LLM时抛异常由调用方吞掉。"""
@@ -923,27 +952,7 @@ class RAGPipeline:
         （向量路是余弦相似度、关键词路是 BM25 压缩分），重排等于推翻
         RRF 的名次语义，bm25_weight 的保护作用也就形同虚设。
         """
-        RRF_K = 60
-        rrf: Dict[str, float] = {}
-        by_id: Dict[str, Hit] = {}
-        for hits in ranked_lists:
-            for rank, h in enumerate(hits):
-                rrf[h.id] = rrf.get(h.id, 0.0) + 1.0 / (RRF_K + rank + 1)
-                # 保留分数最高的原始Hit（分数/文本/元数据以最高分为准）
-                prev = by_id.get(h.id)
-                if prev is None or h.score > prev.score:
-                    by_id[h.id] = h
-        fused_ids = sorted(rrf, key=lambda cid: -rrf[cid])[: max(1, int(limit))]
-        fused: List[Hit] = []
-        for rank, cid in enumerate(fused_ids):
-            h = by_id.get(cid)
-            if h is None:
-                continue
-            md = dict(h.metadata or {})
-            md["_fusion_rank"] = rank
-            md["_fusion_score"] = float(rrf[cid])
-            fused.append(Hit(id=h.id, text=h.text, score=h.score, metadata=md))
-        return fused
+        return rrf_fuse_hits(ranked_lists, limit)
 
     def _retrieve(
         self,
@@ -1549,55 +1558,9 @@ class RAGPipeline:
         source when the query explicitly asks to compare or combine facts and
         that source has at least 85% of the best initial score.
         """
-        output = list(ranked[:top_n])
-        if not _CROSS_SOURCE_QUERY_RE.search(query or "") or len(output) >= top_n:
-            return output
-
-        sources = {
-            str((hit.metadata or {}).get("source") or "")
-            for hit in output
-            if (hit.metadata or {}).get("source")
-        }
-        if len(sources) >= 2 or not raw_hits:
-            return output
-
-        best_raw = max(float(hit.score or 0.0) for hit in raw_hits)
-        if best_raw <= 0:
-            return output
-        reranked_by_id = {hit.id: hit for hit in reranked_candidates}
-        candidates_by_source: Dict[str, Tuple[float, Hit]] = {}
-        for hit in raw_hits:
-            source = str((hit.metadata or {}).get("source") or "")
-            if not source or source in sources:
-                continue
-            ratio = float(hit.score or 0.0) / best_raw
-            if ratio >= _SOURCE_DIVERSITY_MIN_RAW_RATIO:
-                previous = candidates_by_source.get(source)
-                if previous is None or ratio > previous[0]:
-                    candidates_by_source[source] = (ratio, hit)
-
-        for _, raw_candidate in sorted(
-            candidates_by_source.values(), key=lambda item: -item[0]
-        ):
-            source = str((raw_candidate.metadata or {}).get("source") or "")
-            if not source or source in sources:
-                continue
-            candidate = reranked_by_id.get(raw_candidate.id, raw_candidate)
-            output.append(
-                Hit(
-                    id=candidate.id,
-                    text=candidate.text,
-                    score=float(candidate.score),
-                    metadata={
-                        **(candidate.metadata or {}),
-                        "_source_diversity_guard": True,
-                    },
-                )
-            )
-            sources.add(source)
-            if len(sources) >= 2:
-                break
-        return output[:top_n]
+        return preserve_source_diversity(
+            query, ranked, reranked_candidates, raw_hits, top_n
+        )
 
     def retrieve(
         self,
@@ -1756,49 +1719,12 @@ class RAGPipeline:
         新索引入库时会写入 ``chunk_index``；老索引没有这个字段，此时
         **保持召回顺序不动** —— 不猜顺序，免得把上下文弄得更乱。
         """
-        if len(hits) <= 1:
-            return list(hits)
-        groups: Dict[str, List[Hit]] = {}
-        for hit in hits:
-            source = str((hit.metadata or {}).get("source") or "")
-            groups.setdefault(source, []).append(hit)
-
-        ordered: List[Hit] = []
-        for members in groups.values():
-            indices: List[int] = []
-            for hit in members:
-                try:
-                    indices.append(int((hit.metadata or {}).get("chunk_index")))
-                except (TypeError, ValueError):
-                    indices = []
-                    break
-            if indices and len(indices) == len(members):
-                members = [m for _, m in sorted(zip(indices, members), key=lambda p: p[0])]
-            ordered.extend(members)
-        return ordered
+        return order_hits_by_position(hits)
 
     @staticmethod
     def _allocate_budget(sizes: List[int], max_chars: int) -> List[int]:
         """在分块之间分配字符预算：全装得下就全给，否则均分 + 余量回收。"""
-        n = len(sizes)
-        if n == 0:
-            return []
-        if max_chars <= 0 or sum(sizes) <= max_chars:
-            return list(sizes)
-        share = max_chars / n
-        allow = [min(float(s), share) for s in sizes]
-        leftover = max_chars - sum(allow)
-        # 短块用不完的份额，按顺序补给被截断的长块
-        for idx in range(n):
-            if leftover <= 0:
-                break
-            room = sizes[idx] - allow[idx]
-            if room <= 0:
-                continue
-            extra = min(room, leftover)
-            allow[idx] += extra
-            leftover -= extra
-        return [max(1, int(a)) if a > 0 else 0 for a in allow]
+        return allocate_context_budget(sizes, max_chars)
 
     def _mapreduce_cfg(self) -> Dict[str, Any]:
         return (self.config.get("rag", {}) or {}).get("mapreduce", {}) or {}
@@ -2068,6 +1994,10 @@ class RAGPipeline:
                     "title": c["title"],
                     "source": meta.get("source"),
                     "page": meta.get("page"),
+                    "kb_id": meta.get("kb_id"),
+                    "page_bbox": parse_bbox(meta.get("page_bbox")),
+                    "layout": meta.get("layout_engine"),
+                    "has_tables": bool(meta.get("has_tables")),
                     "chunk_id": meta.get("chunk_id"),
                     "chunk_index": meta.get("chunk_index"),
                     # 之前只取 _rerank_score：没开重排器时恒为 None，界面上

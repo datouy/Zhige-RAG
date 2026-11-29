@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .document_loader import Document
+from .pdf_layout import attach_layout_metadata
 from .utils import get_logger
 
 logger = get_logger("data_quality")
@@ -352,6 +353,7 @@ def run_data_pipeline(
             if "parent_text" not in ck_md:
                 ck_md["parent_text"] = _parent_text_by_key.get(_key, "") or ""
             ck.metadata = ck_md
+            attach_layout_metadata(ck)
             chunks.append(ck)
 
     # 5. 分块级去重

@@ -12,6 +12,7 @@
 - AuthSession          ：不透明会话令牌（只保存哈希）
 - Audit/UsageLog       ：操作与用量审计
 - MCPServer            ：本机 MCP 工具连接及审批状态
+- SourceConnector      ：外部知识源增量游标与加密配置
 """
 from __future__ import annotations
 import uuid
@@ -230,6 +231,32 @@ class ChatMessage(Base):
 
     __table_args__ = (
         Index("ix_msg_session_created", "session_id", "created_at"),
+    )
+
+
+# ======================== 增量数据源 ========================
+
+class SourceConnector(Base):
+    """Persisted incremental connector for GitHub, S3, Feishu or Confluence."""
+
+    __tablename__ = "source_connectors"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    kind = Column(String(30), nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    config_ciphertext = Column(Text, nullable=False)
+    state_json = Column(Text, default="{}", nullable=False)
+    enabled = Column(Boolean, default=True, nullable=False)
+    sync_status = Column(String(20), default="idle", nullable=False, index=True)
+    last_synced_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_source_connector_user_name"),
     )
 
 

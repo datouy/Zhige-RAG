@@ -68,7 +68,9 @@ spec:
       selectPolicy: Min
 
 ---
-# PodDisruptionBudget for zero-downtime updates
+# PDB for the single replica. Recreate updates still have brief downtime; this
+# budget prevents voluntary node drains from removing the only healthy pod
+# without an explicit change window.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

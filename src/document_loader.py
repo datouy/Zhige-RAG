@@ -443,13 +443,22 @@ def _load_pdf_with_engine(path: Path, engine: str) -> List[Document]:
         if engine == "pdfplumber":
             import pdfplumber  # type: ignore
 
+            from .pdf_layout import extract_table_markdown, extract_word_boxes, union_bboxes
+
             with pdfplumber.open(str(path)) as pdf:
                 total = len(pdf.pages)
                 for i, page in enumerate(pdf.pages, start=1):
-                    text = page.extract_text() or ""
-                    text = clean_text(text)
+                    raw_text = page.extract_text() or ""
+                    text = clean_text(raw_text)
+                    table_markdown, table_bbox = extract_table_markdown(page)
+                    if table_markdown:
+                        text = f"{text}\n\n{table_markdown}".strip()
                     if not text:
                         continue
+                    word_boxes = extract_word_boxes(page)
+                    page_bbox = union_bboxes(
+                        [*word_boxes, table_bbox] if table_bbox else word_boxes
+                    )
                     docs.append(
                         Document(
                             page=i,
@@ -459,6 +468,10 @@ def _load_pdf_with_engine(path: Path, engine: str) -> List[Document]:
                                 "filepath": str(path),
                                 "ext": path.suffix.lower(),
                                 "page_count": total,
+                                "layout_engine": "pdfplumber",
+                                "has_tables": bool(table_markdown),
+                                "_pdf_word_boxes": word_boxes,
+                                "_pdf_page_bbox": page_bbox,
                             },
                         )
                     )

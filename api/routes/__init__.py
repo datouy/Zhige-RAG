@@ -8,6 +8,8 @@
 --------
 - ``system``       : 健康 / 就绪 / 指标 / 配置
 - ``chat``         : 检索 / 同步问答 / 入库 / WebSocket 流式问答
+- ``documents``    : 文档台账 / 分块 / 原文预览 / 状态与重建索引
+- ``connectors``   : GitHub / S3 / Feishu / Confluence 增量同步
 - ``kg``           : 知识图谱 / GraphRAG（含 cypher 注入防护）
 - ``agent``        : ReAct Agent 路由
 - ``saved_agents`` : 保存 Agent（知识范围 / 说明 / 工具权限）
@@ -23,6 +25,8 @@
 from .admin import router as admin_router
 from .agent import router as agent_router
 from .chat import router as chat_router
+from .connectors import router as connectors_router
+from .documents import router as documents_router
 from .eval import router as eval_router
 from .feedback import router as feedback_router
 from .kb import router as kb_router
@@ -38,6 +42,8 @@ __all__ = [
     "admin_router",
     "agent_router",
     "chat_router",
+    "connectors_router",
+    "documents_router",
     "eval_router",
     "feedback_router",
     "kb_router",

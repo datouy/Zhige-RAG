@@ -370,7 +370,7 @@ def test_model_connection(payload: Dict[str, Any]) -> Dict[str, Any]:
             return {
                 "ok": False,
                 "detail": f"本地推理依赖未安装：{'、'.join(missing)}。"
-                          f"装法 pip install -r requirements-local.txt —— "
+                          f"装法见 README「可选能力安装」—— "
                           f"若不想装 torch，改用 ollama 或 openai 后端即可。",
             }
         return {

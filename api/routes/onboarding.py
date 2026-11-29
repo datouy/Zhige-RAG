@@ -12,6 +12,7 @@ from api.deps import get_runtime_config, get_splitter
 from src.data_quality import run_data_pipeline
 from src.db.database import get_db
 from src.db.models import DocumentRecord, KnowledgeBase, User
+from src.demo_corpus import DEMO_DOCS
 from src.document_loader import Document
 from src.factories import TenantAwareFactory
 from src.kb_service import KBError, create_kb, list_accessible_kbs
@@ -24,81 +25,6 @@ router = APIRouter()
 
 DEMO_KB_NAME = "可信问答示例"
 DEMO_DESCRIPTION = "用四篇短资料体验最新版制度、证据引用与无依据拒答"
-
-_DEMO_DOCS = (
-    {
-        "filename": "知阁示例-差旅报销制度-2026.md",
-        "title": "差旅与报销制度（2026 版）",
-        "content": """# 差旅与报销制度（2026 版）
-
-本制度自 2026 年 1 月 1 日起执行，并替代 2024 版差旅标准。
-
-## 住宿标准
-
-一线城市员工住宿标准为每晚 450 元，其他城市为每晚 350 元。超出标准必须在出发前取得直属主管书面审批。
-
-## 报销时限
-
-员工应在出差结束后 7 日内提交报销单并附电子发票。逾期提交需要部门负责人和财务负责人共同审批。
-
-## 高铁与飞机
-
-单程高铁运行时间不超过 5 小时的，原则上选择高铁二等座。因客户急需或夜间出行可选择飞机经济舱。
-""",
-        "question": "2026 版制度下，一线城市住宿标准和报销时限分别是什么？",
-    },
-    {
-        "filename": "知阁示例-合同审批规则.md",
-        "title": "合同审批规则",
-        "content": """# 合同审批规则
-
-## 金额门槛
-
-合同含税金额不超过 50 万元的，由业务负责人和部门负责人审批。
-
-合同含税金额超过 50 万元的，必须增加法务负责人与财务负责人审批；超过 200 万元的，还需总经理审批。
-
-## 必备附件
-
-提交审批时应附对方主体资质、报价单、付款计划与验收标准。涉及个人信息的合同还必须附数据保护条款审查记录。
-""",
-        "question": "超过 50 万元的合同需要哪些角色审批？",
-    },
-    {
-        "filename": "知阁示例-答案可信机制.md",
-        "title": "知阁答案可信机制",
-        "content": """# 知阁答案可信机制
-
-每个事实应尽可能附带引用编号，用户可以点击引用回到原始分块查看上下文。
-
-系统会对回答做可验证性检查，展示引用覆盖率、无效引用、待核实事实和回答总耗时。
-
-当知识库没有足够资料时，系统应明确拒答，并把问题记录为知识缺口，而不是编造答案。管理员可以在质量治理面板补充资料并关闭缺口。
-
-知识库资料会标记 active、draft 和 expired 状态。下架、重索引、删除和共享操作都会写入审计日志。
-""",
-        "question": "知阁如何让回答可追溯？",
-    },
-    {
-        "filename": "知阁示例-产品运营手册.md",
-        "title": "产品运营手册",
-        "content": """# 产品运营手册
-
-## 支持范围
-
-知阁支持 PDF、Word、PowerPoint、Excel、Markdown、文本、图片和网页资料。上传完成后可以在资料面板查看分块状态。
-
-## 团队协作
-
-团队管理员可以创建 viewer、editor 和 admin 三类成员。知识库所有者可把知识库共享为只读或可编辑。
-
-## 数据安全
-
-完整备份包含数据库、向量索引、原文、评估集和知识图谱文件，但不单独打包环境变量、模型密钥、登录 Cookie 或浏览器数据。备份含账号口令摘要，应按敏感数据保管；恢复包需要管理员二次确认并在服务重启时应用。
-""",
-        "question": "团队里的 viewer 和 editor 有什么区别？",
-    },
-)
 
 DEMO_EXAMPLES = (
     {
@@ -162,7 +88,7 @@ def _demo_status(db: Session, user: User) -> Dict[str, Any]:
     accessible = list_accessible_kbs(db, user)
     total_docs = sum(int(kb.doc_count or 0) for kb, _ in accessible)
     return {
-        "ready": demo_docs >= len(_DEMO_DOCS),
+        "ready": demo_docs >= len(DEMO_DOCS),
         "first_run": total_docs == 0,
         "demo_kb_id": demo.id if demo is not None else None,
         "demo_documents": demo_docs,
@@ -204,7 +130,7 @@ async def create_demo(
     raw_dir = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw")) / current_user.id[:8]
     ensure_dir(raw_dir)
     docs = []
-    for item in _DEMO_DOCS:
+    for item in DEMO_DOCS:
         path = raw_dir / item["filename"]
         path.write_text(item["content"], encoding="utf-8")
         docs.append(
@@ -250,7 +176,7 @@ async def create_demo(
     inserted = await run_in_threadpool(
         store.replace_chunks_for_sources,
         chunks,
-        [str(item["filename"]) for item in _DEMO_DOCS],
+        [str(item["filename"]) for item in DEMO_DOCS],
         _commit,
     )
     try:
@@ -273,7 +199,7 @@ async def create_demo(
         **status,
         "ready": True,
         "ingested": int(inserted),
-        "documents": len(_DEMO_DOCS),
+        "documents": len(DEMO_DOCS),
         "chunks": len(chunks),
         "kb": {
             "id": kb.id,

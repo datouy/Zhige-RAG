@@ -263,6 +263,7 @@ retrieval:
   answer_cache_ttl_seconds: 86400 # 答案缓存TTL（秒），入库后自动失效
   hyde_enabled: false             # P1 HyDE：LLM 生成假设答案再检，口语/缩写查询召回+；默认关（需LLM）
   multiquery_enabled: true        # P1 多路召回：原问+去填充词+指代展开取并集RRF，零LLM开销默认开
+  complex_query_expansion: true   # 比较/分别/各自/多条件问题按子问题拆解并召回
   max_query_variants: 3           # 多路最多几路（防爆炸）
   llm_query_rewrite: true         # 多轮指代追问用现有 LLM 改写成独立检索问题（仅追问触发）
   llm_query_rewrite_max_tokens: 96
@@ -299,8 +300,8 @@ reranker:
   # 代价：多加载一个 ~1.1GB 的重排模型 + 每次约几十毫秒。
   # 想换回纯向量检索（更快）就把 enabled 改回 false。
   # 轻量默认关闭：默认镜像只安装 ONNX Embedding，不含 torch / FlagEmbedding /
-  # sentence-transformers，也没有 ~1.1GB 的重排权重。安装 requirements-local.txt
-  # 并下载 model_name 后再改为 true，避免“配置显示开启、运行实际停用”的假象。
+  # sentence-transformers，也没有 ~1.1GB 的重排权重。按 README「可选能力安装」
+  # 安装并下载 model_name 后再改为 true，避免“配置显示开启、运行实际停用”的假象。
   enabled: false
   backend: "auto"                   # bge | d1 | api | auto（auto: 有RERANK_BASE_URL走api→d1→bge）
   model_name: "./models/bge-reranker-base"  # backend=api时为在线模型名，如BAAI/bge-reranker-v2-m3

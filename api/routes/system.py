@@ -336,6 +336,12 @@ async def health_check():
             "status": collected["status"],
             "timestamp": _cn_timestamp(),
             "version": "0.3.0",
+            "deployment": {
+                "topology": "single-node",
+                "ha_supported": False,
+                "horizontal_scaling_supported": False,
+                "reason": "local single-writer vector/graph storage",
+            },
             "chunks": collected["chunks"],
             "sources": collected["sources"],
             "checks": collected["checks"],

@@ -1,7 +1,7 @@
 # ============================================================
 # ChineseRAGKB Dockerfile.lite —— 无 LLM 轻量部署（不安装 torch）
 # ============================================================
-# 与 Dockerfile（全量）的唯一区别：**不安装 requirements-local.txt**。
+# 与 Dockerfile（全量）的主要区别：不安装需要 PyTorch 的本地生成式运行时。
 # 也就是不打进 torch（2~3 GB），镜像体积从 ~10 GB 降到 ~1 GB 量级。
 #
 # 适用场景：
@@ -25,8 +25,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 只装核心 + 可选能力依赖，不含 torch
-COPY requirements.txt ./
-RUN pip install --no-cache-dir --user -r requirements.txt
+COPY requirements.lock.txt ./
+RUN pip install --no-cache-dir --user -r requirements.lock.txt
 
 # ---- Stage 2: Runtime ----
 FROM python:3.11-slim

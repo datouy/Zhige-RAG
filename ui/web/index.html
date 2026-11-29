@@ -444,6 +444,7 @@
                     <h3>团队与治理</h3>
                     <p id="account-summary" class="settings-hint">本地工作空间</p>
                     <div class="settings-action-row">
+                        <button id="connectors-open" class="btn btn-secondary btn-sm" type="button">增量数据源</button>
                         <button id="admin-open" class="btn btn-secondary btn-sm" type="button">管理后台</button>
                         <button id="team-logout" class="btn btn-ghost btn-sm" type="button" hidden>退出登录</button>
                     </div>
@@ -454,6 +455,45 @@
                     <button id="settings-reset" class="btn btn-ghost" type="button">恢复默认</button>
                     <button id="settings-save" class="btn btn-primary" type="button">保存</button>
                 </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="connectors-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="connectors-title">
+        <div class="modal-content modal-wide connectors-modal-content">
+            <div class="modal-header">
+                <div>
+                    <p class="modal-kicker">Incremental sources</p>
+                    <h2 id="connectors-title">增量数据源</h2>
+                </div>
+                <button class="modal-close icon-button" type="button" aria-label="关闭">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+                </button>
+            </div>
+            <div class="connectors-layout">
+                <div id="connectors-list" class="connectors-list" aria-live="polite"></div>
+                <form id="connector-form" class="stack-form connector-form">
+                    <input id="connector-id" type="hidden">
+                    <label class="form-label" for="connector-name">名称</label>
+                    <input id="connector-name" class="form-control" maxlength="80" required>
+                    <label class="form-label" for="connector-kind">类型</label>
+                    <select id="connector-kind" class="form-control">
+                        <option value="github">GitHub 仓库</option>
+                        <option value="s3">S3 / MinIO</option>
+                        <option value="feishu">飞书 Wiki</option>
+                        <option value="confluence">Confluence</option>
+                    </select>
+                    <label class="form-label" for="connector-kb">目标知识库</label>
+                    <select id="connector-kb" class="form-control" required></select>
+                    <label class="form-label" for="connector-config">连接配置（JSON）</label>
+                    <textarea id="connector-config" class="form-control connector-config" rows="9" spellcheck="false" required></textarea>
+                    <label class="connector-enabled"><input id="connector-enabled" type="checkbox" checked> 启用此连接器</label>
+                    <div id="connector-form-result" class="settings-result" aria-live="polite"></div>
+                    <div class="form-actions">
+                        <button id="connector-reset" class="btn btn-ghost" type="button">新建</button>
+                        <button id="connector-save" class="btn btn-primary" type="submit">保存</button>
+                    </div>
+                </form>
             </div>
         </div>
     </div>
@@ -519,6 +559,6 @@
         </div>
     </div>
 
-    <script src="/js/app.js?v=20261124-4"></script>
+    <script src="/js/app.js?v=20261129-3"></script>
 </body>
 </html>

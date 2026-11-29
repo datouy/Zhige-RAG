@@ -342,6 +342,8 @@ from api.routes import (
     admin_router,
     agent_router,
     chat_router,
+    connectors_router,
+    documents_router,
     eval_router,
     feedback_router,
     kb_router,
@@ -360,6 +362,8 @@ app.include_router(system_router)
 app.include_router(settings_router)
 app.include_router(kb_router)
 app.include_router(chat_router)
+app.include_router(connectors_router)
+app.include_router(documents_router)
 app.include_router(kg_router)
 app.include_router(agent_router)
 app.include_router(saved_agents_router)
