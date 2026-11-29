@@ -112,6 +112,12 @@ spec:
                 secretKeyRef:
                   name: chineseragkb-secrets
                   key: ZHIGE_BACKUP_KEY
+            - name: ZHIGE_SECRETS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: chineseragkb-secrets
+                  key: ZHIGE_SECRETS_KEY
+                  optional: true
 
             # Config from ConfigMap
             - name: APP_VERSION

@@ -301,7 +301,7 @@ def page_chat(pipeline: RAGPipeline, cfg: dict):
                             st.code(s.get("snippet", "")[:200])
                 else:
                     st.caption(f"耗时 {elapsed:.0f} ms · 未命中知识库")
-            except Exception as exc:
+            except Exception:
                 placeholder.error("生成失败，请稍后重试（错误码：generation_failed）")
                 logger.exception("生成失败")
 

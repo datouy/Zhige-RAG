@@ -52,6 +52,10 @@ class AuditAction(str, Enum):
     BACKUP_RESTORE = "backup_restore"
     MCP_APPROVE = "mcp_approve"
     EVALUATION_RUN = "evaluation_run"
+    CONNECTOR_CREATE = "connector_create"
+    CONNECTOR_UPDATE = "connector_update"
+    CONNECTOR_DELETE = "connector_delete"
+    CONNECTOR_SYNC = "connector_sync"
 
 
 class AuditLogger:

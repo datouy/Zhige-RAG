@@ -1,12 +1,12 @@
 # ============================================================
 # 知阁 Zhige 依赖清单（开箱即用，单文件）
 # ============================================================
-# 装这一个文件即可跑通完整链路：
+# 由 uv pip compile 生成 requirements.lock.txt 后安装锁定依赖：
 #   PDF / Word / Excel / PPT / Markdown / TXT 上传解析 + 扫描件 OCR，
 #   BM25 + 向量混合检索 + 本地 ONNX Embedding + 可选云端 API 生成式回答。
 # 不含 torch。本地生成式大模型 / GPU 量化 / 重排模型等可选能力见 README。
 #
-#     pip install -r requirements.txt
+#     pip install -r requirements.lock.txt
 #
 # 装完运行：python scripts/doctor.py 自检。
 # ============================================================
@@ -58,6 +58,9 @@ httpx>=0.24,<0.29
 
 # ---------- 知识图谱 Neo4j 后端（默认 SQLite，仅集中式部署需要） ----------
 neo4j>=5.20.0
+
+# ---------- 增量数据源 ----------
+boto3>=1.34,<2.0          # S3 / MinIO / OSS S3-compatible connector
 
 # ---------- 文档解析 ----------
 pdfplumber>=0.10.0,<0.11.8

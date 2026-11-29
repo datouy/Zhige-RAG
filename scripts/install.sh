@@ -66,7 +66,7 @@ if [ "$HAS_CUDA" = "1" ]; then
         pip install torch -i https://pypi.tuna.tsinghua.edu.cn/simple
     }
 fi
-pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+pip install -r requirements.lock.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 echo "[OK] 依赖安装完成"
 echo ""
 

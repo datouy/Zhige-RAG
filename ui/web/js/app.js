@@ -14,6 +14,7 @@ class ChatApp {
         this.agents = [];
         this.activeAgent = null;
         this.mcpServers = [];
+        this.connectors = [];
         this.pendingAgentPersist = null;
         this.currentSession = null;
         this.sessions = [];
@@ -86,6 +87,10 @@ class ChatApp {
             "feedback-correction", "feedback-citation", "feedback-missing", "feedback-result",
             "feedback-submit", "admin-modal", "admin-tabs", "admin-content", "admin-open",
             "team-logout", "account-summary",
+            "connectors-open", "connectors-modal", "connectors-list", "connector-form",
+            "connector-id", "connector-name", "connector-kind", "connector-kb",
+            "connector-config", "connector-enabled", "connector-form-result",
+            "connector-reset", "connector-save",
         ];
         ids.forEach((id) => { this.el[id] = document.getElementById(id); });
     }
@@ -140,6 +145,13 @@ class ChatApp {
             this.submitNotHelpfulFeedback();
         });
         this.el["admin-open"]?.addEventListener("click", () => this.openAdmin());
+        this.el["connectors-open"]?.addEventListener("click", () => this.openConnectors());
+        this.el["connector-kind"]?.addEventListener("change", () => this.fillConnectorTemplate());
+        this.el["connector-reset"]?.addEventListener("click", () => this.resetConnectorForm());
+        this.el["connector-form"]?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            this.saveConnector();
+        });
         this.el["team-logout"]?.addEventListener("click", () => this.logoutTeam());
         this.el["admin-tabs"]?.querySelectorAll("[data-admin-tab]").forEach((button) => {
             button.addEventListener("click", () => this.openAdminTab(button.dataset.adminTab));
@@ -1292,7 +1304,8 @@ class ChatApp {
             return;
         }
         const params = new URLSearchParams({ limit: "200" });
-        if (this.currentKb?.id) params.set("kb_id", this.currentKb.id);
+        const citationKbId = source.kb_id || metadata.kb_id || this.currentKb?.id;
+        if (citationKbId) params.set("kb_id", citationKbId);
         try {
             const data = await this.api(`/documents/${encodeURIComponent(sourcePath)}/chunks?${params}`);
             if (sequence !== this.citationSequence) return;
@@ -1321,7 +1334,34 @@ class ChatApp {
         if (selected < 0 && citedText) {
             selected = sorted.findIndex((chunk) => chunk.text === citedText || String(chunk.text || "").startsWith(citedText));
         }
-        box.innerHTML = sorted.map((chunk, index) => {
+        const activeChunk = selected >= 0 ? sorted[selected] : null;
+        const activeMeta = activeChunk?.metadata || metadata;
+        const page = Number(source.page ?? activeMeta.page);
+        const bbox = source.page_bbox || this.parsePageBbox(activeMeta.page_bbox);
+        const sourcePath = source.source || activeMeta.source || "";
+        const isPdf = String(sourcePath).toLowerCase().endsWith(".pdf");
+        let locator = "";
+        if (isPdf && Number.isFinite(page)) {
+            const params = new URLSearchParams();
+            const citationKbId = source.kb_id || activeMeta.kb_id || this.currentKb?.id;
+            if (citationKbId) params.set("kb_id", citationKbId);
+            const href = `/api/v1/documents/${encodeURIComponent(sourcePath)}/file?${params}#page=${page}&zoom=page-width`;
+            const previewParams = new URLSearchParams({ page: String(page) });
+            if (citationKbId) previewParams.set("kb_id", citationKbId);
+            if (Array.isArray(bbox) && bbox.length === 4) previewParams.set("bbox", JSON.stringify(bbox));
+            const previewHref = `/api/v1/documents/${encodeURIComponent(sourcePath)}/page-image?${previewParams}`;
+            const bboxLabel = Array.isArray(bbox) && bbox.length === 4
+                ? `版面区域 ${bbox.map((value) => Number(value).toFixed(0)).join(", ")}`
+                : "版面坐标不可用";
+            locator = `<div class="citation-locator">
+                <span><strong>第 ${page} 页</strong> · ${this.esc(bboxLabel)}</span>
+                <a href="${this.esc(href)}" target="_blank" rel="noopener">打开 PDF 原文</a>
+            </div>
+            <figure class="citation-page-preview"><img src="${this.esc(previewHref)}" loading="lazy" alt="引用原文第 ${page} 页，红色框标出引用区域"></figure>`;
+        } else if (activeMeta.has_tables) {
+            locator = '<div class="citation-locator"><span>该片段包含结构化表格</span></div>';
+        }
+        box.innerHTML = locator + sorted.map((chunk, index) => {
             const section = chunk.metadata?.chunk_prefix || chunk.metadata?.breadcrumb || (index === selected ? "引用原文" : "");
             return `<article class="citation-chunk ${index === selected ? "active" : ""}" data-citation-chunk="${this.esc(chunk.id)}"
                     ${index === selected ? 'aria-current="true"' : ""}>
@@ -1338,9 +1378,34 @@ class ChatApp {
 
     renderCitationFallback(source, error = "") {
         const text = source.snippet || source.content || source.text || "";
-        this.el["citation-content"].innerHTML = text
+        const sourcePath = source.source || source.filepath || "";
+        const page = Number(source.page);
+        let locator = "";
+        if (String(sourcePath).toLowerCase().endsWith(".pdf") && Number.isFinite(page)) {
+            const params = new URLSearchParams();
+            const citationKbId = source.kb_id || this.currentKb?.id;
+            if (citationKbId) params.set("kb_id", citationKbId);
+            const href = `/api/v1/documents/${encodeURIComponent(sourcePath)}/file?${params}#page=${page}&zoom=page-width`;
+            const previewParams = new URLSearchParams({ page: String(page) });
+            if (citationKbId) previewParams.set("kb_id", citationKbId);
+            const previewHref = `/api/v1/documents/${encodeURIComponent(sourcePath)}/page-image?${previewParams}`;
+            locator = `<div class="citation-locator"><span>第 ${page} 页</span><a href="${this.esc(href)}" target="_blank" rel="noopener">打开 PDF 原文</a></div>
+                <figure class="citation-page-preview"><img src="${this.esc(previewHref)}" loading="lazy" alt="引用原文第 ${page} 页"></figure>`;
+        }
+        this.el["citation-content"].innerHTML = locator + (text
             ? `<article class="citation-chunk active"><div class="citation-chunk-text">${this.esc(text)}</div></article>`
-            : `<div class="citation-empty">${this.esc(error || "原文不可用")}</div>`;
+            : `<div class="citation-empty">${this.esc(error || "原文不可用")}</div>`);
+    }
+
+    parsePageBbox(value) {
+        if (Array.isArray(value) && value.length === 4) return value;
+        if (!value) return null;
+        try {
+            const parsed = JSON.parse(value);
+            return Array.isArray(parsed) && parsed.length === 4 ? parsed : null;
+        } catch (_error) {
+            return null;
+        }
     }
 
     closeCitation() {
@@ -2668,6 +2733,183 @@ class ChatApp {
             this.openModalElement(this.el["settings-modal"]);
         } catch (error) {
             this.showAlert(`读取设置失败：${error.message}`, "error");
+        }
+    }
+
+    connectorTemplates() {
+        return {
+            github: {
+                repo: "owner/repository",
+                branch: "main",
+                path: "docs",
+                token: "",
+                max_files: 50,
+                extensions: [".md", ".txt", ".pdf", ".docx"],
+            },
+            s3: {
+                bucket: "knowledge-base",
+                prefix: "policies/",
+                endpoint_url: "",
+                region: "us-east-1",
+                access_key: "",
+                secret_key: "",
+                max_files: 100,
+            },
+            feishu: {
+                app_id: "cli_xxx",
+                app_secret: "",
+                space_id: "",
+                max_documents: 100,
+            },
+            confluence: {
+                base_url: "https://example.atlassian.net/wiki",
+                space: "DOCS",
+                username: "",
+                api_token: "",
+                max_pages: 100,
+            },
+        };
+    }
+
+    fillConnectorTemplate() {
+        const kind = this.el["connector-kind"]?.value || "github";
+        if (!this.el["connector-id"]?.value && !this.el["connector-config"]?.value.trim()) {
+            this.el["connector-config"].value = JSON.stringify(this.connectorTemplates()[kind], null, 2);
+        }
+    }
+
+    async openConnectors() {
+        this.resetConnectorForm();
+        this.openModalElement(this.el["connectors-modal"]);
+        await this.loadConnectors();
+    }
+
+    resetConnectorForm() {
+        this.el["connector-form"]?.reset();
+        this.el["connector-id"].value = "";
+        this.el["connector-kind"].disabled = false;
+        this.el["connector-enabled"].checked = true;
+        this.el["connector-kind"].value = "github";
+        const select = this.el["connector-kb"];
+        if (select) {
+            select.innerHTML = this.knowledgeBases.map((kb) =>
+                `<option value="${this.esc(kb.id)}" ${kb.id === this.currentKb?.id ? "selected" : ""}>${this.esc(kb.name)}</option>`
+            ).join("");
+        }
+        this.el["connector-config"].value = JSON.stringify(this.connectorTemplates().github, null, 2);
+        this.el["connector-form-result"].textContent = "";
+    }
+
+    async loadConnectors() {
+        try {
+            const data = await this.api("/connectors");
+            this.connectors = data.connectors || [];
+            this.renderConnectors();
+        } catch (error) {
+            this.el["connectors-list"].innerHTML = `<div class="citation-empty">${this.esc(error.message)}</div>`;
+        }
+    }
+
+    renderConnectors() {
+        const list = this.el["connectors-list"];
+        if (!this.connectors.length) {
+            list.innerHTML = '<div class="citation-empty">还没有连接器。右侧配置 GitHub、S3、飞书或 Confluence。</div>';
+            return;
+        }
+        list.innerHTML = this.connectors.map((item) => {
+            const status = item.sync_status === "failed" ? "失败" : item.sync_status === "syncing" ? "同步中" : "就绪";
+            const kb = this.knowledgeBases.find((row) => row.id === item.kb_id);
+            return `<article class="connector-card" data-connector-id="${this.esc(item.id)}">
+                <div class="connector-card-head"><h3>${this.esc(item.name)}</h3><span class="score">${this.esc(status)}</span></div>
+                <p>${this.esc(item.kind)} · ${this.esc(kb?.name || item.kb_id)} · ${this.esc(item.last_synced_at || "尚未同步")}</p>
+                ${item.last_error ? `<p class="evidence-warning">${this.esc(item.last_error)}</p>` : ""}
+                <div class="connector-card-actions">
+                    <button class="btn btn-primary btn-sm" type="button" data-connector-sync>同步</button>
+                    <button class="btn btn-ghost btn-sm" type="button" data-connector-edit>编辑</button>
+                    <button class="btn btn-ghost btn-sm" type="button" data-connector-delete>删除</button>
+                </div>
+            </article>`;
+        }).join("");
+        list.querySelectorAll("[data-connector-id]").forEach((card) => {
+            const id = card.dataset.connectorId;
+            card.querySelector("[data-connector-sync]")?.addEventListener("click", () => this.syncConnector(id));
+            card.querySelector("[data-connector-edit]")?.addEventListener("click", () => this.editConnector(id));
+            card.querySelector("[data-connector-delete]")?.addEventListener("click", () => this.deleteConnector(id));
+        });
+    }
+
+    editConnector(id) {
+        const item = this.connectors.find((connector) => connector.id === id);
+        if (!item) return;
+        this.el["connector-id"].value = item.id;
+        this.el["connector-name"].value = item.name;
+        this.el["connector-kind"].value = item.kind;
+        this.el["connector-kind"].disabled = true;
+        this.el["connector-kb"].value = item.kb_id;
+        this.el["connector-enabled"].checked = !!item.enabled;
+        this.el["connector-config"].value = JSON.stringify(item.config || {}, null, 2);
+        this.el["connector-form-result"].textContent = "敏感字段显示为 *** 时保留原值。";
+    }
+
+    async saveConnector() {
+        const result = this.el["connector-form-result"];
+        let config;
+        try {
+            config = JSON.parse(this.el["connector-config"].value || "{}");
+        } catch (error) {
+            result.textContent = `JSON 配置无效：${error.message}`;
+            return;
+        }
+        const id = this.el["connector-id"].value;
+        const body = {
+            name: this.el["connector-name"].value.trim(),
+            config,
+            enabled: this.el["connector-enabled"].checked,
+        };
+        if (!id) {
+            body.kind = this.el["connector-kind"].value;
+            body.kb_id = this.el["connector-kb"].value;
+        }
+        this.el["connector-save"].disabled = true;
+        result.textContent = "正在保存";
+        try {
+            await this.api(id ? `/connectors/${encodeURIComponent(id)}` : "/connectors", {
+                method: id ? "PATCH" : "POST",
+                body,
+            });
+            result.textContent = "已保存";
+            this.el["connector-kind"].disabled = false;
+            await this.loadConnectors();
+            if (!id) this.resetConnectorForm();
+        } catch (error) {
+            result.textContent = `保存失败：${error.message}`;
+        } finally {
+            this.el["connector-save"].disabled = false;
+        }
+    }
+
+    async syncConnector(id) {
+        const result = this.el["connector-form-result"];
+        result.textContent = "正在增量同步，首次同步可能需要较长时间";
+        try {
+            const data = await this.api(`/connectors/${encodeURIComponent(id)}/sync`, {
+                method: "POST",
+                body: { force: false },
+            });
+            result.textContent = `同步完成：变更 ${data.changed}，新增分块 ${data.inserted}，删除来源 ${data.deleted_sources}`;
+            await this.loadConnectors();
+        } catch (error) {
+            result.textContent = `同步失败：${error.message}`;
+        }
+    }
+
+    async deleteConnector(id) {
+        if (!confirm("删除连接器配置？已入库的文档会保留。")) return;
+        try {
+            await this.api(`/connectors/${encodeURIComponent(id)}`, { method: "DELETE" });
+            await this.loadConnectors();
+        } catch (error) {
+            this.showAlert(`删除失败：${error.message}`, "error");
         }
     }
 

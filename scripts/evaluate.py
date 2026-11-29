@@ -700,7 +700,9 @@ def percentile(values: Sequence[float], p: float) -> Optional[float]:
     return ordered[low] * (1.0 - fraction) + ordered[high] * fraction
 
 
-def resolve_eval_collection(explicit: str = "", kb_id: str = "") -> str:
+def resolve_eval_collection(
+    explicit: str = "", kb_id: str = "", kb_name: str = ""
+) -> str:
     """解析评测使用的真实知识库 collection。
 
     ``RAGPipeline.from_config`` 默认打开裸 collection（例如
@@ -710,13 +712,49 @@ def resolve_eval_collection(explicit: str = "", kb_id: str = "") -> str:
     if explicit:
         return explicit.strip()
 
+    local_user_id = "00000000-0000-0000-0000-000000000001"
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    if database_url:
+        try:
+            from src.db.database import SessionLocal
+            from src.db.models import KnowledgeBase
+
+            db = SessionLocal()
+            try:
+                query = db.query(KnowledgeBase)
+                if kb_id:
+                    row = query.filter(KnowledgeBase.id == kb_id).first()
+                elif kb_name:
+                    row = (
+                        query.filter(KnowledgeBase.name == kb_name)
+                        .order_by(
+                            KnowledgeBase.user_id != local_user_id,
+                            KnowledgeBase.created_at.asc(),
+                        )
+                        .first()
+                    )
+                else:
+                    row = (
+                        query.filter(KnowledgeBase.is_default.is_(True))
+                        .order_by(
+                            KnowledgeBase.user_id != local_user_id,
+                            KnowledgeBase.created_at.asc(),
+                        )
+                        .first()
+                    )
+                return str(row.collection_name) if row is not None else ""
+            finally:
+                db.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("无法从 DATABASE_URL 解析评测知识库：%s", exc)
+            return ""
+
     db_path = Path(os.getenv("DB_PATH") or "data/users.db")
     if not db_path.is_absolute():
         db_path = resolve_path(db_path)
     if not db_path.exists():
         return ""
 
-    local_user_id = "00000000-0000-0000-0000-000000000001"
     try:
         con = sqlite3.connect(str(db_path))
         try:
@@ -724,6 +762,17 @@ def resolve_eval_collection(explicit: str = "", kb_id: str = "") -> str:
                 row = con.execute(
                     "SELECT collection_name FROM knowledge_bases WHERE id = ?",
                     (kb_id,),
+                ).fetchone()
+            elif kb_name:
+                row = con.execute(
+                    """
+                    SELECT collection_name
+                    FROM knowledge_bases
+                    WHERE name = ?
+                    ORDER BY CASE WHEN user_id = ? THEN 0 ELSE 1 END, created_at ASC
+                    LIMIT 1
+                    """,
+                    (kb_name, local_user_id),
                 ).fetchone()
             else:
                 row = con.execute(
@@ -1570,6 +1619,17 @@ def check_thresholds(summary: Dict[str, Any], args: argparse.Namespace) -> List[
                 f"dataset_source_coverage {actual:.3f} < {min_source_coverage:.3f}"
             )
 
+    if getattr(args, "fail_on_source_mismatch", False):
+        if source_coverage.get("error"):
+            failures.append(f"dataset_source_coverage unavailable: {source_coverage['error']}")
+        elif int(source_coverage.get("expected", 0) or 0) > 0:
+            missing = list(source_coverage.get("missing_sources") or [])
+            if missing:
+                preview = ", ".join(missing[:5])
+                failures.append(
+                    f"dataset has {len(missing)} missing source(s): {preview}"
+                )
+
     evidence_coverage = summary.get("retrieval_evidence") or {}
     min_evidence_coverage = getattr(args, "min_evidence_coverage", None)
     if min_evidence_coverage is not None:
@@ -1672,6 +1732,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--top-k", type=int, default=None, help="覆盖 retrieval.top_k")
     p.add_argument("--collection", default="", help="评测 collection；默认取本地用户的默认知识库")
     p.add_argument("--kb-id", default="", help="按知识库 ID 选择评测 collection")
+    p.add_argument(
+        "--kb-name",
+        default="",
+        help="按知识库名称选择评测 collection（CI 使用固定评测库）",
+    )
+    p.add_argument(
+        "--fail-on-source-mismatch",
+        action="store_true",
+        help="评估集期望来源缺失时直接失败，禁止无质量结论的绿色门禁",
+    )
     p.add_argument(
         "--synthesize-demo",
         action="store_true",
@@ -1827,7 +1897,7 @@ def main():
     if args.retrieval_only:
         # 检索回归模式：lazy_llm 不加载生成模型（CPU 可跑，可与 UI 并存）
         pipeline = RAGPipeline.from_config(args.config, overrides=cfg, lazy_llm=True)
-        collection = resolve_eval_collection(args.collection, args.kb_id)
+        collection = resolve_eval_collection(args.collection, args.kb_id, args.kb_name)
         if collection:
             from src.factories import TenantAwareFactory
 
@@ -1861,7 +1931,7 @@ def main():
         # 生成式后端则在首次 answer() 时加载。此前默认 eager 会让
         # `llm.backend=extractive` 在评估入口直接报“未知后端”。
         pipeline = RAGPipeline.from_config(args.config, overrides=cfg, lazy_llm=True)
-        collection = resolve_eval_collection(args.collection, args.kb_id)
+        collection = resolve_eval_collection(args.collection, args.kb_id, args.kb_name)
         if collection:
             from src.factories import TenantAwareFactory
 

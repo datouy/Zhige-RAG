@@ -42,10 +42,10 @@ if errorlevel 1 (
     if errorlevel 3 exit /b 0
     if errorlevel 2 (
         echo 正在安装完整依赖（不含生成式 LLM）...
-        %PYTHON% -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+        %PYTHON% -m pip install -r requirements.lock.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
     ) else (
         echo 正在安装快速依赖...
-        %PYTHON% -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+        %PYTHON% -m pip install -r requirements.lock.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
     )
 )
 

@@ -260,6 +260,7 @@ class RetrievalConfig(_StrictModel):
     answer_cache_ttl_seconds: float = Field(86400.0, ge=0.0, le=604800.0)
     hyde_enabled: bool = False
     multiquery_enabled: bool = True
+    complex_query_expansion: bool = True
     max_query_variants: int = Field(3, ge=1, le=5)
     llm_query_rewrite: bool = True
     llm_query_rewrite_max_tokens: int = Field(96, ge=32, le=256)
