@@ -127,6 +127,17 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      openserp:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import json,time,pathlib; d=json.loads(pathlib.Path('/app/data/ingest_worker_heartbeat.json').read_text()); raise SystemExit(0 if time.time()-float(d['updated_at']) < 60 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     restart: unless-stopped
     networks:
       - chineseragkb-network
