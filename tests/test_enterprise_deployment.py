@@ -55,3 +55,9 @@ def test_runtime_images_include_postgres_backup_tools():
     for filename in ("Dockerfile", "Dockerfile.lite"):
         text = (ROOT / filename).read_text(encoding="utf-8")
         assert "postgresql-client" in text
+
+
+def test_ingest_worker_healthcheck_uses_worker_heartbeat():
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    worker_healthcheck = compose["services"]["ingest-worker"]["healthcheck"]["test"]
+    assert any("ingest_worker_heartbeat.json" in item for item in worker_healthcheck)
