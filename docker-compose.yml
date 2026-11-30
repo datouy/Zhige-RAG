@@ -72,7 +72,8 @@ services:
       - ./logs:/app/logs
       - ./config:/app/config:ro
       - ./ui/web:/app/ui/web:ro
-      - prometheus_multiprocess:/tmp/prometheus-multiprocess
+    tmpfs:
+      - /tmp/prometheus-multiprocess:mode=1777
       # Mount model cache (optional)
       # - ${MODEL_CACHE_DIR:-~/.cache}:/root/.cache:ro
     depends_on:
@@ -121,7 +122,8 @@ services:
       - ./data:/app/data
       - ./logs:/app/logs
       - ./config:/app/config:ro
-      - prometheus_multiprocess:/tmp/prometheus-multiprocess
+    tmpfs:
+      - /tmp/prometheus-multiprocess:mode=1777
     depends_on:
       postgres:
         condition: service_healthy
@@ -203,4 +205,3 @@ networks:
 volumes:
   postgres_data:
   redis_data:
-  prometheus_multiprocess:
