@@ -135,7 +135,7 @@ async def list_documents(
         raise HTTPException(status_code=500, detail=str(exc))
 
 
-@router.get("/api/v1/documents/{doc_id}/chunks", tags=["文档"])
+@router.get("/api/v1/documents/{doc_id:path}/chunks", tags=["文档"])
 async def get_document_chunks(
     doc_id: str,
     limit: int = 50,
