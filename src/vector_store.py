@@ -1027,6 +1027,20 @@ class ChromaStore(BaseVectorStore):
             with _CHROMA_CLIENT_LOCK:
                 if _CHROMA_CLIENTS.get(key) is self.client:
                     _CHROMA_CLIENTS.pop(key, None)
+                # Chroma 1.x 的 PersistentClient 仍通过进程级
+                # SharedSystemClient 复用底层 System。只丢弃 Client
+                # 包装对象会重新拿到同一个陈旧 HNSW 句柄，表现为持续
+                # “Error finding id”。这里仅移除当前持久化目录的
+                # System 缓存，让下一行构造出真正的新数据库连接。
+                try:
+                    from chromadb.api.shared_system_client import SharedSystemClient
+
+                    identifier = str(getattr(self.client, "_identifier", key))
+                    SharedSystemClient._identifier_to_system.pop(identifier, None)
+                except (ImportError, AttributeError, TypeError):
+                    logger.debug(
+                        "当前 Chroma 版本无法清理共享 System 缓存", exc_info=True
+                    )
             self.client = get_shared_chroma_client(key)
             self.collection = self.client.get_or_create_collection(
                 name=self.collection_name,

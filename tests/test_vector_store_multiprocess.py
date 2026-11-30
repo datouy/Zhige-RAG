@@ -136,6 +136,16 @@ def test_transient_retry_reopens_replacement_collection():
     assert fresh.calls == 1
 
 
+def test_reopen_replaces_chromadb_process_system(tmp_path):
+    store = _store(tmp_path, "reopen_system")
+    stale_system = store.client._system
+
+    replacement = store._reopen_collection_after_transient_error()
+
+    assert replacement is store.collection
+    assert store.client._system is not stale_system
+
+
 @pytest.mark.parametrize(
     "message",
     [
