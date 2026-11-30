@@ -25,6 +25,7 @@ class ChatApp {
         this.ingestJobs = [];
         this.tasksTimer = null;
         this.searchHits = [];
+        this.webSearchResults = [];
         this.searchSequence = 0;
         this.searchTimer = null;
         this.reconnectTimer = null;
@@ -65,6 +66,9 @@ class ChatApp {
             "mode-btn", "mode-menu", "mode-label", "search-modal", "search-input", "search-results",
             "export-btn",
             "import-modal", "import-form", "import-url-input", "import-url-submit",
+            "web-search-form", "web-search-input", "web-search-engine", "web-search-submit",
+            "web-search-status", "web-search-toolbar", "web-search-count", "web-search-results",
+            "web-search-select-all", "web-search-clear", "web-import-selected",
             "modal", "modal-title", "modal-body", "docs-modal", "docs-content", "docs-filter",
             "docs-kb-name", "docs-refresh", "docs-back", "docs-btn", "docs-source-filter", "settings-modal",
             "settings-result", "settings-save", "settings-reset", "llm-backend", "llm-remote",
@@ -186,6 +190,16 @@ class ChatApp {
         this.el["import-form"]?.addEventListener("submit", (event) => {
             event.preventDefault();
             this.importUrl(this.el["import-url-input"].value.trim());
+        });
+        this.el["web-search-form"]?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            this.searchWebResources();
+        });
+        this.el["web-search-select-all"]?.addEventListener("click", () => this.selectAllWebResults(true));
+        this.el["web-search-clear"]?.addEventListener("click", () => this.selectAllWebResults(false));
+        this.el["web-import-selected"]?.addEventListener("click", () => this.importSelectedWebResults());
+        this.el["web-search-results"]?.addEventListener("change", (event) => {
+            if (event.target.matches("[data-web-result]")) this.updateWebSelection();
         });
         this.el["docs-refresh"]?.addEventListener("click", () => this.loadDocs());
         this.el["docs-back"]?.addEventListener("click", () => this.loadDocs());
@@ -1632,8 +1646,168 @@ class ChatApp {
             return;
         }
         this.openModalElement(this.el["import-modal"]);
+        this.webSearchResults = [];
+        this.el["web-search-results"].innerHTML = "";
+        this.el["web-search-toolbar"].hidden = true;
+        this.el["web-search-input"].value = "";
+        this.setWebSearchStatus("", false);
         this.el["import-url-input"].value = "";
-        requestAnimationFrame(() => this.el["import-url-input"].focus());
+        requestAnimationFrame(() => this.el["web-search-input"].focus());
+    }
+
+    setWebSearchStatus(message, isError = false) {
+        const status = this.el["web-search-status"];
+        if (!status) return;
+        status.textContent = message || "";
+        status.classList.toggle("active", Boolean(message));
+        status.classList.toggle("error", Boolean(isError));
+    }
+
+    async searchWebResources() {
+        if (!this.currentKb) {
+            this.showAlert("请先选择知识库", "error");
+            return;
+        }
+        const query = this.el["web-search-input"].value.trim();
+        if (!query) return;
+        const button = this.el["web-search-submit"];
+        const oldLabel = button.textContent;
+        button.disabled = true;
+        button.textContent = "搜索中";
+        this.setWebSearchStatus("正在聚合公开网页搜索结果，首次启动浏览器可能较慢…");
+        try {
+            const data = await this.api("/web/search", {
+                method: "POST",
+                body: {
+                    query,
+                    engine: this.el["web-search-engine"].value || "auto",
+                    limit: 10,
+                    kb_id: this.currentKb.id,
+                },
+            });
+            this.webSearchResults = data.results || [];
+            this.renderWebSearchResults(data);
+        } catch (error) {
+            this.webSearchResults = [];
+            this.el["web-search-results"].innerHTML = "";
+            this.el["web-search-toolbar"].hidden = true;
+            this.setWebSearchStatus(`搜索失败：${error.message}`, true);
+        } finally {
+            button.disabled = false;
+            button.textContent = oldLabel;
+        }
+    }
+
+    renderWebSearchResults(data) {
+        const box = this.el["web-search-results"];
+        const results = this.webSearchResults;
+        const failed = data.meta?.engines_failed || [];
+        const took = Number(data.meta?.took_ms || 0);
+        const elapsed = took ? ` · ${(took / 1000).toFixed(1)} 秒` : "";
+        const failedText = failed.length ? ` · ${failed.length} 个引擎暂不可用` : "";
+        this.setWebSearchStatus(`找到 ${results.length} 条候选结果${elapsed}${failedText}`);
+        this.el["web-search-toolbar"].hidden = false;
+        if (!results.length) {
+            box.innerHTML = '<div class="web-result-empty">没有找到可导入的网页，请换关键词或指定搜索引擎。</div>';
+            this.updateWebSelection();
+            return;
+        }
+        box.innerHTML = results.map((item, index) => `
+            <label class="web-result">
+                <input type="checkbox" data-web-result="${index}" aria-label="选择 ${this.esc(item.title)}">
+                <span class="web-result-main">
+                    <span class="web-result-head">
+                        <span class="web-result-title">${this.esc(item.title || item.url)}</span>
+                        <span class="web-result-badge">${this.esc(item.engine || "web")} · #${Number(item.rank || index + 1)}</span>
+                    </span>
+                    <span class="web-result-url">${this.esc(item.display_url || item.domain || item.url)}</span>
+                    <span class="web-result-snippet">${this.esc(item.snippet || "打开来源页查看完整内容")}</span>
+                    ${item.already_imported ? '<span class="web-result-imported">当前知识库已有，可重新导入更新</span>' : ""}
+                </span>
+            </label>
+        `).join("");
+        this.updateWebSelection();
+    }
+
+    selectAllWebResults(checked) {
+        this.el["web-search-results"].querySelectorAll("[data-web-result]").forEach((input) => {
+            input.checked = checked;
+        });
+        this.updateWebSelection();
+    }
+
+    selectedWebResults() {
+        return Array.from(this.el["web-search-results"].querySelectorAll("[data-web-result]:checked"))
+            .map((input) => this.webSearchResults[Number(input.dataset.webResult)])
+            .filter(Boolean);
+    }
+
+    updateWebSelection() {
+        const selected = this.selectedWebResults();
+        this.el["web-search-count"].textContent = `${this.webSearchResults.length} 个结果 · 已选 ${selected.length}`;
+        this.el["web-import-selected"].disabled = !selected.length;
+    }
+
+    async importSelectedWebResults() {
+        if (!this.currentKb) return;
+        const selected = this.selectedWebResults();
+        if (!selected.length) return;
+        const button = this.el["web-import-selected"];
+        const oldLabel = button.textContent;
+        button.disabled = true;
+        button.textContent = `提交中 0/${selected.length}`;
+        this.setWebSearchStatus(`正在提交 ${selected.length} 个网页入库任务…`);
+        try {
+            const queued = await this.api("/ingest/urls", {
+                method: "POST",
+                body: {
+                    urls: selected.map((item) => ({ url: item.url, title: item.title })),
+                    kb_id: this.currentKb.id,
+                    timeout: 30,
+                },
+            });
+            const failures = [...(queued.failures || [])];
+            let docs = 0;
+            let ingested = 0;
+            let changed = 0;
+            let unchanged = 0;
+            const jobs = queued.jobs || [];
+            for (let index = 0; index < jobs.length; index += 1) {
+                const job = jobs[index];
+                button.textContent = `导入中 ${index + 1}/${jobs.length}`;
+                try {
+                    const result = await this.waitForIngestJob(job.job_id, job.title || job.url, index + 1, jobs.length);
+                    docs += Number(result.docs || 0);
+                    ingested += Number(result.ingested ?? result.chunks ?? 0);
+                    changed += Number(result.changed || 0);
+                    unchanged += Number(result.unchanged || 0);
+                    const source = this.webSearchResults.find((item) => item.url === job.url);
+                    if (source) source.already_imported = true;
+                } catch (error) {
+                    failures.push(`${job.title || job.url}：${error.message}`);
+                }
+            }
+            this.renderWebSearchResults({
+                meta: {},
+            });
+            if (failures.length) {
+                this.setWebSearchStatus(`${docs} 篇完成，${failures.length} 个失败：${failures[0]}`, true);
+                this.showAlert(`批量导入完成 ${docs} 篇，${failures.length} 个失败`, "error");
+            } else {
+                const summary = this.ingestResultText({ docs, ingested, changed, unchanged }) || "网页已导入知识库";
+                this.setWebSearchStatus(summary);
+                this.showAlert(summary);
+                this.closeAllModals();
+            }
+            await this.loadKnowledgeBases();
+        } catch (error) {
+            this.setWebSearchStatus(`导入失败：${error.message}`, true);
+        } finally {
+            button.disabled = false;
+            button.textContent = oldLabel;
+            this.updateWebSelection();
+            this.setIngestStatus("", 0, false);
+        }
     }
 
     async importUrl(url, kbId = this.currentKb?.id) {
@@ -1645,7 +1819,7 @@ class ChatApp {
         try {
             let result = await this.api("/ingest/url", {
                 method: "POST",
-                body: { url, kb_id: kbId, background: true },
+                body: { url, kb_id: kbId, background: true, timeout: 30 },
             });
             if (result.job_id) {
                 result = await this.waitForIngestJob(result.job_id, result.title || url);

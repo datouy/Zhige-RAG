@@ -103,6 +103,32 @@ document_loader:
     timeout: 300.0          # 单文件整体超时（秒），大 PDF 解析较慢
     fallback_on_error: true # 失败/无产出时回落到传统引擎（建议保持 true）
 
+# ------------------ 全网搜索与网页提取 ------------------
+# OpenSERP 是独立的 MIT 许可自托管搜索服务：
+#   Windows: pwsh -File scripts/openserp.ps1 start
+#   Docker:  docker compose up -d openserp
+#
+# 网址入库会先尝试 document_loader.url 的内置 SSRF 防护抓取器；页面无正文、
+# 内容过短或静态抓取失败时，再回退到 OpenSERP 的浏览器正文提取。搜索与提取
+# 入口都会做 URL 安全校验，不能借搜索服务访问内网。
+web_search:
+  enabled: true
+  provider: "openserp"
+  base_url: "http://127.0.0.1:7000"
+  engines:
+    - "baidu"
+    - "bing"
+    - "duckduckgo"
+    - "google"
+  mode: "balanced"         # balanced=并行聚合，any=按顺序回退，fast=最快引擎
+  lang: "zh-CN"
+  region: "CN"
+  timeout: 30.0
+  extract_enabled: true    # 内置抓取无正文或内容过短时，用 OpenSERP 渲染提取
+  extract_mode: "auto"     # auto=HTTP 优先并按需渲染，fast=仅 HTTP，rendered=浏览器
+  extract_min_chars: 200   # 内置提取少于此长度时尝试浏览器渲染
+  # api_token: ""          # 仅在 OpenSERP 前置了鉴权代理时设置
+
 # ------------------ 文本分块（优化版）------------------
 # 
 # 关键优化：

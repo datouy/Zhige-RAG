@@ -59,6 +59,12 @@ if not exist "models\bge-small-zh-v1.5-onnx\onnx\model_quantized.onnx" (
 
 REM 启动服务
 echo.
+echo [启动] OpenSERP 全网搜索服务...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\openserp.ps1" start
+if errorlevel 1 (
+    echo [警告] OpenSERP 启动失败；单个网址导入仍可用，网页搜索不可用
+)
+echo.
 echo [启动] 知阁服务...
 echo.
 echo   访问地址：http://localhost:8000
@@ -68,5 +74,6 @@ echo.
 REM 使用后台启动并打开浏览器
 start "" "http://localhost:8000"
 %PYTHON% -m uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\openserp.ps1" stop
 
 pause

@@ -25,6 +25,7 @@ URL 导入是典型的 **SSRF 高危入口** —— 攻击者让服务器去请�
 """
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import re
 import socket
@@ -185,14 +186,29 @@ def fetch_html(
 
             chunks: List[bytes] = []
             total = 0
+            transport_truncated = False
             while True:
-                block = resp.read(65536)
+                try:
+                    block = resp.read(65536)
+                except http.client.IncompleteRead as exc:
+                    # 部分站点（如 GitHub）会提前结束 chunked 响应。Python
+                    # 的 read() 在此时抛异常，但 exc.partial 里已有可解析内容；
+                    # 丢弃它会把正常网页误判为抓取失败。
+                    block = exc.partial
+                    transport_truncated = True
+                    if not block:
+                        raise WebFetchError(
+                            "页面传输提前结束且没有收到正文，请稍后重试"
+                        ) from exc
                 if not block:
                     break
                 total += len(block)
                 if total > max_bytes:
                     raise WebFetchError(f"页面超过大小上限（{max_bytes // 1024} KB）")
                 chunks.append(block)
+                if transport_truncated:
+                    logger.warning("网页传输提前结束，使用已收到的 %d 字节: %s", total, url)
+                    break
             raw = b"".join(chunks)
             final_url = resp.geturl() or url
     except urllib.error.HTTPError as exc:

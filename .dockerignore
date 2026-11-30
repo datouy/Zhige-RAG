@@ -61,6 +61,11 @@ LICENSE
 logs/
 *.log
 
+# Local audit and working archives
+.enterprise-audit/
+thesis_revision/
+.openserp/
+
 # Data (keep structure but ignore content)
 data/
 !data/.gitkeep

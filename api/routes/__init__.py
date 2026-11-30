@@ -21,6 +21,7 @@
 - ``team``         : 可选团队认证、成员角色、知识库共享与 MCP 审批
 - ``onboarding``   : 首次体验与示例知识库
 - ``admin``        : 质量治理、审计、评估和工作区备份恢复
+- ``web``          : OpenSERP 全网关键词搜索与候选资源发现
 """
 from .admin import router as admin_router
 from .agent import router as agent_router
@@ -37,6 +38,7 @@ from .saved_agents import router as saved_agents_router
 from .settings import router as settings_router
 from .system import router as system_router
 from .team import router as team_router
+from .web import router as web_router
 
 __all__ = [
     "admin_router",
@@ -54,4 +56,5 @@ __all__ = [
     "settings_router",
     "system_router",
     "team_router",
+    "web_router",
 ]

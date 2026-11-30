@@ -390,6 +390,10 @@ def apply_env_overrides(cfg: dict) -> dict:
         # ---- 存储路径（容器 / 测试环境隔离）----
         "VECTOR_STORE_PERSIST_DIR": ("vector_store", "persist_directory"),
         "RAW_DOCS_DIR": ("paths", "raw_docs"),
+          # ---- 全网搜索 / 网页提取 ----
+          "WEB_SEARCH_ENABLED": ("web_search", "enabled"),
+          "OPENSERP_BASE_URL": ("web_search", "base_url"),
+          "OPENSERP_TIMEOUT": ("web_search", "timeout"),
     }
     for env_key, path in mapping.items():
         val = os.environ.get(env_key)

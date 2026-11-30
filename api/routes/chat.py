@@ -1136,6 +1136,21 @@ class IngestURLBody(BaseModel):
     timeout: float = Field(15.0, ge=1.0, le=60.0, description="抓取超时（秒）")
 
 
+class WebURLItem(BaseModel):
+    """A selected public-web search result."""
+
+    url: str = Field(..., min_length=4, max_length=2048)
+    title: Optional[str] = Field(None, max_length=500)
+
+
+class IngestURLsBody(BaseModel):
+    """Batch import selected web resources."""
+
+    urls: List[WebURLItem] = Field(..., min_length=1, max_length=20)
+    kb_id: Optional[str] = None
+    timeout: float = Field(30.0, ge=1.0, le=60.0)
+
+
 @router.post("/api/v1/ingest/url", tags=["文档"])
 async def ingest_url(
     body: IngestURLBody,
@@ -1189,11 +1204,11 @@ async def ingest_url(
 
             def _bg_url(reporter) -> Dict[str, Any]:
                 from src.document_loader import Document as _Doc
-                from src.web_loader import fetch_and_extract as _fetch2
+                from src.web_search import fetch_page_for_ingest as _fetch2
                 reporter(0.1, "fetch")
                 _url_cfg = (_cfg_snapshot.get("document_loader") or {}).get("url") or {}
                 page = _fetch2(
-                    _body_url, timeout=_body_timeout,
+                    _cfg_snapshot, _body_url, timeout=_body_timeout,
                     max_bytes=int(_url_cfg.get("max_bytes", 5 * 1024 * 1024)),
                     allow_private=bool(_url_cfg.get("allow_private", False)),
                     max_chars=int(_url_cfg.get("max_chars", 200000)))
@@ -1203,6 +1218,8 @@ async def ingest_url(
                     "source": source, "filepath": source, "filename": title,
                     "title": title, "ext": ".url", "url": page["url"],
                     "final_url": source,
+                    "extractor": page.get("extractor", "builtin"),
+                    "doc_status": "active",
                     "acl": _cfg_snapshot.get("data_quality", {}).get("default_acl", "*")})]
                 reporter(0.4, "chunk")
                 _split = get_splitter(_cfg_snapshot)
@@ -1232,6 +1249,7 @@ async def ingest_url(
                 _maybe_trigger_kg_build(_uid, _cfg_snapshot)
                 return {"url": page["url"], "final_url": source, "title": title,
                         "chars": int(page["chars"]), "docs": len(docs),
+                        "extractor": page.get("extractor", "builtin"),
                         "chunks": len(chunks), "ingested": n,
                         "changed": incremental["changed"],
                         "unchanged": incremental["unchanged"], "kb_id": _kbid}
@@ -1245,10 +1263,12 @@ async def ingest_url(
         allow_private = bool(url_cfg.get("allow_private", False))
 
         from src.document_loader import Document
-        from src.web_loader import WebFetchError, fetch_and_extract
+        from src.web_loader import WebFetchError
+        from src.web_search import fetch_page_for_ingest
 
         def _fetch() -> Dict[str, Any]:
-            return fetch_and_extract(
+            return fetch_page_for_ingest(
+                cfg,
                 body.url,
                 timeout=body.timeout,
                 max_bytes=int(url_cfg.get("max_bytes", 5 * 1024 * 1024)),
@@ -1275,6 +1295,8 @@ async def ingest_url(
                     "ext": ".url",
                     "url": page["url"],
                     "final_url": source,
+                    "extractor": page.get("extractor", "builtin"),
+                    "doc_status": "active",
                     "acl": cfg.get("data_quality", {}).get("default_acl", "*"),
                 },
             )
@@ -1331,6 +1353,7 @@ async def ingest_url(
             "final_url": source,
             "title": title,
             "chars": int(page["chars"]),
+            "extractor": page.get("extractor", "builtin"),
             "docs": len(docs),
             "chunks": len(chunks),
             "ingested": n,
@@ -1343,6 +1366,64 @@ async def ingest_url(
     except Exception as exc:
         logger.error("网页入库失败: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@router.post("/api/v1/ingest/urls", status_code=201, tags=["文档"])
+@limiter.limit("20/minute")
+async def ingest_urls(
+    request: Request,
+    body: IngestURLsBody,
+    current_user: User = Depends(require_editor),
+) -> Dict[str, Any]:
+    """Queue 1-20 selected search results as independent URL ingest jobs."""
+    del request
+    from src.web_search import normalize_result_url
+
+    seen = set()
+    accepted: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+    for item in body.urls:
+        normalized = normalize_result_url(item.url)
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        try:
+            queued = await ingest_url(
+                IngestURLBody(
+                    url=normalized,
+                    title=item.title,
+                    kb_id=body.kb_id,
+                    background=True,
+                    timeout=body.timeout,
+                ),
+                current_user=current_user,
+            )
+            accepted.append(
+                {
+                    "url": normalized,
+                    "title": item.title or "",
+                    "job_id": queued.get("job_id"),
+                    "status": queued.get("status", "queued"),
+                    "poll": queued.get("poll"),
+                    "kb_id": queued.get("kb_id"),
+                }
+            )
+        except HTTPException as exc:
+            failures.append({"url": normalized, "error": str(exc.detail)})
+        except Exception as exc:  # noqa: BLE001 - keep the remaining selections usable
+            logger.warning("批量网页任务提交失败 url=%s: %s", normalized, exc)
+            failures.append({"url": normalized, "error": "提交入库任务失败"})
+
+    if not accepted:
+        detail = failures[0]["error"] if failures else "没有可导入的有效网址"
+        raise HTTPException(status_code=503, detail=detail)
+    return {
+        "accepted": len(accepted),
+        "failed": len(failures),
+        "jobs": accepted,
+        "failures": failures,
+        "kb_id": accepted[0].get("kb_id") if accepted else body.kb_id,
+    }
 
 
 @router.post("/api/v1/ingest/dir", tags=["文档"])

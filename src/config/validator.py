@@ -326,6 +326,71 @@ class EvaluationConfig(_StrictModel):
     )
 
 
+# ======================== 全网搜索配置 ========================
+
+class WebSearchConfig(_StrictModel):
+    """OpenSERP 自托管搜索与网页正文提取配置。"""
+
+    enabled: bool = Field(True, description="是否启用全网搜索")
+    provider: str = Field("openserp", description="搜索服务提供方")
+    base_url: str = Field("http://127.0.0.1:7000", description="OpenSERP 服务地址")
+    engines: List[str] = Field(
+        default_factory=lambda: ["baidu", "bing", "duckduckgo", "google"],
+        description="多引擎聚合时使用的搜索引擎",
+    )
+    mode: str = Field("balanced", description="balanced / any / fast")
+    lang: str = Field("zh-CN", description="搜索语言")
+    region: str = Field("CN", description="搜索地区")
+    timeout: float = Field(30.0, ge=1.0, le=120.0, description="OpenSERP 请求超时（秒）")
+    extract_enabled: bool = Field(True, description="是否使用 OpenSERP 提取网页正文")
+    extract_mode: str = Field("auto", description="auto / fast / rendered")
+    extract_min_chars: int = Field(
+        200, ge=1, le=200000, description="触发浏览器渲染提取的最小正文长度"
+    )
+    api_token: Optional[str] = Field(None, description="OpenSERP 前置鉴权代理使用的令牌")
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized != "openserp":
+            raise ValueError("web_search.provider 当前仅支持 openserp")
+        return normalized
+
+    @field_validator("engines")
+    @classmethod
+    def validate_engines(cls, values: List[str]) -> List[str]:
+        supported = {"google", "bing", "baidu", "duckduckgo", "yandex", "ecosia"}
+        normalized: List[str] = []
+        for value in values:
+            name = str(value).strip().lower()
+            if name in {"duck", "ddg"}:
+                name = "duckduckgo"
+            if name not in supported:
+                raise ValueError(f"web_search.engines 包含不支持的引擎: {value}")
+            if name not in normalized:
+                normalized.append(name)
+        if not normalized:
+            raise ValueError("web_search.engines 至少配置一个搜索引擎")
+        return normalized
+
+    @field_validator("mode")
+    @classmethod
+    def validate_mode(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"balanced", "any", "fast"}:
+            raise ValueError("web_search.mode 必须是 balanced、any 或 fast")
+        return normalized
+
+    @field_validator("extract_mode")
+    @classmethod
+    def validate_extract_mode(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"auto", "fast", "rendered"}:
+            raise ValueError("web_search.extract_mode 必须是 auto、fast 或 rendered")
+        return normalized
+
+
 class ConfigSchema(_StrictModel):
     """主配置 Schema。"""
     project: ProjectConfig = Field(default_factory=ProjectConfig)
@@ -343,6 +408,7 @@ class ConfigSchema(_StrictModel):
     rag: RAGConfig = Field(default_factory=RAGConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
+    web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     ui: UIConfig = Field(default_factory=UIConfig)
     knowledge_graph: KnowledgeGraphConfig = Field(default_factory=KnowledgeGraphConfig)
     cors: CORSConfig = Field(default_factory=CORSConfig)
