@@ -256,17 +256,48 @@
     </div>
 
     <div id="import-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="import-title">
-        <div class="modal-content compact-modal">
+        <div class="modal-content web-import-modal">
             <div class="modal-header">
-                <h2 id="import-title">导入网页</h2>
+                <div>
+                    <h2 id="import-title">搜索并导入网页</h2>
+                    <span class="modal-subtitle">从多个搜索引擎发现资料，勾选后批量写入当前知识库</span>
+                </div>
                 <button class="modal-close icon-button" type="button" aria-label="关闭">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
                 </button>
             </div>
-            <form id="import-form" class="stack-form">
-                <input id="import-url-input" class="form-control" type="url" inputmode="url" placeholder="https://" aria-label="网页地址" required>
-                <button id="import-url-submit" class="btn btn-primary" type="submit">导入</button>
-            </form>
+            <div class="web-import-body">
+                <form id="web-search-form" class="web-search-form">
+                    <input id="web-search-input" class="form-control" type="search" maxlength="200" placeholder="输入关键词，例如：2026 企业知识库安全规范" aria-label="搜索关键词" required>
+                    <select id="web-search-engine" class="form-control" aria-label="搜索引擎">
+                        <option value="auto">多引擎聚合</option>
+                        <option value="baidu">百度</option>
+                        <option value="bing">Bing</option>
+                        <option value="google">Google</option>
+                        <option value="duckduckgo">DuckDuckGo</option>
+                        <option value="yandex">Yandex</option>
+                        <option value="ecosia">Ecosia</option>
+                    </select>
+                    <button id="web-search-submit" class="btn btn-primary" type="submit">全网搜索</button>
+                </form>
+                <div id="web-search-status" class="web-search-status" role="status" aria-live="polite"></div>
+                <div id="web-search-toolbar" class="web-search-toolbar" hidden>
+                    <span id="web-search-count">0 个结果</span>
+                    <div class="web-search-actions">
+                        <button id="web-search-select-all" class="btn btn-ghost btn-sm" type="button">全选本页</button>
+                        <button id="web-search-clear" class="btn btn-ghost btn-sm" type="button">清空选择</button>
+                        <button id="web-import-selected" class="btn btn-primary btn-sm" type="button" disabled>导入所选</button>
+                    </div>
+                </div>
+                <div id="web-search-results" class="web-search-results"></div>
+                <div class="web-url-fallback">
+                    <span>已知网址</span>
+                    <form id="import-form" class="web-url-form">
+                        <input id="import-url-input" class="form-control" type="url" inputmode="url" placeholder="https://example.com/article" aria-label="网页地址" required>
+                        <button id="import-url-submit" class="btn btn-secondary" type="submit">直接导入</button>
+                    </form>
+                </div>
+            </div>
         </div>
     </div>
 

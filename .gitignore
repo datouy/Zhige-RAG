@@ -125,3 +125,6 @@ data/.secrets_key
 data/ingest_jobs.json
 data/ingest_jobs.json.tmp
 
+# OpenSERP local Windows runtime (downloaded by scripts/openserp.ps1)
+.openserp/
+

@@ -354,6 +354,7 @@ from api.routes import (
     settings_router,
     system_router,
     team_router,
+    web_router,
 )
 
 # 直接使用子路由里写明的 ``Depends(get_current_user)``：每个端点都要拿
@@ -364,6 +365,7 @@ app.include_router(kb_router)
 app.include_router(chat_router)
 app.include_router(connectors_router)
 app.include_router(documents_router)
+app.include_router(web_router)
 app.include_router(kg_router)
 app.include_router(agent_router)
 app.include_router(saved_agents_router)

@@ -110,6 +110,25 @@ def main() -> int:
                    capture_output=True)
     time.sleep(2)
 
+    openserp_managed = False
+    openserp_script = ROOT / "scripts" / "openserp.ps1"
+    search_enabled = os.getenv("WEB_SEARCH_ENABLED", "true").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    if search_enabled and os.name == "nt" and openserp_script.exists():
+        print("\n[OpenSERP] 启动全网搜索服务 ...")
+        started = subprocess.run(
+            [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(openserp_script), "start",
+            ],
+            cwd=str(ROOT),
+            check=False,
+        )
+        openserp_managed = started.returncode == 0
+        if not openserp_managed:
+            print("  [warn] OpenSERP 启动失败；网页搜索暂不可用，普通网址导入仍会回退内置抓取器")
+
     backend_env = dict(os.environ, HF_ENDPOINT="https://hf-mirror.com")
     frontend_env = dict(os.environ, HF_ENDPOINT="https://hf-mirror.com",
                         STREAMLIT_SERVER_PORT="8501",
@@ -258,6 +277,16 @@ def main() -> int:
         if proc.poll() is None:
             proc.terminate()
         print(f"  - {name} 已停止")
+
+    if openserp_managed:
+        subprocess.run(
+            [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(openserp_script), "stop",
+            ],
+            cwd=str(ROOT),
+            check=False,
+        )
 
     print("\n  Done.")
     return 0

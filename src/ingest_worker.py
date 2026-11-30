@@ -158,7 +158,7 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
     from api.deps import get_splitter
     from src.data_quality import run_data_pipeline
     from src.document_loader import Document
-    from src.web_loader import fetch_and_extract
+    from src.web_search import fetch_page_for_ingest
 
     cfg = _runtime()
     kb, store = _store_for(job, cfg)
@@ -168,7 +168,8 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
         raise ValueError("网页任务缺少 URL")
     url_cfg = (cfg.get("document_loader") or {}).get("url") or {}
     report(0.1, "fetch")
-    page = fetch_and_extract(
+    page = fetch_page_for_ingest(
+        cfg,
         url,
         timeout=float(meta.get("timeout") or 15.0),
         max_bytes=int(url_cfg.get("max_bytes", 5 * 1024 * 1024)),
@@ -189,6 +190,8 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
                 "ext": ".url",
                 "url": page["url"],
                 "final_url": source,
+                "extractor": page.get("extractor", "builtin"),
+                "doc_status": "active",
                 "acl": (cfg.get("data_quality") or {}).get("default_acl", "*"),
             },
         )
@@ -225,6 +228,7 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
         "final_url": source,
         "title": title,
         "chars": int(page["chars"]),
+        "extractor": page.get("extractor", "builtin"),
         "docs": 1,
         "chunks": len(chunks),
         "ingested": inserted,

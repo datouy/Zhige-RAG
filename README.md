@@ -45,7 +45,7 @@
 | **重排序** | 可选 bge 交叉编码重排，或 **d1 决策重排**（`score` 原语，毫秒级）；带最低相关度过滤（抑制"带引用的编造"） |
 | **d1 决策层** | 可选：用决策原语（`noul`/`choice`/`score`）增强**重排 / 意图路由 / Agent 工具调度 / 答案校验 / 检索充分性 / 差评分流 / 入库质检**七处；支持原生 d1-3B 或用现有本地模型模拟 |
 | **扫描件 OCR** | 图片型 PDF（扫描件 / 拍照件 / 传真件）自动补 OCR，**混合型 PDF 逐页补齐** |
-| **网页导入** | 粘贴 URL 直接入库，自动提取正文并剥离导航/页脚噪声；内置 SSRF 防护 |
+| **全网搜索与网页导入** | OpenSERP 聚合多搜索引擎；勾选候选后批量入库，也支持直接粘贴 URL；内置 SSRF 防护与浏览器渲染回退 |
 | **增量数据源** | GitHub / S3 兼容存储 / 飞书 Wiki / Confluence，加密保存凭据、按游标只重嵌变更内容 |
 | **多知识库** | 按主题分库（人事制度 / 产品手册 / 客户合同），各自独立向量库，互不串数据 |
 | **会话管理** | 会话列表 / 自动标题 / 历史回看 / 重命名 / 删除，问答持久化 |
@@ -238,6 +238,46 @@ python scripts/start_all.py      # Windows 也可双击 start.bat
 
 日志：`logs/backend.log`、`logs/frontend.log`
 
+### 4. 全网搜索与批量导入
+
+知阁通过自托管的 [OpenSERP](https://github.com/karust/openserp)
+（MIT License）聚合 Google、Bing、百度、DuckDuckGo、Yandex 和 Ecosia。
+搜索结果会返回结构化候选，勾选后每篇网页作为独立后台任务抓取正文、分块并写入当前知识库。
+
+Windows 本地模式会自动安装并启动固定版本 OpenSERP；也可以手动管理：
+
+```powershell
+pwsh -File scripts/openserp.ps1 install
+pwsh -File scripts/openserp.ps1 start
+pwsh -File scripts/openserp.ps1 status
+pwsh -File scripts/openserp.ps1 stop
+```
+
+`start.bat` 和 `python scripts/start_all.py` 在 `WEB_SEARCH_ENABLED=true` 时会自动启动
+OpenSERP。原生二进制与日志存放在 `.openserp/`，该目录不会进入 Git。
+
+Docker Compose 会基于 OpenSERP `0.8.22` 官方发布包校验 SHA256 后构建本地轻量镜像，
+并提供 `http://openserp:7000` 供 API 与 worker 使用：
+
+```bash
+docker compose up -d openserp
+```
+
+界面操作：点击左侧“导入网页” → 输入关键词并选择多引擎聚合或单个引擎 → 搜索 →
+勾选结果 → “导入所选”。也可以在弹窗底部直接粘贴网址。单次最多提交 20 个网页。
+
+相关 API：
+
+| 方法 | 路径 | 作用 |
+|------|------|------|
+| GET | `/api/v1/web/search/status` | 检查 OpenSERP 与各引擎状态 |
+| POST | `/api/v1/web/search` | 搜索公开网页并标记当前知识库已有来源 |
+| POST | `/api/v1/ingest/urls` | 最多提交 20 个候选，分别创建后台入库任务 |
+| GET | `/api/v1/ingest/jobs/{job_id}` | 查询单篇网页的抓取、分块与写入进度 |
+
+网页入库优先使用内置 SSRF 防护抓取器；页面没有可用正文、内容过短或静态抓取失败时，
+再使用 OpenSERP 的 HTTP / 浏览器渲染提取。重定向到内网或保留地址仍会被拒绝。
+
 ---
 
 ## 界面
@@ -245,7 +285,7 @@ python scripts/start_all.py      # Windows 也可双击 start.bat
 默认仍是**本地模式，无需登录**。团队模式只通过环境变量显式开启，不会改变单机用法。
 
 - **地址**：http://localhost:8000
-- **能力**：多知识库切换 · 会话列表与历史回看 · 文件上传 · 网页导入 ·
+- **能力**：多知识库切换 · 会话列表与历史回看 · 文件上传 · 全网搜索与批量网页导入 ·
   **界面上切换模型** · 流式问答 · 证据卡 · 引用溯源 · Agent 模板 · 管理后台
 - 数据默认归属一个固定的「本地用户」，并给予不限额度 —— 这是你自己的机器。
 
@@ -398,6 +438,9 @@ data_quality:
 | `ZHIGE_SESSION_DAYS` | 团队会话有效天数 | 默认 7 |
 | `ZHIGE_BACKUP_MAX_MB` | 备份包大小上限 | 默认 2048 MB |
 | `ZHIGE_RESTORE_MAX_MB` | 恢复包解压后大小上限 | 默认 4096 MB |
+| `WEB_SEARCH_ENABLED` | `true` / `false` | 是否启用 OpenSERP 全网搜索 |
+| `OPENSERP_BASE_URL` | OpenSERP 服务地址 | 本机默认 `http://127.0.0.1:7000` |
+| `OPENSERP_TIMEOUT` | OpenSERP 请求超时秒数 | 默认 30 |
 
 **用环境变量覆盖（容器化推荐，不必改配置文件）：**
 
@@ -512,6 +555,9 @@ docker compose up -d
 compose 默认配置为 `LLM_BACKEND=extractive` + `EMBEDDING_BACKEND=onnx`，
 不需要宿主机上的 Ollama，也不需要 GPU。
 
+Compose 同时启动固定版本 OpenSERP。API 与入库 worker 通过容器网络访问
+`http://openserp:7000`；宿主机只映射 `127.0.0.1:7000`，不会对公网直接暴露搜索服务。
+
 数据库口令通过 `POSTGRES_PASSWORD` 注入：未设置时 compose 会直接报错退出，
 而不是静默用弱口令启动。
 
@@ -536,7 +582,7 @@ Zhige-RAG/
 ├── api/                     FastAPI 服务
 │   ├── main.py              应用装配（中间件 / 路由 / 生命周期）
 │   ├── deps.py              单例与共享依赖（模型、向量库、Pipeline）
-│   └── routes/              各业务路由
+│   └── routes/              各业务路由（含 web.py 全网搜索）
 ├── src/                     领域层
 │   ├── rag_pipeline.py      检索 → 重排 → 组装上下文 → 生成 → 校验
 │   ├── decision_provider.py d1 决策原语（noul/choice/score）抽象与后端
@@ -550,6 +596,7 @@ Zhige-RAG/
 │   ├── vector_store.py      Chroma + BM25 + RRF 混合检索
 │   ├── document_loader.py   多格式解析（含扫描件 OCR 兜底）
 │   ├── web_loader.py        网页抓取与正文提取（含 SSRF 防护）
+│   ├── web_search.py        OpenSERP 搜索、状态与正文渲染提取
 │   ├── kb_service.py        知识库与会话的业务逻辑
 │   ├── kg/                  知识图谱（抽取 / 存储 / 检索 / GraphRAG）
 │   ├── agent/               ReAct Agent 与工具注册表
@@ -557,6 +604,7 @@ Zhige-RAG/
 ├── scripts/                 离线工具（不被运行时导入）
 │   ├── quickstart.py        一键启动
 │   ├── doctor.py            环境自检 ← 出问题先跑这个
+│   ├── openserp.ps1         Windows 安装 / 启动 / 停止 OpenSERP
 │   ├── ingest.py            文档入库
 │   ├── evaluate.py          效果评估
 │   ├── seed_eval_corpus.py  固定评测语料
@@ -610,7 +658,9 @@ Zhige-RAG/
 ## 已知限制
 
 - **扫描件依赖 OCR**：图片型 PDF 的文本提取需要 OCR（已包含在锁定依赖中）。
-- **网页导入只覆盖静态 HTML**：纯前端渲染（SPA）的页面抓不到正文。
+- **公网搜索受上游影响**：搜索引擎可能触发限流、验证码或单引擎失败；多引擎聚合会返回
+  可用结果并提示失败引擎，可稍后重试或切换指定引擎。
+- **网页提取受页面形态影响**：登录页、付费墙、反爬页面或极重的交互式站点仍可能无法提取正文。
 - **连接器按轮询同步**：当前不接收 GitHub/Feishu/Confluence Webhook，适合由
   界面手动触发，或通过 `scripts/sync_connectors.py` 与 CronJob 定时运行。
 - **连接器凭据不随备份导出**：恢复工作区时需要保持同一个 `ZHIGE_SECRETS_KEY`

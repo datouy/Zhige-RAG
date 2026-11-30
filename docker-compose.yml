@@ -1,8 +1,6 @@
 # ============================================================
 # ChineseRAGKB docker-compose - Production deployment
 # ============================================================
-version: '3.8'
-
 services:
   api:
     build:
@@ -50,6 +48,9 @@ services:
       - INGEST_EXECUTION_MODE=worker
       - INGEST_WORKERS=${INGEST_WORKERS:-2}
       - INGEST_MAX_PENDING=${INGEST_MAX_PENDING:-100}
+      - WEB_SEARCH_ENABLED=${WEB_SEARCH_ENABLED:-true}
+      - OPENSERP_BASE_URL=http://openserp:7000
+      - OPENSERP_TIMEOUT=${OPENSERP_TIMEOUT:-30}
       - ZHIGE_BACKUP_KEY_FILE=/app/data/.backup-key
       - ZHIGE_BACKUP_ENCRYPTION=required
       - ZHIGE_TENANT_QUOTA_ENABLED=true
@@ -79,6 +80,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      openserp:
+        condition: service_started
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health/live')"]
@@ -107,6 +110,9 @@ services:
       - PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus-multiprocess
       - INGEST_EXECUTION_MODE=worker
       - INGEST_MAX_PENDING=${INGEST_MAX_PENDING:-100}
+      - WEB_SEARCH_ENABLED=${WEB_SEARCH_ENABLED:-true}
+      - OPENSERP_BASE_URL=http://openserp:7000
+      - OPENSERP_TIMEOUT=${OPENSERP_TIMEOUT:-30}
       - VECTOR_STORE_PERSIST_DIR=/app/data/chroma
       - DATA_PATH=/app/data/raw
       - LOG_PATH=/app/logs/ingest-worker.log
@@ -143,6 +149,19 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    restart: unless-stopped
+    networks:
+      - chineseragkb-network
+
+  openserp:
+    build:
+      context: ./docker/openserp
+      dockerfile: Dockerfile
+    image: agent-openserp:0.8.22
+    container_name: chineseragkb-openserp
+    command: ["serve", "-a", "0.0.0.0", "-p", "7000"]
+    ports:
+      - "127.0.0.1:7000:7000"
     restart: unless-stopped
     networks:
       - chineseragkb-network
