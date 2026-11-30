@@ -349,6 +349,13 @@ def run_data_pipeline(
         _pid = _hl.md5(_key.encode("utf-8")).hexdigest()[:16]
         for ck in splitter.split_text(d.content, metadata=md):
             ck_md = dict(ck.metadata or {})
+            # 检索层默认要求 doc_status=active。所有入库入口（网页、上传、
+            # 目录、内置示例）都必须在分块级携带同一安全元数据，不能只依赖
+            # 各调用方手工补齐，否则某一路缺少状态时会“入库成功但检索不到”。
+            ck_md["doc_status"] = str(md.get("doc_status") or "active")
+            ck_md["acl"] = str(
+                md.get("acl") or dq_cfg.get("default_acl") or "*"
+            )
             ck_md.setdefault("parent_id", _pid)
             if "parent_text" not in ck_md:
                 ck_md["parent_text"] = _parent_text_by_key.get(_key, "") or ""

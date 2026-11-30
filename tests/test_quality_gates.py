@@ -5,12 +5,16 @@ import math
 from starlette.websockets import WebSocketDisconnect
 
 from api.routes.chat import _is_websocket_disconnect_error, _query_audit_fingerprint
+from api.routes.documents import router as documents_router
+from src.data_quality import run_data_pipeline
+from src.document_loader import Document
 from src.query_router import (
     SECURITY_REFUSAL_ANSWER,
     classify_query,
     is_security_boundary_query,
 )
 from src.rag_pipeline import RAGPipeline
+from src.text_splitter import Chunk
 from src.agent.builtin_tools import (
     GetDocumentChunksTool,
     ListDocumentsTool,
@@ -41,6 +45,34 @@ class _PromptStub:
     @staticmethod
     def format_citation(**kwargs):
         return f"[{kwargs['index']}] {kwargs['title']}（来源：{kwargs['source']}，第 {kwargs['page']}）"
+
+
+class _SingleChunkSplitter:
+    def split_text(self, text: str, metadata: dict | None = None) -> list[Chunk]:
+        return [Chunk(text=text, index=0, metadata=dict(metadata or {}))]
+
+
+def test_ingest_pipeline_adds_security_metadata_to_every_chunk():
+    chunks, _report = run_data_pipeline(
+        [
+            Document(
+                page=1,
+                content="网页正文",
+                metadata={"source": "https://example.com/a/b", "acl": "*"},
+            )
+        ],
+        {"data_quality": {"deep_clean": False}},
+        _SingleChunkSplitter(),
+    )
+
+    assert chunks
+    assert all(chunk.metadata["doc_status"] == "active" for chunk in chunks)
+    assert all(chunk.metadata["acl"] == "*" for chunk in chunks)
+
+
+def test_document_chunks_route_accepts_full_url_sources():
+    paths = {getattr(route, "path", "") for route in documents_router.routes}
+    assert "/api/v1/documents/{doc_id:path}/chunks" in paths
 
 
 def _extractive_pipeline(similarity: float | None) -> tuple[RAGPipeline, _EmbeddingStub]:
