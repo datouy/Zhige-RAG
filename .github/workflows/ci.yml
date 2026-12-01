@@ -152,10 +152,12 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements-dev.lock.txt
 
-      - name: Install browser dependencies
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
+      - name: Install browser test dependencies
+        run: npm ci
+
+      - name: Install Chromium and system libraries
+        timeout-minutes: 10
+        run: npx playwright install --with-deps chromium
 
       - name: Prepare local embedding model
         run: python scripts/setup_onnx_embedding.py
