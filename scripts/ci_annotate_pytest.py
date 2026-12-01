@@ -10,7 +10,10 @@ from pathlib import Path
 def _message(node: ET.Element | None) -> str:
     if node is None:
         return ""
+    attribute = str(node.get("message") or "").strip()
     text = " ".join(part.strip() for part in node.itertext() if part.strip())
+    if attribute and attribute not in text:
+        text = f"{attribute}\n{text}".strip()
     return text[:1800]
 
 
@@ -59,6 +62,11 @@ def main() -> int:
             detail = " | ".join((important or lines)[-8:])[:1800]
             if detail:
                 print(f"::error title=pytest log tail::{detail}")
+    elif log_path.is_file():
+        lines = [line.strip() for line in log_path.read_text(errors="replace").splitlines() if line.strip()]
+        detail = " | ".join(lines[-8:])[:1800]
+        if detail:
+            print(f"::error title=pytest log tail::{detail}")
     return 0
 
 
