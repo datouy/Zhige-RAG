@@ -30,6 +30,7 @@ from .connectors import router as connectors_router
 from .documents import router as documents_router
 from .eval import router as eval_router
 from .feedback import router as feedback_router
+from .governance import router as governance_router
 from .kb import router as kb_router
 from .kg import router as kg_router
 from .mcp import router as mcp_router
@@ -48,6 +49,7 @@ __all__ = [
     "documents_router",
     "eval_router",
     "feedback_router",
+    "governance_router",
     "kb_router",
     "kg_router",
     "mcp_router",

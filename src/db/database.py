@@ -80,10 +80,20 @@ _LIGHT_COLUMN_MIGRATIONS = {
         ("index_status", "VARCHAR(20) NOT NULL DEFAULT 'indexed'"),
         ("last_indexed_at", "TIMESTAMP"),
         ("last_index_error", "TEXT"),
+        ("responsible_user_id", "VARCHAR(36)"),
+        ("responsible_name", "VARCHAR(128)"),
+        ("review_interval_days", "INTEGER NOT NULL DEFAULT 90"),
+        ("effective_at", "TIMESTAMP"),
+        ("valid_until", "TIMESTAMP"),
+        ("last_reviewed_at", "TIMESTAMP"),
+        ("current_version_id", "VARCHAR(36)"),
     ],
     "chat_messages": [
         ("verification_json", "TEXT"),
         ("timings_json", "TEXT"),
+    ],
+    "document_versions": [
+        ("sidecar_json", "TEXT NOT NULL DEFAULT '{}'"),
     ],
     "feedback_records": [
         ("citation_issue", "BOOLEAN NOT NULL DEFAULT FALSE"),
@@ -174,6 +184,13 @@ def _migrate_document_record_key() -> None:
                     index_status VARCHAR(20) NOT NULL DEFAULT 'indexed',
                     last_indexed_at TIMESTAMP,
                     last_index_error TEXT,
+                    responsible_user_id VARCHAR(36),
+                    responsible_name VARCHAR(128),
+                    review_interval_days INTEGER NOT NULL DEFAULT 90,
+                    effective_at TIMESTAMP,
+                    valid_until TIMESTAMP,
+                    last_reviewed_at TIMESTAMP,
+                    current_version_id VARCHAR(36),
                     created_at DATETIME,
                     updated_at DATETIME,
                     CONSTRAINT uq_docrecord_user_kb_source
@@ -187,14 +204,18 @@ def _migrate_document_record_key() -> None:
                     id, user_id, kb_id, source, title, doc_status, acl,
                     department, content_hash, chunk_count, file_ext,
                     updated_at_source, index_status, last_indexed_at,
-                    last_index_error, created_at, updated_at
+                    last_index_error, responsible_user_id, responsible_name,
+                    review_interval_days, effective_at, valid_until,
+                    last_reviewed_at, current_version_id, created_at, updated_at
                 )
                 SELECT
                     id, user_id, kb_id, source, title, doc_status, acl,
                     department, content_hash, chunk_count, file_ext,
                     updated_at_source,
                     COALESCE(index_status, 'indexed'), last_indexed_at,
-                    last_index_error, created_at, updated_at
+                    last_index_error, responsible_user_id, responsible_name,
+                    COALESCE(review_interval_days, 90), effective_at, valid_until,
+                    last_reviewed_at, current_version_id, created_at, updated_at
                 FROM document_records_legacy_key
                 """
             )

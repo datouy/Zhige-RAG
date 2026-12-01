@@ -14,12 +14,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from api.deps import get_runtime_config, get_runtime_pipeline, get_splitter
 from src.data_quality import run_data_pipeline
 from src.db.database import get_db
-from src.db.models import DocumentRecord, User
+from src.db.models import DocumentRecord, GovernanceReminder, User
 from src.document_files import DocumentFileError, find_original_document
 from src.document_loader import load_document
 from src.document_meta import enrich_file
@@ -119,10 +120,36 @@ async def list_documents(
                 if record.last_indexed_at
                 else None,
                 "last_index_error": record.last_index_error,
+                "responsible_user_id": record.responsible_user_id,
+                "responsible_name": record.responsible_name,
+                "review_interval_days": record.review_interval_days,
+                "effective_at": record.effective_at.isoformat() if record.effective_at else None,
+                "valid_until": record.valid_until.isoformat() if record.valid_until else None,
+                "last_reviewed_at": record.last_reviewed_at.isoformat() if record.last_reviewed_at else None,
+                "current_version_id": record.current_version_id,
+                "governance_reminders": 0,
                 "access_role": access_by_kb.get(record.kb_id, (None, ""))[1],
             }
             for record in records
         ]
+        if records:
+            reminder_counts = {
+                row[0]: int(row[1] or 0)
+                for row in db.query(
+                    GovernanceReminder.document_id,
+                    func.count(GovernanceReminder.id),
+                )
+                .filter(
+                    GovernanceReminder.document_id.in_([record.id for record in records]),
+                    GovernanceReminder.status == "open",
+                )
+                .group_by(GovernanceReminder.document_id)
+                .all()
+            }
+            by_id = {item["id"]: item for item in documents}
+            for document_id, count in reminder_counts.items():
+                if document_id in by_id:
+                    by_id[document_id]["governance_reminders"] = count
         return {
             "documents": documents,
             "total": len(documents),
@@ -221,6 +248,14 @@ async def get_document_file(
             ".txt": "text/plain; charset=utf-8",
             ".md": "text/markdown; charset=utf-8",
             ".markdown": "text/markdown; charset=utf-8",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".bmp": "image/bmp",
+            ".tif": "image/tiff",
+            ".tiff": "image/tiff",
         }.get(path.suffix.lower(), "application/octet-stream")
         return FileResponse(
             path,
@@ -517,6 +552,7 @@ async def reindex_document(
             default_acl=cfg.get("data_quality", {}).get("default_acl", "*"),
             ocr_cfg=cfg.get("document_loader", {}).get("ocr") or {},
             xiaomi_cfg=cfg.get("document_loader", {}).get("xiaomi") or {},
+            vision_cfg=cfg.get("document_loader", {}).get("vision") or {},
         )
         if not docs:
             docs = await run_in_threadpool(
@@ -526,6 +562,7 @@ async def reindex_document(
                 encoding=cfg.get("document_loader", {}).get("encoding", "utf-8"),
                 ocr_cfg=cfg.get("document_loader", {}).get("ocr") or {},
                 xiaomi_cfg=cfg.get("document_loader", {}).get("xiaomi") or {},
+                vision_cfg=cfg.get("document_loader", {}).get("vision") or {},
             )
         for doc in docs:
             doc.metadata["source"] = record.source
