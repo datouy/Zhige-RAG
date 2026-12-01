@@ -64,9 +64,14 @@ jobs:
 
       - name: Regression tests
         run: |
+          set -o pipefail
           python -m pytest tests -q --disable-warnings --maxfail=1 \
             --cov=src --cov=api --cov-report=term --cov-fail-under=35 \
-            --junitxml=test-results/pytest.xml
+            --junitxml=test-results/pytest.xml 2>&1 | tee pytest.log
+
+      - name: Annotate Python test failure
+        if: failure()
+        run: python scripts/ci_annotate_pytest.py test-results/pytest.xml
 
       - name: Upload Python failure diagnostics
         if: failure()
@@ -172,7 +177,13 @@ jobs:
         run: python scripts/setup_onnx_embedding.py
 
       - name: Run browser E2E
-        run: npm run test:e2e
+        run: |
+          set -o pipefail
+          npm run test:e2e 2>&1 | tee playwright.log
+
+      - name: Annotate browser test failure
+        if: failure()
+        run: node scripts/ci_annotate_playwright.mjs test-results/playwright.json
 
       - name: Upload browser failure diagnostics
         if: failure()
@@ -182,4 +193,5 @@ jobs:
           path: |
             playwright-report/
             test-results/
+            playwright.log
           if-no-files-found: ignore
