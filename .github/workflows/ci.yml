@@ -37,13 +37,18 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pip-
 
+      - name: Cache ONNX embedding model
+        uses: actions/cache@v4
+        with:
+          path: models/bge-small-zh-v1.5-onnx
+          key: ${{ runner.os }}-onnx-bge-small-zh-v1.5-${{ hashFiles('scripts/setup_onnx_embedding.py') }}
+
       - name: Install dependencies
         run: |
           pip install --upgrade pip
           # 只装核心 + 开发依赖。CI 跑的是单元测试，不需要 torch（2~3 GB）；
           # 项目对重依赖是惰性导入，装了只会显著拖慢流水线。
-          pip install -r requirements.txt
-          pip install ruff
+          pip install -r requirements-dev.txt
 
       - name: Run linter
         run: |
@@ -59,26 +64,34 @@ jobs:
 
       - name: Regression tests
         run: |
-          python -m pytest tests -q --disable-warnings --maxfail=1
+          python -m pytest tests -q --disable-warnings --maxfail=1 \
+            --cov=src --cov=api --cov-report=term --cov-fail-under=30
 
       - name: Eval regression gate (retrieval-only, 0.8/0.7/1500ms)
-        # P1 评估门禁：差评导出评估集后，CI 用阈值卡死回归。
-        #
-        # 硬化的部分：此前这条命令后面跟着一个"失败也只告警"的兜底，
-        # 无论门禁是否通过，**这一步永远是绿的** —— 门禁形同虚设，
-        # 评估指标退化几个月都不会有人知道。
-        # 现在改为：evaluate.py 自己以退出码表达成败，CI 直接让它决定成败；
-        # 只有"评估集为空"（空库冷启，属预期）才降级为警告。
-        #
-        # 有数据（自带 runner 挂载 data/chroma_db）的环境可以把
-        # --allow-empty-eval 去掉，变成完全硬门禁。
+        env:
+          RAG_DATA_DIR: ${{ runner.temp }}/zhige-eval
+          DB_PATH: ${{ runner.temp }}/zhige-eval/users.db
+          EMBEDDING_BACKEND: onnx
+          LLM_BACKEND: extractive
         run: |
+          rm -rf "$RAG_DATA_DIR"
+          mkdir -p "$RAG_DATA_DIR"
+          python scripts/setup_onnx_embedding.py
+          python scripts/seed_eval_corpus.py
           python scripts/evaluate.py \
+            --dataset data/eval/enterprise_readiness_v1.jsonl \
             --retrieval-only \
+            --kb-name "可信问答示例（评测）" \
+            --min-samples 42 \
+            --min-answerable-samples 35 \
+            --min-hard-samples 12 \
+            --min-refusal-samples 7 \
             --min-hit-rate 0.8 \
             --min-ndcg 0.7 \
+            --min-recall 0.9 \
+            --min-source-coverage 1 \
+            --fail-on-source-mismatch \
             --max-p95-latency-ms 1500 \
-            --allow-empty-eval \
             --no-archive
 
       - name: Test imports
