@@ -25,7 +25,9 @@ class ChatApp {
         this.ingestJobs = [];
         this.tasksTimer = null;
         this.searchHits = [];
+        this.searchConflicts = [];
         this.webSearchResults = [];
+        this.searchAllKbs = false;
         this.searchSequence = 0;
         this.searchTimer = null;
         this.reconnectTimer = null;
@@ -43,6 +45,12 @@ class ChatApp {
         this.adminTab = "overview";
         this.adminTeamData = null;
         this.evaluationResult = null;
+        this.pendingUploadFiles = [];
+        this.versionDocuments = [];
+        this.currentVersionDocument = null;
+        this.currentVersions = [];
+        this.governanceReminders = [];
+        this.governanceDetail = null;
         this.el = {};
         this.init();
     }
@@ -64,6 +72,7 @@ class ChatApp {
             "app-layout", "messages", "chat-input", "send-btn", "stop-btn", "composer", "status",
             "current-kb-name", "kb-meta", "kb-list", "session-list", "file-input",
             "mode-btn", "mode-menu", "mode-label", "search-modal", "search-input", "search-results",
+            "search-all-kbs", "search-scope-label",
             "export-btn",
             "import-modal", "import-form", "import-url-input", "import-url-submit",
             "web-search-form", "web-search-input", "web-search-engine", "web-search-submit",
@@ -79,6 +88,12 @@ class ChatApp {
             "ingest-status", "ingest-status-text", "ingest-progress",
             "citation-panel", "citation-title", "citation-source", "citation-close", "citation-content",
             "tasks-btn", "tasks-modal", "tasks-content",
+            "versions-btn", "versions-modal", "versions-content", "versions-subtitle",
+            "governance-btn", "governance-badge", "governance-modal", "governance-content",
+            "governance-subtitle",
+            "upload-options-modal", "upload-options-form", "upload-file-summary",
+            "upload-change-note", "upload-require-review", "upload-options-submit",
+            "vision-enabled", "vision-fields", "vision-base-url", "vision-model", "vision-api-key",
             "agents-modal", "agents-list-view", "agents-list", "agent-new", "agent-form",
             "agent-id", "agent-name", "agent-kb", "agent-instructions", "agent-tools",
             "agent-form-result", "agent-delete", "agent-cancel", "agent-save",
@@ -111,7 +126,7 @@ class ChatApp {
         });
 
         this.el["file-input"]?.addEventListener("change", (event) => {
-            this.uploadFiles(event.target.files);
+            this.openUploadOptions(event.target.files);
             event.target.value = "";
         });
         this.el["upload-btn"]?.addEventListener("click", () => this.el["file-input"].click());
@@ -122,6 +137,8 @@ class ChatApp {
         this.el["search-btn"]?.addEventListener("click", () => this.openSearch());
         this.el["docs-btn"]?.addEventListener("click", () => this.openDocs());
         this.el["tasks-btn"]?.addEventListener("click", () => this.openTasks());
+        this.el["versions-btn"]?.addEventListener("click", () => this.openVersions());
+        this.el["governance-btn"]?.addEventListener("click", () => this.openGovernance());
         this.el["settings-btn"]?.addEventListener("click", () => this.openSettings());
         this.el["agent-new"]?.addEventListener("click", () => this.startAgentEditor());
         this.el["agent-cancel"]?.addEventListener("click", () => this.showAgentsList());
@@ -187,6 +204,17 @@ class ChatApp {
         });
 
         this.el["search-input"]?.addEventListener("input", () => this.scheduleSearch());
+        this.el["search-all-kbs"]?.addEventListener("change", () => {
+            this.searchAllKbs = Boolean(this.el["search-all-kbs"].checked);
+            this.updateSearchScope();
+            const query = this.el["search-input"].value.trim();
+            if (query.length >= 2) this.runSearch(query);
+        });
+        this.el["upload-options-form"]?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            this.submitUploadOptions();
+        });
+        this.el["vision-enabled"]?.addEventListener("change", () => this.syncVisionFields());
         this.el["import-form"]?.addEventListener("submit", (event) => {
             event.preventDefault();
             this.importUrl(this.el["import-url-input"].value.trim());
@@ -262,7 +290,7 @@ class ChatApp {
             event.preventDefault();
             dragDepth = 0;
             document.body.classList.remove("is-dragging");
-            this.uploadFiles(event.dataTransfer.files);
+            this.openUploadOptions(event.dataTransfer.files);
         });
     }
 
@@ -402,6 +430,7 @@ class ChatApp {
         await this.loadOnboarding();
         await this.loadAgents();
         await this.loadSessions();
+        this.refreshGovernanceBadge();
         await this.restoreSessionFromUrl();
         this.connectWebSocket();
         this.el["chat-input"].focus();
@@ -1196,7 +1225,7 @@ class ChatApp {
             button.type = "button";
             button.className = "source-link";
             const score = typeof source.score === "number" ? this.scoreLabel(source) : "";
-            button.innerHTML = `<strong>${this.esc(source.index || index + 1)}</strong><span>${this.esc(source.title || source.source || "资料")}</span><span class="score">${this.esc(score)}</span>`;
+            button.innerHTML = `<strong>${this.esc(source.index || index + 1)}</strong><span>${this.esc(source.title || source.source || "资料")}${source.metadata?.kb_name ? ` · ${this.esc(source.metadata.kb_name)}` : ""}</span><span class="score">${this.esc(score)}</span>`;
             button.addEventListener("click", () => this.showChunkDetail(source));
             item.appendChild(button);
             list.appendChild(item);
@@ -1269,6 +1298,7 @@ class ChatApp {
             </div>
             <p class="evidence-note">${this.esc(state.note)}</p>
             ${issues.length ? `<p class="evidence-note evidence-warning">${this.esc(issues.join("；"))}</p>` : ""}
+            ${this.conflictMarkup(verification?.conflicts || [])}
             ${sourceList.length ? `<div class="evidence-source-row">${sourceList.slice(0, 5).map((source, index) =>
                 `<button class="evidence-source" type="button" data-evidence-source="${index}" title="${this.esc(source.title || source.source || "查看引用原文")}">[${this.esc(source.index || index + 1)}] ${this.esc(source.title || source.source || "来源")}</button>`
             ).join("")}</div>` : ""}
@@ -1308,7 +1338,7 @@ class ChatApp {
         const sourcePath = source.source || source.filepath || metadata.source || metadata.filepath || "";
         const title = source.title || metadata.title || sourcePath || "引用";
         this.el["citation-title"].textContent = title;
-        this.el["citation-source"].textContent = sourcePath;
+        this.el["citation-source"].textContent = [metadata.kb_name || source.kb_name, sourcePath].filter(Boolean).join(" · ");
         this.el["citation-source"].title = sourcePath;
         this.el["citation-content"].innerHTML = `<div class="citation-loading">${this.esc(source.snippet || source.text || "")}</div>`;
         panel.hidden = false;
@@ -1354,6 +1384,7 @@ class ChatApp {
         const bbox = source.page_bbox || this.parsePageBbox(activeMeta.page_bbox);
         const sourcePath = source.source || activeMeta.source || "";
         const isPdf = String(sourcePath).toLowerCase().endsWith(".pdf");
+        const contentType = source.content_type || activeMeta.content_type || "text";
         let locator = "";
         if (isPdf && Number.isFinite(page)) {
             const params = new URLSearchParams();
@@ -1372,8 +1403,16 @@ class ChatApp {
                 <a href="${this.esc(href)}" target="_blank" rel="noopener">打开 PDF 原文</a>
             </div>
             <figure class="citation-page-preview"><img src="${this.esc(previewHref)}" loading="lazy" alt="引用原文第 ${page} 页，红色框标出引用区域"></figure>`;
-        } else if (activeMeta.has_tables) {
-            locator = '<div class="citation-locator"><span>该片段包含结构化表格</span></div>';
+        } else if (contentType === "table" || activeMeta.has_tables) {
+            const tableId = source.table_id || activeMeta.table_id;
+            const rows = source.row_start && source.row_end ? `第 ${source.row_start}-${source.row_end} 行` : "";
+            locator = `<div class="citation-locator"><span>${this.esc([activeMeta.sheet ? `工作表 ${activeMeta.sheet}` : "", source.cell_range || activeMeta.cell_range || rows].filter(Boolean).join(" · "))}</span>${tableId ? `<button class="evidence-action" type="button" data-open-table="${this.esc(tableId)}">打开表格查询</button>` : ""}</div>`;
+        } else if (contentType === "image") {
+            const previewParams = new URLSearchParams();
+            const citationKbId = source.kb_id || activeMeta.kb_id || this.currentKb?.id;
+            if (citationKbId) previewParams.set("kb_id", citationKbId);
+            const imageHref = `/api/v1/documents/${encodeURIComponent(sourcePath)}/file?${previewParams}`;
+            locator = `<div class="citation-locator"><span>${this.esc(source.vision_caption || activeMeta.vision_caption || "图片区域")}</span><a href="${this.esc(imageHref)}" target="_blank" rel="noopener">打开图片</a></div>`;
         }
         box.innerHTML = locator + sorted.map((chunk, index) => {
             const section = chunk.metadata?.chunk_prefix || chunk.metadata?.breadcrumb || (index === selected ? "引用原文" : "");
@@ -1387,6 +1426,9 @@ class ChatApp {
             </article>`;
         }).join("");
         const active = box.querySelector(".citation-chunk.active");
+        box.querySelector("[data-open-table]")?.addEventListener("click", (event) => {
+            this.openTableQuery(source, event.currentTarget.dataset.openTable);
+        });
         requestAnimationFrame(() => active?.scrollIntoView({ block: "center" }));
     }
 
@@ -1394,6 +1436,7 @@ class ChatApp {
         const text = source.snippet || source.content || source.text || "";
         const sourcePath = source.source || source.filepath || "";
         const page = Number(source.page);
+        const contentType = source.content_type || source.metadata?.content_type || "text";
         let locator = "";
         if (String(sourcePath).toLowerCase().endsWith(".pdf") && Number.isFinite(page)) {
             const params = new URLSearchParams();
@@ -1406,9 +1449,15 @@ class ChatApp {
             locator = `<div class="citation-locator"><span>第 ${page} 页</span><a href="${this.esc(href)}" target="_blank" rel="noopener">打开 PDF 原文</a></div>
                 <figure class="citation-page-preview"><img src="${this.esc(previewHref)}" loading="lazy" alt="引用原文第 ${page} 页"></figure>`;
         }
+        if (contentType === "table" && (source.table_id || source.metadata?.table_id)) {
+            locator += `<div class="citation-locator"><span>${this.esc(source.cell_range || source.metadata?.cell_range || "结构化表格")}</span><button class="evidence-action" type="button" data-open-table="${this.esc(source.table_id || source.metadata?.table_id)}">打开表格查询</button></div>`;
+        }
         this.el["citation-content"].innerHTML = locator + (text
             ? `<article class="citation-chunk active"><div class="citation-chunk-text">${this.esc(text)}</div></article>`
             : `<div class="citation-empty">${this.esc(error || "原文不可用")}</div>`);
+        this.el["citation-content"].querySelector("[data-open-table]")?.addEventListener("click", (event) => {
+            this.openTableQuery(source, event.currentTarget.dataset.openTable);
+        });
     }
 
     parsePageBbox(value) {
@@ -1581,7 +1630,18 @@ class ChatApp {
         this.openModalElement(this.el["search-modal"]);
         this.el["search-input"].value = "";
         this.el["search-results"].innerHTML = "";
+        this.el["search-all-kbs"].checked = this.searchAllKbs;
+        this.updateSearchScope();
         requestAnimationFrame(() => this.el["search-input"].focus());
+    }
+
+    updateSearchScope() {
+        this.searchAllKbs = Boolean(this.el["search-all-kbs"]?.checked);
+        if (this.el["search-scope-label"]) {
+            this.el["search-scope-label"].textContent = this.searchAllKbs
+                ? `当前：全部 ${this.knowledgeBases.length} 个可访问知识库`
+                : `当前：${this.currentKb?.name || "默认知识库"}`;
+        }
     }
 
     scheduleSearch() {
@@ -1604,11 +1664,13 @@ class ChatApp {
                 body: {
                     query,
                     top_k: Math.min(this.topK, 8),
-                    kb_id: this.currentKb?.id || null,
+                    kb_id: this.searchAllKbs ? null : (this.currentKb?.id || null),
+                    all_kbs: this.searchAllKbs,
                 },
             });
             if (sequence !== this.searchSequence) return;
             this.searchHits = data.hits || [];
+            this.searchConflicts = data.conflicts || [];
             this.renderSearchResults();
         } catch (error) {
             if (sequence !== this.searchSequence) return;
@@ -1619,18 +1681,18 @@ class ChatApp {
     renderSearchResults() {
         const box = this.el["search-results"];
         if (!this.searchHits.length) {
-            box.innerHTML = '<div class="command-empty">无结果</div>';
+            box.innerHTML = `${this.conflictMarkup(this.searchConflicts)}<div class="command-empty">无结果</div>`;
             return;
         }
-        box.innerHTML = this.searchHits.map((hit, index) => `
+        box.innerHTML = `${this.conflictMarkup(this.searchConflicts)}${this.searchHits.map((hit, index) => `
             <button class="command-result" type="button" data-hit="${index}">
                 <span class="command-result-head">
                     <span>${this.esc(hit.metadata?.title || hit.metadata?.source || "资料")}</span>
-                    <span>${this.esc(hit.metadata?.breadcrumb || hit.metadata?.source || "")}</span>
+                    <span>${this.esc([hit.kb_name || hit.metadata?.kb_name, hit.metadata?.breadcrumb || hit.metadata?.source || ""].filter(Boolean).join(" · "))}</span>
                 </span>
                 <p>${this.esc(hit.text || "")}</p>
             </button>
-        `).join("");
+        `).join("")}`;
         box.querySelectorAll("[data-hit]").forEach((button) => {
             button.addEventListener("click", () => {
                 const hit = this.searchHits[Number(button.dataset.hit)];
@@ -1638,6 +1700,18 @@ class ChatApp {
                 if (hit) this.showChunkDetail({ ...hit, title: hit.metadata?.title || hit.metadata?.source });
             });
         });
+    }
+
+    conflictMarkup(conflicts = []) {
+        if (!Array.isArray(conflicts) || !conflicts.length) return "";
+        return `<section class="conflict-card" aria-label="知识冲突提醒">
+            <h4>检测到 ${conflicts.length} 处知识冲突，请确认适用版本</h4>
+            <div class="conflict-values">${conflicts.slice(0, 4).map((conflict) => `
+                <div class="conflict-value">
+                    <strong>${conflict.values.map((value) => this.esc(value.value)).join(" / ")}</strong>
+                    <small>${this.esc(conflict.values.flatMap((value) => value.sources || []).slice(0, 5).map((source) => `${source.source || "资料"}${source.page ? ` 第 ${source.page} 页` : ""}`).join("；"))}</small>
+                </div>`).join("")}</div>
+        </section>`;
     }
 
     openImport() {
@@ -1835,7 +1909,34 @@ class ChatApp {
         }
     }
 
-    async uploadFiles(files) {
+    openUploadOptions(files) {
+        const selected = Array.from(files || []);
+        if (!selected.length) return;
+        if (!this.currentKb) {
+            this.showAlert("请先选择知识库", "error");
+            return;
+        }
+        this.pendingUploadFiles = selected;
+        this.el["upload-file-summary"].textContent = selected.map((file) => file.name).join("、");
+        this.el["upload-change-note"].value = "";
+        this.el["upload-require-review"].checked = false;
+        this.openModalElement(this.el["upload-options-modal"]);
+        requestAnimationFrame(() => this.el["upload-change-note"].focus());
+    }
+
+    submitUploadOptions() {
+        const files = this.pendingUploadFiles;
+        if (!files.length) return;
+        const options = {
+            changeNote: this.el["upload-change-note"].value.trim(),
+            requireReview: this.el["upload-require-review"].checked,
+        };
+        this.closeAllModals();
+        this.pendingUploadFiles = [];
+        this.uploadFiles(files, options);
+    }
+
+    async uploadFiles(files, options = {}) {
         if (!files?.length) return;
         if (!this.currentKb) {
             this.showAlert("请先选择知识库", "error");
@@ -1851,6 +1952,9 @@ class ChatApp {
                 form.append("file", file);
                 form.append("kb_id", this.currentKb.id);
                 form.append("background", "true");
+                form.append("version", "true");
+                form.append("change_note", options.changeNote || "");
+                form.append("require_review", String(Boolean(options.requireReview)));
                 try {
                     const job = await this.api("/ingest", { method: "POST", body: form, raw: true });
                     queued.push({ file, job });
@@ -1863,6 +1967,7 @@ class ChatApp {
             let ingested = 0;
             let changed = 0;
             let unchanged = 0;
+            let pendingReview = 0;
             for (let index = 0; index < queued.length; index += 1) {
                 const { file, job } = queued[index];
                 try {
@@ -1871,11 +1976,15 @@ class ChatApp {
                     ingested += Number(result.ingested ?? result.chunks ?? 0);
                     changed += Number(result.changed || 0);
                     unchanged += Number(result.unchanged || 0);
+                    if (result.status === "pending_review") pendingReview += 1;
                 } catch (error) {
                     failures.push(`${file.name}：${error.message}`);
                 }
             }
-            if (failures.length) {
+            if (pendingReview) {
+                this.showAlert(`${pendingReview} 个文件已保存为待审核版本，请在“文档版本”中查看差异并发布`);
+                this.refreshGovernanceBadge();
+            } else if (failures.length) {
                 const summary = this.ingestResultText({ docs, ingested, changed, unchanged });
                 const prefix = summary ? `${summary}；` : "";
                 this.showAlert(`${prefix}${failures.length} 个文件失败：${failures[0]}`, "error");
@@ -3101,6 +3210,29 @@ class ChatApp {
             if (key) key.placeholder = config.api_key ? "已保存，留空不修改" : "可选";
             this.syncRemoteFields(kind);
         });
+        const vision = settings.vision || {};
+        if (this.el["vision-enabled"]) this.el["vision-enabled"].checked = Boolean(vision.enabled);
+        this.setField("vision-base-url", vision.base_url || "");
+        this.setField("vision-model", vision.model || "");
+        this.setField("vision-api-key", "");
+        const visionKey = this.el["vision-api-key"];
+        if (visionKey) visionKey.placeholder = vision.api_key ? "已保存，留空不修改" : "可选";
+        this.syncVisionFields();
+    }
+
+    syncVisionFields() {
+        if (this.el["vision-fields"]) this.el["vision-fields"].hidden = !this.el["vision-enabled"]?.checked;
+    }
+
+    collectVision() {
+        const vision = { enabled: Boolean(this.el["vision-enabled"]?.checked) };
+        const baseUrl = this.el["vision-base-url"]?.value.trim() || "";
+        const model = this.el["vision-model"]?.value.trim() || "";
+        const apiKey = this.el["vision-api-key"]?.value.trim() || "";
+        if (baseUrl) vision.base_url = baseUrl;
+        if (model) vision.model = model;
+        if (apiKey) vision.api_key = apiKey;
+        return vision;
     }
 
     setField(id, value) {
@@ -3201,7 +3333,7 @@ class ChatApp {
         try {
             const result = await this.api("/settings/model", {
                 method: "PUT",
-                body: { llm: this.collectKind("llm"), embedding: this.collectKind("emb") },
+                body: { llm: this.collectKind("llm"), embedding: this.collectKind("emb"), vision: this.collectVision() },
             });
             this.setSettingsResult(result.warnings?.join(" ") || "已保存", "ok");
             await this.loadKnowledgeBases();
@@ -3366,7 +3498,7 @@ class ChatApp {
             <li class="docs-record">
                 <button class="docs-item" type="button" data-doc-open="${this.esc(document.id)}">
                     <span class="item-main">${this.esc(document.title || document.source)}</span>
-                    <span class="item-meta">${Number(document.chunks || 0)} 分块 · ${this.esc(document.doc_status || "active")} · ${this.esc(document.index_status || "indexed")}</span>
+                    <span class="item-meta">${Number(document.chunks || 0)} 分块 · ${this.esc(document.doc_status || "active")} · ${this.esc(document.index_status || "indexed")}${document.governance_reminders ? ` · ${document.governance_reminders} 条治理提醒` : ""}${document.responsible_name ? ` · 负责人 ${this.esc(document.responsible_name)}` : ""}</span>
                 </button>
                 ${this.documentActionsMarkup(document)}
             </li>
@@ -3396,6 +3528,8 @@ class ChatApp {
                 <option value="expired" ${status === "expired" ? "selected" : ""}>失效</option>
             </select>
             <button class="btn btn-ghost btn-sm" type="button" data-doc-reindex="${this.esc(document.id)}" ${locked || document.source_type === "web" ? "disabled" : ""}>重索引</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-doc-tables="${this.esc(document.id)}">表格</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-doc-versions="${this.esc(document.id)}">版本</button>
             <button class="btn btn-ghost btn-sm docs-delete" type="button" data-doc-delete="${this.esc(document.id)}" ${locked ? "disabled" : ""}>删除</button>
         </div>`;
     }
@@ -3409,6 +3543,12 @@ class ChatApp {
         });
         root.querySelector(`[data-doc-delete="${CSS.escape(document.id)}"]`)?.addEventListener("click", () => {
             this.deleteDocument(document);
+        });
+        root.querySelector(`[data-doc-tables="${CSS.escape(document.id)}"]`)?.addEventListener("click", () => {
+            this.openDocumentTables(document);
+        });
+        root.querySelector(`[data-doc-versions="${CSS.escape(document.id)}"]`)?.addEventListener("click", () => {
+            this.openDocumentVersions(document);
         });
     }
 
@@ -3460,6 +3600,456 @@ class ChatApp {
             await this.loadKnowledgeBases();
         } catch (error) {
             this.showAlert(`删除失败：${error.message}`, "error");
+        }
+    }
+
+    async refreshGovernanceBadge() {
+        try {
+            const data = await this.api("/governance/overview");
+            const count = Number(data.assigned_to_me || 0);
+            if (this.el["governance-badge"]) {
+                this.el["governance-badge"].hidden = !count;
+                this.el["governance-badge"].textContent = count > 99 ? "99+" : String(count);
+            }
+        } catch {
+            if (this.el["governance-badge"]) this.el["governance-badge"].hidden = true;
+        }
+    }
+
+    async openGovernance() {
+        this.openModalElement(this.el["governance-modal"]);
+        this.el["governance-content"].innerHTML = '<div class="command-empty">加载中</div>';
+        try {
+            const params = new URLSearchParams({ include_acknowledged: "false" });
+            if (this.currentKb?.id) params.set("kb_id", this.currentKb.id);
+            const data = await this.api(`/governance/reminders?${params}`);
+            this.governanceReminders = data.reminders || [];
+            this.renderGovernanceList(data);
+        } catch (error) {
+            this.el["governance-content"].innerHTML = `<div class="command-empty">${this.esc(error.message)}</div>`;
+        }
+    }
+
+    renderGovernanceList(data) {
+        const summary = data.summary || {};
+        const byKind = summary.by_kind || {};
+        const reminders = this.governanceReminders;
+        this.el["governance-subtitle"].textContent = this.currentKb?.name
+            ? `${this.currentKb.name} · 即将过期、逾期复核与索引失败`
+            : "全部可访问知识库 · 即将过期、逾期复核与索引失败";
+        const list = reminders.length ? reminders.map((item) => `
+            <article class="reminder-row">
+                <div>
+                    <strong>${this.esc(item.document_title || item.source || "资料")}</strong>
+                    <div class="reminder-meta">
+                        <span class="status-chip ${item.kind === "index_failed" || item.kind === "expired" ? "rejected" : "pending_review"}">${this.esc(item.label || item.kind)}</span>
+                        <span>${this.esc(item.kb_name || "知识库")}</span>
+                        ${item.due_at ? `<span>截止 ${this.esc(this.formatTime(item.due_at))}</span>` : ""}
+                    </div>
+                    <p class="settings-hint">${this.esc(item.message || "")}</p>
+                </div>
+                <div class="docs-row-actions">
+                    <button class="btn btn-secondary btn-sm" type="button" data-governance-doc="${this.esc(item.document_id)}">设置责任人</button>
+                    <button class="btn btn-ghost btn-sm" type="button" data-reminder-ack="${this.esc(item.id)}">确认收到</button>
+                </div>
+            </article>
+        `).join("") : '<div class="command-empty">当前没有待处理提醒</div>';
+        this.el["governance-content"].innerHTML = `
+            <div class="governance-summary">
+                ${this.governanceMetric("待处理", summary.total || 0)}
+                ${this.governanceMetric("即将过期", byKind.expiring || 0)}
+                ${this.governanceMetric("逾期复核", byKind.overdue_review || 0)}
+                ${this.governanceMetric("索引失败", byKind.index_failed || 0)}
+            </div>
+            <div class="reminder-list">${list}</div>`;
+        this.el["governance-content"].querySelectorAll("[data-governance-doc]").forEach((button) => {
+            button.addEventListener("click", () => this.openGovernanceDocument(button.dataset.governanceDoc));
+        });
+        this.el["governance-content"].querySelectorAll("[data-reminder-ack]").forEach((button) => {
+            button.addEventListener("click", () => this.acknowledgeReminder(button.dataset.reminderAck, button));
+        });
+    }
+
+    governanceMetric(label, value) {
+        return `<div class="governance-metric"><strong>${Number(value || 0)}</strong><span>${this.esc(label)}</span></div>`;
+    }
+
+    async openGovernanceDocument(recordId) {
+        this.el["governance-content"].innerHTML = '<div class="command-empty">加载中</div>';
+        try {
+            const data = await this.api(`/governance/documents/${encodeURIComponent(recordId)}`);
+            this.governanceDetail = data;
+            this.renderGovernanceDetail(data);
+        } catch (error) {
+            this.el["governance-content"].innerHTML = `<div class="command-empty">${this.esc(error.message)}</div>`;
+        }
+    }
+
+    renderGovernanceDetail(data) {
+        const document = data.document || {};
+        const users = data.available_users || [];
+        const ownerOptions = users.map((user) => `<option value="${this.esc(user.id)}" ${document.responsible_user_id === user.id ? "selected" : ""}>${this.esc(user.username)}${user.department ? ` · ${this.esc(user.department)}` : ""}</option>`).join("");
+        const reminders = data.reminders || [];
+        this.el["governance-subtitle"].textContent = `${document.title || document.source} · ${document.kb_name || "知识库"}`;
+        this.el["governance-content"].innerHTML = `
+            <div class="version-toolbar">
+                <button class="btn btn-ghost btn-sm" id="governance-back" type="button">返回提醒</button>
+                <span class="status-chip ${document.doc_status === "active" ? "published" : "pending_review"}">${this.esc(document.doc_status || "active")}</span>
+                <span class="status-chip">${this.esc(document.index_status || "indexed")}</span>
+            </div>
+            <form id="governance-form" class="governance-form">
+                <label class="form-span">负责人账号
+                    <select id="governance-owner" class="form-control"><option value="">未绑定账号</option>${ownerOptions}</select>
+                </label>
+                <label>外部/展示名称
+                    <input id="governance-owner-name" class="form-control" maxlength="128" value="${this.esc(document.responsible_name || "")}" placeholder="如：法务部 王老师">
+                </label>
+                <label>复核周期（天）
+                    <input id="governance-interval" class="form-control" type="number" min="1" max="3650" value="${Number(document.review_interval_days || 90)}">
+                </label>
+                <label>生效日期
+                    <input id="governance-effective" class="form-control" type="date" value="${this.esc(this.dateInputValue(document.effective_at))}">
+                </label>
+                <label>失效日期
+                    <input id="governance-valid-until" class="form-control" type="date" value="${this.esc(this.dateInputValue(document.valid_until))}">
+                </label>
+                <p class="settings-hint form-span">上次复核：${this.esc(this.formatTime(document.last_reviewed_at))}。保存失效日期后，系统会自动提醒，并在到期时停止线上检索。</p>
+                <div class="form-actions form-span">
+                    <button id="governance-review" class="btn btn-secondary" type="button">标记已复核</button>
+                    <button class="btn btn-primary" type="submit">保存治理设置</button>
+                </div>
+            </form>
+            <div class="reminder-list">${reminders.length ? reminders.map((item) => `
+                <article class="reminder-row"><div><strong>${this.esc(item.label)}</strong><p class="settings-hint">${this.esc(item.message)}</p></div><button class="btn btn-ghost btn-sm" type="button" data-reminder-ack="${this.esc(item.id)}">确认收到</button></article>
+            `).join("") : '<div class="command-empty">暂无治理提醒</div>'}</div>`;
+        this.el["governance-content"].querySelector("#governance-back")?.addEventListener("click", () => this.openGovernance());
+        this.el["governance-content"].querySelector("#governance-form")?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            this.saveGovernance(document.id);
+        });
+        this.el["governance-content"].querySelector("#governance-review")?.addEventListener("click", () => this.reviewGovernanceDocument(document.id));
+        this.el["governance-content"].querySelectorAll("[data-reminder-ack]").forEach((button) => {
+            button.addEventListener("click", () => this.acknowledgeReminder(button.dataset.reminderAck, button));
+        });
+    }
+
+    dateInputValue(value) {
+        if (!value) return "";
+        const text = String(value);
+        return text.includes("T") ? text.slice(0, 10) : text.slice(0, 10);
+    }
+
+    async saveGovernance(recordId) {
+        const body = {
+            responsible_user_id: this.el["governance-content"].querySelector("#governance-owner").value || null,
+            responsible_name: this.el["governance-content"].querySelector("#governance-owner-name").value.trim() || null,
+            review_interval_days: Number(this.el["governance-content"].querySelector("#governance-interval").value || 90),
+            effective_at: this.el["governance-content"].querySelector("#governance-effective").value || null,
+            valid_until: this.el["governance-content"].querySelector("#governance-valid-until").value || null,
+        };
+        try {
+            await this.api(`/documents/${encodeURIComponent(recordId)}/governance`, { method: "PATCH", body });
+            this.showAlert("治理设置已保存");
+            await this.openGovernanceDocument(recordId);
+            await this.refreshGovernanceBadge();
+            if (this.el["docs-modal"].classList.contains("active")) await this.loadDocs();
+        } catch (error) {
+            this.showAlert(`保存失败：${error.message}`, "error");
+        }
+    }
+
+    async reviewGovernanceDocument(recordId) {
+        const container = this.el["governance-content"];
+        const body = {
+            review_interval_days: Number(container.querySelector("#governance-interval")?.value || 90),
+            effective_at: container.querySelector("#governance-effective")?.value || null,
+            valid_until: container.querySelector("#governance-valid-until")?.value || null,
+        };
+        try {
+            await this.api(`/documents/${encodeURIComponent(recordId)}/review`, { method: "POST", body });
+            this.showAlert("已记录本次复核");
+            await this.openGovernanceDocument(recordId);
+            await this.refreshGovernanceBadge();
+        } catch (error) {
+            this.showAlert(`复核失败：${error.message}`, "error");
+        }
+    }
+
+    async acknowledgeReminder(reminderId, button) {
+        if (button) button.disabled = true;
+        try {
+            await this.api(`/governance/reminders/${encodeURIComponent(reminderId)}/acknowledge`, { method: "POST" });
+            await this.openGovernance();
+            await this.refreshGovernanceBadge();
+        } catch (error) {
+            this.showAlert(`操作失败：${error.message}`, "error");
+        } finally {
+            if (button) button.disabled = false;
+        }
+    }
+
+    async openVersions() {
+        this.openModalElement(this.el["versions-modal"]);
+        this.el["versions-content"].innerHTML = '<div class="command-empty">加载中</div>';
+        this.currentVersionDocument = null;
+        this.el["versions-subtitle"].textContent = this.currentKb?.name || "全部可访问知识库";
+        try {
+            const params = new URLSearchParams();
+            if (this.currentKb?.id) params.set("kb_id", this.currentKb.id);
+            const data = await this.api(`/versions?${params}`);
+            this.versionDocuments = data.documents || [];
+            this.renderVersionDocumentList();
+        } catch (error) {
+            this.el["versions-content"].innerHTML = `<div class="command-empty">${this.esc(error.message)}</div>`;
+        }
+    }
+
+    renderVersionDocumentList() {
+        if (!this.versionDocuments.length) {
+            this.el["versions-content"].innerHTML = '<div class="command-empty">还没有版本记录。重新上传文档或修改内容后，系统会自动保存版本。</div>';
+            return;
+        }
+        this.el["versions-subtitle"].textContent = this.currentKb?.name || "全部可访问知识库";
+        this.el["versions-content"].innerHTML = `<div class="version-document-list">${this.versionDocuments.map((document) => `
+            <button class="version-document" type="button" data-version-doc="${this.esc(document.id)}">
+                <div><strong>${this.esc(document.title || document.source)}</strong><div class="version-meta"><span>${this.esc(document.kb_name || "知识库")}</span><span>共 ${Number(document.version_count || 0)} 个版本</span><span>最新 v${Number(document.latest_version_no || 0)}</span>${document.pending_reviews ? `<span class="status-chip pending_review">${document.pending_reviews} 个待审核</span>` : ""}</div></div>
+                <span>查看</span>
+            </button>`).join("")}</div>`;
+        this.el["versions-content"].querySelectorAll("[data-version-doc]").forEach((button) => {
+            button.addEventListener("click", () => {
+                const document = this.versionDocuments.find((item) => item.id === button.dataset.versionDoc);
+                if (document) this.openDocumentVersions(document);
+            });
+        });
+    }
+
+    async openDocumentVersions(document) {
+        if (!this.el["versions-modal"].classList.contains("active")) this.openModalElement(this.el["versions-modal"]);
+        this.currentVersionDocument = document;
+        this.el["versions-content"].innerHTML = '<div class="command-empty">加载中</div>';
+        try {
+            const data = await this.api(`/documents/${encodeURIComponent(document.id)}/versions`);
+            this.currentVersions = data.versions || [];
+            this.renderVersionHistory(data);
+        } catch (error) {
+            this.el["versions-content"].innerHTML = `<div class="command-empty">${this.esc(error.message)}</div>`;
+        }
+    }
+
+    renderVersionHistory(data) {
+        const document = this.currentVersionDocument || {};
+        const versions = this.currentVersions;
+        this.el["versions-subtitle"].textContent = `${document.title || document.source || data.source} · ${document.kb_name || "知识库"}`;
+        if (!versions.length) {
+            this.el["versions-content"].innerHTML = '<button id="versions-back" class="btn btn-ghost btn-sm" type="button">返回文档列表</button><div class="command-empty">暂无版本记录</div>';
+            this.el["versions-content"].querySelector("#versions-back")?.addEventListener("click", () => this.renderVersionDocumentList());
+            return;
+        }
+        const options = versions.map((version) => `<option value="${this.esc(version.id)}">${this.esc(version.version)} · ${this.esc(version.change_note || "内容更新")}</option>`).join("");
+        const rows = versions.map((version) => {
+            const summary = version.summary || {};
+            const current = version.id === data.current_version_id;
+            return `<article class="version-row">
+                <div>
+                    <strong>${this.esc(version.version)} ${current ? '<span class="status-chip published">当前</span>' : ""}</strong>
+                    <div class="version-meta"><span class="status-chip ${this.esc(version.status)}">${this.versionStatusLabel(version.status)}</span><span class="risk-chip ${this.esc(summary.risk || "low")}">${this.riskLabel(summary.risk)}</span><span>${this.esc(this.formatTime(version.created_at))}</span><span>+${Number(summary.added || 0)} / -${Number(summary.removed || 0)} / ~${Number(summary.modified || 0)}</span></div>
+                    <p class="settings-hint">${this.esc(version.change_note || "未填写变更说明")}</p>
+                </div>
+                <div class="docs-row-actions">
+                    ${version.status === "pending_review" ? `<button class="btn btn-primary btn-sm" type="button" data-version-publish="${this.esc(version.id)}">审核发布</button><button class="btn btn-ghost btn-sm" type="button" data-version-reject="${this.esc(version.id)}">拒绝</button>` : ""}
+                    ${!current && version.status !== "pending_review" ? `<button class="btn btn-secondary btn-sm" type="button" data-version-restore="${this.esc(version.id)}">恢复</button><button class="btn btn-ghost btn-sm" type="button" data-version-restore-review="${this.esc(version.id)}">提交恢复审核</button>` : ""}
+                </div>
+            </article>`;
+        }).join("");
+        this.el["versions-content"].innerHTML = `
+            <div class="version-toolbar">
+                <button id="versions-back" class="btn btn-ghost btn-sm" type="button">返回文档列表</button>
+                <label><span class="form-label">对比起点</span><select id="version-from" class="form-control">${options}</select></label>
+                <label><span class="form-label">对比终点</span><select id="version-to" class="form-control">${options}</select></label>
+                <button id="version-diff" class="btn btn-secondary" type="button">查看分块差异</button>
+            </div>
+            <div class="version-history">${rows}</div>
+            <div id="version-diff-result"></div>`;
+        const fromSelect = this.el["versions-content"].querySelector("#version-from");
+        const toSelect = this.el["versions-content"].querySelector("#version-to");
+        if (toSelect && versions.length > 1) toSelect.value = versions[1].id;
+        this.el["versions-content"].querySelector("#versions-back")?.addEventListener("click", () => this.renderVersionDocumentList());
+        this.el["versions-content"].querySelector("#version-diff")?.addEventListener("click", () => this.showVersionDiff(document.id, fromSelect.value, toSelect.value));
+        this.el["versions-content"].querySelectorAll("[data-version-publish]").forEach((button) => button.addEventListener("click", () => this.publishVersion(document.id, button.dataset.versionPublish, button)));
+        this.el["versions-content"].querySelectorAll("[data-version-reject]").forEach((button) => button.addEventListener("click", () => this.rejectVersion(document.id, button.dataset.versionReject, button)));
+        this.el["versions-content"].querySelectorAll("[data-version-restore]").forEach((button) => button.addEventListener("click", () => this.restoreVersion(document.id, button.dataset.versionRestore, false, button)));
+        this.el["versions-content"].querySelectorAll("[data-version-restore-review]").forEach((button) => button.addEventListener("click", () => this.restoreVersion(document.id, button.dataset.versionRestoreReview, true, button)));
+    }
+
+    versionStatusLabel(status) {
+        return { published: "已发布", pending_review: "待审核", rejected: "已拒绝" }[status] || status;
+    }
+
+    riskLabel(risk) {
+        return { high: "重大变更", medium: "中等变更", low: "小变更" }[risk] || "变更";
+    }
+
+    async showVersionDiff(recordId, fromVersionId, toVersionId) {
+        const resultBox = this.el["versions-content"].querySelector("#version-diff-result");
+        if (!resultBox || fromVersionId === toVersionId) {
+            this.showAlert("请选择两个不同版本", "error");
+            return;
+        }
+        const params = new URLSearchParams({ from_version_id: fromVersionId, to_version_id: toVersionId });
+        resultBox.innerHTML = '<div class="command-empty">计算差异中</div>';
+        try {
+            const data = await this.api(`/documents/${encodeURIComponent(recordId)}/versions/diff?${params}`);
+            const summary = data.summary || {};
+            resultBox.innerHTML = `
+                <div class="governance-summary">${this.governanceMetric("新增", summary.added || 0)}${this.governanceMetric("删除", summary.removed || 0)}${this.governanceMetric("修改", summary.modified || 0)}${this.governanceMetric("变更比例", `${Math.round(Number(summary.changed_ratio || 0) * 100)}%`)}</div>
+                <div class="diff-list">${(data.changes || []).map((change) => `<article class="diff-card ${this.esc(change.type)}"><strong>${this.esc({ added: "新增分块", removed: "删除分块", modified: "修改分块" }[change.type] || change.type)} · #${this.esc(change.chunk_index ?? "-")}</strong>\n${this.esc(change.from_text || change.to_text || "")}</article>`).join("") || '<div class="command-empty">两个版本内容一致</div>'}</div>`;
+        } catch (error) {
+            resultBox.innerHTML = `<div class="command-empty">${this.esc(error.message)}</div>`;
+        }
+    }
+
+    async publishVersion(recordId, versionId, button) {
+        if (!confirm("发布此版本？线上检索会立即切换到该版本。")) return;
+        button.disabled = true;
+        try {
+            await this.api(`/documents/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/publish`, { method: "POST", body: { change_note: "审核通过并发布" } });
+            this.showAlert("版本已发布");
+            await this.openDocumentVersions(this.currentVersionDocument);
+            await this.loadKnowledgeBases();
+        } catch (error) {
+            this.showAlert(`发布失败：${error.message}`, "error");
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async rejectVersion(recordId, versionId, button) {
+        if (!confirm("拒绝此待审核版本？")) return;
+        button.disabled = true;
+        try {
+            await this.api(`/documents/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/reject`, { method: "POST", body: { change_note: "审核未通过" } });
+            await this.openDocumentVersions(this.currentVersionDocument);
+        } catch (error) {
+            this.showAlert(`操作失败：${error.message}`, "error");
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async restoreVersion(recordId, versionId, requireReview, button) {
+        const prompt = requireReview ? "提交恢复审核？线上内容暂时不变。" : "立即恢复此版本？线上检索会切换到旧内容。";
+        if (!confirm(prompt)) return;
+        button.disabled = true;
+        try {
+            const result = await this.api(`/documents/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/restore`, {
+                method: "POST",
+                body: { require_review: requireReview, change_note: requireReview ? `提交恢复自 ${versionId} 的审核` : `恢复历史版本 ${versionId}` },
+            });
+            this.showAlert(result.status === "pending_review" ? "恢复请求已提交审核" : "历史版本已恢复");
+            await this.openDocumentVersions(this.currentVersionDocument);
+            await this.loadKnowledgeBases();
+        } catch (error) {
+            this.showAlert(`恢复失败：${error.message}`, "error");
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async resolveDocumentRecord(source, kbId) {
+        let document = this.documents.find((item) => item.source === source && (!kbId || item.kb_id === kbId));
+        if (document) return document;
+        const params = new URLSearchParams({ sort: "name" });
+        if (kbId) params.set("kb_id", kbId);
+        const data = await this.api(`/documents?${params}`);
+        this.documents = data.documents || this.documents;
+        return this.documents.find((item) => item.source === source && (!kbId || item.kb_id === kbId));
+    }
+
+    async openDocumentTables(document) {
+        this.openModal("结构化表格", '<div class="command-empty">加载表格中</div>');
+        try {
+            const data = await this.api(`/documents/${encodeURIComponent(document.id)}/tables`);
+            const tables = data.tables || [];
+            if (!tables.length) {
+                this.el["modal-body"].innerHTML = '<div class="command-empty">该文档没有可查询的结构化表格。Excel/CSV 重新入库后即可按列筛选与聚合。</div>';
+                return;
+            }
+            this.el["modal-body"].innerHTML = `<div class="version-history">${tables.map((table) => `
+                <button class="version-document" type="button" data-table-open="${this.esc(table.table_id)}"><div><strong>${this.esc(table.sheet || table.source)}</strong><div class="version-meta"><span>${Number(table.row_count || 0)} 行</span><span>${Number((table.headers || []).length)} 列</span><span>${this.esc((table.headers || []).slice(0, 5).join("、"))}</span></div></div><span>查询</span></button>`).join("")}</div>`;
+            this.el["modal-body"].querySelectorAll("[data-table-open]").forEach((button) => {
+                button.addEventListener("click", () => {
+                    const table = tables.find((item) => item.table_id === button.dataset.tableOpen);
+                    if (table) this.renderTableWorkbench(document, table);
+                });
+            });
+        } catch (error) {
+            this.el["modal-body"].innerHTML = `<div class="command-empty">${this.esc(error.message)}</div>`;
+        }
+    }
+
+    async openTableQuery(source, tableId) {
+        try {
+            const kbId = source.kb_id || source.metadata?.kb_id || this.currentKb?.id;
+            const document = await this.resolveDocumentRecord(source.source || source.metadata?.source, kbId);
+            if (!document) throw new Error("找不到该表格所属文档");
+            await this.openDocumentTables(document);
+            const data = await this.api(`/documents/${encodeURIComponent(document.id)}/tables`);
+            const table = (data.tables || []).find((item) => item.table_id === tableId);
+            if (table) this.renderTableWorkbench(document, table);
+        } catch (error) {
+            this.showAlert(error.message, "error");
+        }
+    }
+
+    renderTableWorkbench(document, table) {
+        this.el["modal-title"].textContent = `${table.sheet || document.title || document.source} · 表格查询`;
+        const columnOptions = (table.headers || []).map((header) => `<option value="${this.esc(header)}">${this.esc(header)}</option>`).join("");
+        this.el["modal-body"].innerHTML = `<div class="table-query-panel">
+            <form id="table-question-form" class="web-search-form"><input id="table-question" class="form-control" placeholder="用自然语言查询，例如：一线城市住宿标准平均是多少"><button class="btn btn-primary" type="submit">自然语言查询</button></form>
+            <details class="settings-section"><summary>按列筛选与聚合</summary><form id="table-structured-form" class="governance-form">
+                <label>筛选列<select id="table-filter-column" class="form-control">${columnOptions}</select></label>
+                <label>条件<select id="table-filter-op" class="form-control"><option value="contains">包含</option><option value="eq">等于</option><option value="gt">大于</option><option value="gte">大于等于</option><option value="lt">小于</option><option value="lte">小于等于</option></select></label>
+                <label>筛选值<input id="table-filter-value" class="form-control"></label>
+                <label>分组列<select id="table-group-column" class="form-control"><option value="">不分组</option>${columnOptions}</select></label>
+                <label>聚合<select id="table-metric-agg" class="form-control"><option value="">不聚合</option><option value="sum">求和</option><option value="avg">平均</option><option value="min">最小</option><option value="max">最大</option><option value="count">计数</option></select></label>
+                <label>聚合列<select id="table-metric-column" class="form-control">${columnOptions}</select></label>
+                <div class="form-actions form-span"><button class="btn btn-secondary" type="submit">执行筛选/聚合</button></div>
+            </form></details>
+            <div id="table-query-result" class="command-empty">可输入问题，或直接执行筛选/聚合。</div>
+        </div>`;
+        this.el["modal-body"].querySelector("#table-question-form")?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            this.queryTable(document, table, { question: this.el["modal-body"].querySelector("#table-question").value.trim() }, event.currentTarget.querySelector("button"));
+        });
+        this.el["modal-body"].querySelector("#table-structured-form")?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            const body = {};
+            const filterColumn = this.el["modal-body"].querySelector("#table-filter-column").value;
+            const filterValue = this.el["modal-body"].querySelector("#table-filter-value").value.trim();
+            if (filterColumn && filterValue) body.filters = [{ column: filterColumn, op: this.el["modal-body"].querySelector("#table-filter-op").value, value: filterValue }];
+            const groupColumn = this.el["modal-body"].querySelector("#table-group-column").value;
+            if (groupColumn) body.group_by = [groupColumn];
+            const aggregate = this.el["modal-body"].querySelector("#table-metric-agg").value;
+            if (aggregate) body.metrics = [{ agg: aggregate, column: this.el["modal-body"].querySelector("#table-metric-column").value }];
+            this.queryTable(document, table, body, event.currentTarget.querySelector("button[type=submit]"));
+        });
+    }
+
+    async queryTable(document, table, body, button) {
+        const resultBox = this.el["modal-body"].querySelector("#table-query-result");
+        if (button) button.disabled = true;
+        resultBox.innerHTML = '<div class="command-empty">查询中</div>';
+        try {
+            const data = await this.api(`/documents/${encodeURIComponent(document.id)}/tables/${encodeURIComponent(table.table_id)}/query`, { method: "POST", body: { ...body, limit: 200 } });
+            const columns = data.columns || [];
+            const rows = data.rows || [];
+            resultBox.innerHTML = `<div class="version-meta"><span>${this.esc({ llm: "自然语言转 SQL", rules: "规则解析", structured: "结构化查询", explicit_sql: "SQL", browse: "浏览" }[data.method] || data.method || "查询")}</span><span>${Number(data.row_count || 0)} 行</span><span>${this.esc(data.sheet || "")}</span></div>
+                <div class="table-grid-wrap"><table class="table-grid"><thead><tr>${columns.map((column) => `<th>${this.esc(column)}</th>`).join("")}</tr></thead><tbody>${rows.map((row) => `<tr>${columns.map((column) => `<td>${this.esc(row[column] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
+                <details><summary>查看执行的 SQL</summary><pre class="table-sql">${this.esc(data.sql || "")}</pre></details>`;
+        } catch (error) {
+            resultBox.innerHTML = `<div class="command-empty">${this.esc(error.message)}</div>`;
+        } finally {
+            if (button) button.disabled = false;
         }
     }
 

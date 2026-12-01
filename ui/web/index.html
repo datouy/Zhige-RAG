@@ -103,6 +103,13 @@
                 <button id="docs-btn" class="icon-button" type="button" aria-label="资料" title="资料">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h7l3 3v11H5z"/><path d="M12 3v4h4M8 10h4M8 13h4"/></svg>
                 </button>
+                <button id="versions-btn" class="icon-button" type="button" aria-label="文档版本" title="文档版本">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3a7 7 0 1 1-6.2 3.8M3 3v5h5"/><path d="M10 6v4l2.8 1.7"/></svg>
+                </button>
+                <button id="governance-btn" class="icon-button has-badge" type="button" aria-label="内容治理" title="内容治理">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 16 5v4.5c0 4-2.5 6.6-6 8-3.5-1.4-6-4-6-8V5z"/><path d="m7.5 10 1.7 1.7 3.5-3.5"/></svg>
+                    <span id="governance-badge" class="nav-badge" hidden>0</span>
+                </button>
                 <span id="status" class="status" aria-live="polite">连接中</span>
                 <button id="settings-btn" class="icon-button" type="button" aria-label="模型设置" title="模型设置">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.5"/><path d="M8.7 3.6h2.6l.4 2a5.5 5.5 0 0 1 1.1.6l1.9-.9 1.3 2.2-1.5 1.4a5.7 5.7 0 0 1 0 1.3l1.5 1.4-1.3 2.2-1.9-.9a5.5 5.5 0 0 1-1.1.6l-.4 2H8.7l-.4-2a5.5 5.5 0 0 1-1.1-.6l-1.9.9L4 12.6l1.5-1.4a5.7 5.7 0 0 1 0-1.3L4 8.5l1.3-2.2 1.9.9a5.5 5.5 0 0 1 1.1-.6z"/></svg>
@@ -251,6 +258,10 @@
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
                 </button>
             </div>
+            <div class="search-scope-row">
+                <label class="scope-toggle"><input id="search-all-kbs" type="checkbox"> 全部知识库</label>
+                <span id="search-scope-label">当前：默认知识库</span>
+            </div>
             <div id="search-results" class="command-results" aria-live="polite"></div>
         </div>
     </div>
@@ -298,6 +309,31 @@
                     </form>
                 </div>
             </div>
+        </div>
+    </div>
+
+    <div id="upload-options-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="upload-options-title">
+        <div class="modal-content upload-options-modal">
+            <div class="modal-header">
+                <div>
+                    <p class="modal-kicker">Versioned ingest</p>
+                    <h2 id="upload-options-title">入库新版本</h2>
+                </div>
+                <button class="modal-close icon-button" type="button" aria-label="关闭">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+                </button>
+            </div>
+            <form id="upload-options-form" class="stack-form">
+                <div id="upload-file-summary" class="upload-file-summary"></div>
+                <label class="form-label" for="upload-change-note">变更说明</label>
+                <textarea id="upload-change-note" class="form-control" rows="3" maxlength="4000" placeholder="例如：更新 2026 年差旅住宿标准"></textarea>
+                <label class="check-row"><input id="upload-require-review" type="checkbox"> 重大变更先提交审核，不立即影响线上检索</label>
+                <p class="settings-hint">每次内容变化都会自动保存版本；勾选审核后可在“文档版本”中查看分块差异并发布或拒绝。</p>
+                <div class="form-actions">
+                    <button class="btn btn-ghost" type="button" data-modal-cancel>取消</button>
+                    <button id="upload-options-submit" class="btn btn-primary" type="submit">开始入库</button>
+                </div>
+            </form>
         </div>
     </div>
 
@@ -472,6 +508,19 @@
                 </section>
 
                 <section class="settings-section governance-section">
+                    <h3>图片理解</h3>
+                    <label class="check-row"><input id="vision-enabled" type="checkbox"> 为图片生成视觉描述（OCR 之外）</label>
+                    <div id="vision-fields" class="remote-fields">
+                        <label class="form-label" for="vision-base-url">视觉模型地址</label>
+                        <input id="vision-base-url" class="form-control" placeholder="https://api.example.com/v1">
+                        <label class="form-label" for="vision-model">视觉模型</label>
+                        <input id="vision-model" class="form-control" placeholder="支持 image_url 的模型">
+                        <label class="form-label" for="vision-api-key">密钥</label>
+                        <input id="vision-api-key" class="form-control" type="password" placeholder="可选">
+                    </div>
+                </section>
+
+                <section class="settings-section governance-section">
                     <h3>团队与治理</h3>
                     <p id="account-summary" class="settings-hint">本地工作空间</p>
                     <div class="settings-action-row">
@@ -487,6 +536,38 @@
                     <button id="settings-save" class="btn btn-primary" type="button">保存</button>
                 </div>
             </div>
+        </div>
+    </div>
+
+    <div id="versions-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="versions-title">
+        <div class="modal-content modal-wide governance-modal-content">
+            <div class="modal-header">
+                <div>
+                    <p class="modal-kicker">Version center</p>
+                    <h2 id="versions-title">文档版本</h2>
+                    <span id="versions-subtitle" class="modal-subtitle">查看、对比、审核与恢复历史版本</span>
+                </div>
+                <button class="modal-close icon-button" type="button" aria-label="关闭">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+                </button>
+            </div>
+            <div id="versions-content" class="versions-content" aria-live="polite"></div>
+        </div>
+    </div>
+
+    <div id="governance-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="governance-title">
+        <div class="modal-content modal-wide governance-modal-content">
+            <div class="modal-header">
+                <div>
+                    <p class="modal-kicker">Content governance</p>
+                    <h2 id="governance-title">内容治理</h2>
+                    <span id="governance-subtitle" class="modal-subtitle">即将过期、逾期复核与索引失败</span>
+                </div>
+                <button class="modal-close icon-button" type="button" aria-label="关闭">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+                </button>
+            </div>
+            <div id="governance-content" class="governance-content" aria-live="polite"></div>
         </div>
     </div>
 
@@ -590,6 +671,6 @@
         </div>
     </div>
 
-    <script src="/js/app.js?v=20261129-3"></script>
+    <script src="/js/app.js?v=20261201-1"></script>
 </body>
 </html>
