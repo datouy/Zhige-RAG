@@ -8,6 +8,12 @@
 # - PostgreSQL 15+ (external or via operator)
 # - Redis 7+ (optional)
 
+# Deployment boundary
+# This release is supported as a single-node deployment. The API uses a
+# single-writer Chroma volume and local graph database; HPA is capped at one
+# replica and updates use Recreate, so there is brief downtime. pgvector support
+# exists in code but is not a supported HA release path yet.
+
 # Quick Start
 # 1. Create namespace
 kubectl create namespace chineseragkb
@@ -20,6 +26,8 @@ kubectl apply -f deployment.yaml
 kubectl apply -f service.yaml
 kubectl apply -f ingress.yaml
 kubectl apply -f hpa.yaml
+# Optional: hourly incremental connector sync
+kubectl apply -f connector-sync-cronjob.yaml
 
 # 3. Check deployment status
 kubectl -n chineseragkb get pods
@@ -80,6 +88,7 @@ kubectl -n chineseragkb get secret chineseragkb-secrets -o jsonpath='{.data}' | 
 # Clean up
 kubectl delete -f ingress.yaml
 kubectl delete -f hpa.yaml
+kubectl delete -f connector-sync-cronjob.yaml
 kubectl delete -f service.yaml
 kubectl delete -f deployment.yaml
 kubectl delete -f pvc.yaml
