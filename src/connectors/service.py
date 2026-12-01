@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import re
+import secrets
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
@@ -11,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from src.data_quality import run_data_pipeline
 from src.db.database import SessionLocal
-from src.db.models import DocumentRecord, SourceConnector
+from src.db.models import ACLTemplate, DocumentRecord, SourceConnector
 from src.document_meta import enrich_file
 from src.factories import TenantAwareFactory
 from src.secret_crypto import decrypt_secret, encrypt_secret
@@ -98,6 +101,12 @@ def public_connector(connector: SourceConnector, include_config: bool = False) -
         "sync_status": connector.sync_status,
         "last_synced_at": connector.last_synced_at.isoformat() if connector.last_synced_at else None,
         "last_error": connector.last_error,
+        "webhook_enabled": bool(connector.webhook_secret_ciphertext),
+        "webhook_url": f"/api/v1/connectors/webhooks/{connector.id}",
+        "webhook_last_received_at": connector.webhook_last_received_at.isoformat()
+        if connector.webhook_last_received_at
+        else None,
+        "webhook_received_count": int(connector.webhook_received_count or 0),
         "created_at": connector.created_at.isoformat() if connector.created_at else None,
         "updated_at": connector.updated_at.isoformat() if connector.updated_at else None,
     }
@@ -107,6 +116,37 @@ def public_connector(connector: SourceConnector, include_config: bool = False) -
         except Exception:
             data["config"] = {}
     return data
+
+
+def rotate_webhook_secret(connector: SourceConnector) -> str:
+    """Generate and encrypt a shared webhook secret, returning it once."""
+    secret = secrets.token_urlsafe(32)
+    ciphertext = encrypt_secret(secret)
+    if ciphertext is None:
+        raise RuntimeError("无法安全加密 Webhook 密钥")
+    connector.webhook_secret_ciphertext = ciphertext
+    return secret
+
+
+def verify_connector_webhook(
+    connector: SourceConnector,
+    *,
+    body: bytes,
+    shared_secret: str = "",
+    github_signature: str = "",
+) -> bool:
+    """Verify the generic shared header or GitHub's HMAC-SHA256 signature."""
+    plaintext = decrypt_secret(connector.webhook_secret_ciphertext or "")
+    if not plaintext:
+        return False
+    if shared_secret and hmac.compare_digest(plaintext, shared_secret):
+        return True
+    if github_signature.startswith("sha256="):
+        expected = "sha256=" + hmac.new(
+            plaintext.encode("utf-8"), body, hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(expected, github_signature)
+    return False
 
 
 def _parse_state(connector: SourceConnector) -> Dict[str, Any]:
@@ -177,6 +217,22 @@ def _sync_connector(
     from api.deps import get_splitter
 
     config = decrypt_config(connector)
+    acl_policy = None
+    template_id = str(config.get("acl_template_id") or "").strip()
+    if template_id:
+        template = (
+            db.query(ACLTemplate)
+            .filter(ACLTemplate.id == template_id, ACLTemplate.kb_id == connector.kb_id)
+            .first()
+        )
+        if template is None:
+            raise ValueError("连接器引用的 ACL 模板不存在")
+        acl_policy = {
+            "id": template.id,
+            "name": template.name,
+            "acl": template.acl,
+            "department": template.department or "",
+        }
     adapter = build_connector(connector.kind, config)
     previous_state = _parse_state(connector)
     batch = adapter.sync(previous_state, force=force)
@@ -211,11 +267,19 @@ def _sync_connector(
         loader_cfg = cfg.get("document_loader", {}) or {}
         parsed = enrich_file(
             target,
-            default_acl=(cfg.get("data_quality", {}) or {}).get("default_acl", "*"),
+            default_acl=(
+                acl_policy["acl"]
+                if acl_policy
+                else (cfg.get("data_quality", {}) or {}).get("default_acl", "*")
+            ),
             ocr_cfg=loader_cfg.get("ocr") or {},
             xiaomi_cfg=loader_cfg.get("xiaomi") or {},
             vision_cfg=loader_cfg.get("vision") or {},
         )
+        if acl_policy:
+            from src.acl import apply_acl_template
+
+            apply_acl_template(parsed, acl_policy)
         for doc in parsed:
             doc.metadata["source"] = remote.source
             doc.metadata["title"] = remote.title or doc.metadata.get("title") or remote.source
@@ -241,6 +305,10 @@ def _sync_connector(
     report: Dict[str, Any] = {}
     if docs:
         chunks, report = run_data_pipeline(docs, cfg, get_splitter(cfg))
+        if acl_policy:
+            from src.acl import apply_acl_template
+
+            apply_acl_template(chunks, acl_policy)
         for chunk in chunks:
             chunk.metadata["kb_id"] = kb
             chunk.metadata["connector_id"] = connector.id

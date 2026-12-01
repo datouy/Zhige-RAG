@@ -52,6 +52,8 @@ class ChatApp {
         this.governanceReminders = [];
         this.governanceDetail = null;
         this.el = {};
+        this.capabilities = null;
+        this.aclTemplates = [];
         this.init();
     }
 
@@ -93,6 +95,7 @@ class ChatApp {
             "governance-subtitle",
             "upload-options-modal", "upload-options-form", "upload-file-summary",
             "upload-change-note", "upload-require-review", "upload-options-submit",
+            "upload-acl-template", "answer-mode-note",
             "vision-enabled", "vision-fields", "vision-base-url", "vision-model", "vision-api-key",
             "agents-modal", "agents-list-view", "agents-list", "agent-new", "agent-form",
             "agent-id", "agent-name", "agent-kb", "agent-instructions", "agent-tools",
@@ -426,6 +429,7 @@ class ChatApp {
         this.el["app-layout"].hidden = false;
         this.appBootstrapped = true;
         await this.loadDefaults();
+        await this.loadCapabilities();
         await this.loadKnowledgeBases();
         await this.loadOnboarding();
         await this.loadAgents();
@@ -444,6 +448,43 @@ class ChatApp {
             if (Number.isFinite(defaults?.top_k) && defaults.top_k > 0) this.topK = defaults.top_k;
         } catch {
             // The configured frontend default remains usable when this endpoint is unavailable.
+        }
+    }
+
+    async loadCapabilities() {
+        try {
+            this.capabilities = await this.api("/system/capabilities");
+            this.renderCapabilityNotice();
+        } catch {
+            this.capabilities = null;
+        }
+    }
+
+    renderCapabilityNotice() {
+        const answer = this.capabilities?.answer;
+        const note = this.el["answer-mode-note"];
+        if (!answer || !note) return;
+        note.textContent = `${answer.notice} ${this.deploymentNotice()}`;
+    }
+
+    deploymentNotice() {
+        const deployment = this.capabilities?.deployment;
+        const topology = deployment?.topology === "single-node" ? "单节点" : (deployment?.topology || "单节点");
+        return deployment?.ha_supported
+            ? "当前部署支持高可用。"
+            : `当前为${topology}部署，升级需要短暂停机，不支持多副本或横向扩容。`;
+    }
+
+    updateBackendNotice() {
+        const note = this.el["answer-mode-note"];
+        if (!note) return;
+        const backend = this.el["llm-backend"]?.value || "extractive";
+        if (backend === "extractive") {
+            note.textContent = `原文摘录模式只返回可核验的资料片段，不执行文章级总结、改写或开放式写作。 ${this.deploymentNotice()}`;
+        } else if (backend === "openai") {
+            note.textContent = `兼容 API 会增加按量计费与生成延迟；问题和检索上下文会发送到所配置的远程服务。 ${this.deploymentNotice()}`;
+        } else {
+            note.textContent = `生成式模式会启用文章总结、改写和开放式写作，并增加本地或私有网络模型的加载与生成延迟。 ${this.deploymentNotice()}`;
         }
     }
 
@@ -1909,7 +1950,7 @@ class ChatApp {
         }
     }
 
-    openUploadOptions(files) {
+    async openUploadOptions(files) {
         const selected = Array.from(files || []);
         if (!selected.length) return;
         if (!this.currentKb) {
@@ -1920,6 +1961,7 @@ class ChatApp {
         this.el["upload-file-summary"].textContent = selected.map((file) => file.name).join("、");
         this.el["upload-change-note"].value = "";
         this.el["upload-require-review"].checked = false;
+        await this.loadAclTemplates();
         this.openModalElement(this.el["upload-options-modal"]);
         requestAnimationFrame(() => this.el["upload-change-note"].focus());
     }
@@ -1930,6 +1972,7 @@ class ChatApp {
         const options = {
             changeNote: this.el["upload-change-note"].value.trim(),
             requireReview: this.el["upload-require-review"].checked,
+            aclTemplateId: this.el["upload-acl-template"].value,
         };
         this.closeAllModals();
         this.pendingUploadFiles = [];
@@ -1955,6 +1998,7 @@ class ChatApp {
                 form.append("version", "true");
                 form.append("change_note", options.changeNote || "");
                 form.append("require_review", String(Boolean(options.requireReview)));
+                if (options.aclTemplateId) form.append("acl_template_id", options.aclTemplateId);
                 try {
                     const job = await this.api("/ingest", { method: "POST", body: form, raw: true });
                     queued.push({ file, job });
@@ -3028,6 +3072,7 @@ class ChatApp {
                 token: "",
                 max_files: 50,
                 extensions: [".md", ".txt", ".pdf", ".docx"],
+                acl_template_id: "",
             },
             s3: {
                 bucket: "knowledge-base",
@@ -3037,12 +3082,14 @@ class ChatApp {
                 access_key: "",
                 secret_key: "",
                 max_files: 100,
+                acl_template_id: "",
             },
             feishu: {
                 app_id: "cli_xxx",
                 app_secret: "",
                 space_id: "",
                 max_documents: 100,
+                acl_template_id: "",
             },
             confluence: {
                 base_url: "https://example.atlassian.net/wiki",
@@ -3050,6 +3097,7 @@ class ChatApp {
                 username: "",
                 api_token: "",
                 max_pages: 100,
+                acl_template_id: "",
             },
         };
     }
@@ -3093,6 +3141,21 @@ class ChatApp {
         }
     }
 
+    async loadAclTemplates() {
+        const select = this.el["upload-acl-template"];
+        if (!select || !this.currentKb) return;
+        try {
+            const data = await this.api(`/acl/templates?kb_id=${encodeURIComponent(this.currentKb.id)}`);
+            this.aclTemplates = data.templates || [];
+            select.innerHTML = '<option value="">使用文档元数据 / 系统默认 ACL</option>' + this.aclTemplates.map((item) =>
+                `<option value="${this.esc(item.id)}">${this.esc(item.name)} · ${this.esc(item.acl)}</option>`
+            ).join("");
+        } catch {
+            this.aclTemplates = [];
+            select.innerHTML = '<option value="">ACL 模板暂不可用</option>';
+        }
+    }
+
     renderConnectors() {
         const list = this.el["connectors-list"];
         if (!this.connectors.length) {
@@ -3105,10 +3168,12 @@ class ChatApp {
             return `<article class="connector-card" data-connector-id="${this.esc(item.id)}">
                 <div class="connector-card-head"><h3>${this.esc(item.name)}</h3><span class="score">${this.esc(status)}</span></div>
                 <p>${this.esc(item.kind)} · ${this.esc(kb?.name || item.kb_id)} · ${this.esc(item.last_synced_at || "尚未同步")}</p>
+                <p class="settings-hint">Webhook：${this.esc(item.webhook_url || "未配置")} · 已接收 ${Number(item.webhook_received_count || 0)} 次</p>
                 ${item.last_error ? `<p class="evidence-warning">${this.esc(item.last_error)}</p>` : ""}
                 <div class="connector-card-actions">
                     <button class="btn btn-primary btn-sm" type="button" data-connector-sync>同步</button>
                     <button class="btn btn-ghost btn-sm" type="button" data-connector-edit>编辑</button>
+                    <button class="btn btn-ghost btn-sm" type="button" data-connector-webhook>轮换 Webhook 密钥</button>
                     <button class="btn btn-ghost btn-sm" type="button" data-connector-delete>删除</button>
                 </div>
             </article>`;
@@ -3117,6 +3182,7 @@ class ChatApp {
             const id = card.dataset.connectorId;
             card.querySelector("[data-connector-sync]")?.addEventListener("click", () => this.syncConnector(id));
             card.querySelector("[data-connector-edit]")?.addEventListener("click", () => this.editConnector(id));
+            card.querySelector("[data-connector-webhook]")?.addEventListener("click", () => this.rotateConnectorWebhook(id));
             card.querySelector("[data-connector-delete]")?.addEventListener("click", () => this.deleteConnector(id));
         });
     }
@@ -3156,11 +3222,13 @@ class ChatApp {
         this.el["connector-save"].disabled = true;
         result.textContent = "正在保存";
         try {
-            await this.api(id ? `/connectors/${encodeURIComponent(id)}` : "/connectors", {
+            const saved = await this.api(id ? `/connectors/${encodeURIComponent(id)}` : "/connectors", {
                 method: id ? "PATCH" : "POST",
                 body,
             });
-            result.textContent = "已保存";
+            result.textContent = saved.webhook_secret
+                ? `已保存。Webhook 地址：${new URL(saved.webhook_url, window.location.origin).href}；密钥（仅显示一次）：${saved.webhook_secret}`
+                : "已保存";
             this.el["connector-kind"].disabled = false;
             await this.loadConnectors();
             if (!id) this.resetConnectorForm();
@@ -3168,6 +3236,18 @@ class ChatApp {
             result.textContent = `保存失败：${error.message}`;
         } finally {
             this.el["connector-save"].disabled = false;
+        }
+    }
+
+    async rotateConnectorWebhook(id) {
+        if (!confirm("轮换后旧 Webhook 密钥立即失效，继续？")) return;
+        try {
+            const data = await this.api(`/connectors/${encodeURIComponent(id)}/webhook/rotate`, { method: "POST" });
+            const url = new URL(data.webhook_url, window.location.origin).href;
+            this.el["connector-form-result"].textContent = `新地址：${url}；新密钥（仅显示一次）：${data.webhook_secret}`;
+            await this.loadConnectors();
+        } catch (error) {
+            this.el["connector-form-result"].textContent = `轮换失败：${error.message}`;
         }
     }
 
@@ -3244,6 +3324,7 @@ class ChatApp {
         const backend = document.getElementById(`${kind}-backend`)?.value || (kind === "llm" ? "extractive" : "onnx");
         const container = document.getElementById(`${kind}-remote`);
         if (container) container.hidden = !["ollama", "openai"].includes(backend);
+        if (kind === "llm") this.updateBackendNotice();
         const base = document.getElementById(`${kind}-base-url`);
         const model = document.getElementById(`${kind}-model`);
         if (backend === "ollama") {

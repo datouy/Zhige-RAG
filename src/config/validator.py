@@ -184,8 +184,8 @@ class KnowledgeGraphConfig(_StrictModel):
 
 class ProjectConfig(_StrictModel):
     """项目配置。"""
-    name: str = Field("ChineseRAGKB", description="项目名称")
-    version: str = Field("0.1.0", description="版本号")
+    name: str = Field("Zhige", description="项目名称")
+    version: str = Field("0.4.0", description="版本号")
     description: Optional[str] = Field(None, description="项目描述")
 
 

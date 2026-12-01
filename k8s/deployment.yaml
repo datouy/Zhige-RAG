@@ -1,10 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: chineseragkb-api
-  namespace: chineseragkb
+  name: zhige-api
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
     component: api
     version: v1
 spec:
@@ -13,7 +13,7 @@ spec:
   replicas: 1
   selector:
     matchLabels:
-      app: chineseragkb
+      app: zhige
       component: api
   # Chroma 与用户级知识图谱当前共享本地单写文件。RollingUpdate 会让新旧
   # Pod 同时打开数据卷；跨节点文件锁与网络文件系统语义无法保证安全。
@@ -23,7 +23,7 @@ spec:
   template:
     metadata:
       labels:
-        app: chineseragkb
+        app: zhige
         component: api
         version: v1
       annotations:
@@ -31,7 +31,7 @@ spec:
         prometheus.io/port: "8000"
         prometheus.io/path: "/api/metrics"
     spec:
-      serviceAccountName: chineseragkb-api
+      serviceAccountName: zhige-api
 
       # Graceful shutdown
       terminationGracePeriodSeconds: 60
@@ -53,7 +53,7 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: POSTGRES_PASSWORD
             - name: POSTGRES_USER
               value: "raguser"
@@ -68,7 +68,7 @@ spec:
       # Application containers
       containers:
         - name: api
-          image: chineseragkb/api:0.3.0
+          image: zhige/api:0.4.0
           imagePullPolicy: Always
 
           ports:
@@ -81,41 +81,47 @@ spec:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: DATABASE_URL
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: REDIS_URL
                   optional: true
             - name: ZHIGE_BOOTSTRAP_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: ZHIGE_BOOTSTRAP_TOKEN
+                  optional: true
+            - name: ZHIGE_SCIM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: ZHIGE_SCIM_TOKEN
                   optional: true
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: OPENAI_API_KEY
                   optional: true
             - name: HF_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: HF_TOKEN
                   optional: true
             - name: ZHIGE_BACKUP_KEY
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: ZHIGE_BACKUP_KEY
             - name: ZHIGE_SECRETS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: ZHIGE_SECRETS_KEY
                   optional: true
 
@@ -123,17 +129,17 @@ spec:
             - name: APP_VERSION
               valueFrom:
                 configMapKeyRef:
-                  name: chineseragkb-config
+                  name: zhige-config
                   key: APP_VERSION
             - name: VECTOR_STORE_PERSIST_DIR
               valueFrom:
                 configMapKeyRef:
-                  name: chineseragkb-config
+                  name: zhige-config
                   key: VECTOR_STORE_PERSIST_DIR
 
           envFrom:
             - configMapRef:
-                name: chineseragkb-config
+                name: zhige-config
 
           # Health checks
           livenessProbe:
@@ -194,30 +200,30 @@ spec:
             fsGroup: 1000
 
         - name: ingest-worker
-          image: chineseragkb/api:0.3.0
+          image: zhige/api:0.4.0
           imagePullPolicy: Always
           command: ["python", "scripts/ingest_worker.py", "--poll", "2"]
           env:
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: DATABASE_URL
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: REDIS_URL
                   optional: true
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: chineseragkb-secrets
+                  name: zhige-secrets
                   key: OPENAI_API_KEY
                   optional: true
           envFrom:
             - configMapRef:
-                name: chineseragkb-config
+                name: zhige-config
           resources:
             requests:
               cpu: 500m
@@ -243,7 +249,7 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: chineseragkb-data
+            claimName: zhige-data
         - name: cache
           emptyDir: {}
         - name: tmp
@@ -256,7 +262,7 @@ spec:
               podAffinityTerm:
                 labelSelector:
                   matchLabels:
-                    app: chineseragkb
+                    app: zhige
                 topologyKey: kubernetes.io/hostname
 
       # Security
@@ -267,7 +273,7 @@ spec:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: chineseragkb-api
-  namespace: chineseragkb
+  name: zhige-api
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige

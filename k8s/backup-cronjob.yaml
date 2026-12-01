@@ -1,8 +1,8 @@
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: chineseragkb-backup
-  namespace: chineseragkb
+  name: zhige-backup
+  namespace: zhige
 spec:
   schedule: "15 * * * *"
   timeZone: Asia/Shanghai
@@ -17,7 +17,7 @@ spec:
       template:
         metadata:
           labels:
-            app: chineseragkb
+            app: zhige
             component: backup
         spec:
           restartPolicy: OnFailure
@@ -28,7 +28,7 @@ spec:
             fsGroup: 1000
           containers:
             - name: backup
-              image: chineseragkb/api:0.3.0
+              image: zhige/api:0.4.0
               imagePullPolicy: Always
               command:
                 - python
@@ -42,12 +42,12 @@ spec:
                 - name: DATABASE_URL
                   valueFrom:
                     secretKeyRef:
-                      name: chineseragkb-secrets
+                      name: zhige-secrets
                       key: DATABASE_URL
                 - name: ZHIGE_BACKUP_KEY
                   valueFrom:
                     secretKeyRef:
-                      name: chineseragkb-secrets
+                      name: zhige-secrets
                       key: ZHIGE_BACKUP_KEY
                 - name: ZHIGE_BACKUP_ENCRYPTION
                   value: "required"
@@ -55,7 +55,7 @@ spec:
                   value: /backup-offsite
               envFrom:
                 - configMapRef:
-                    name: chineseragkb-config
+                    name: zhige-config
               volumeMounts:
                 - name: data
                   mountPath: /data
@@ -71,10 +71,10 @@ spec:
           volumes:
             - name: data
               persistentVolumeClaim:
-                claimName: chineseragkb-data
+                claimName: zhige-data
             # Must be a separately administered RWX volume or object-storage
             # CSI mount in another failure domain. A subPath on the primary
             # data volume is not an offsite copy.
             - name: offsite
               persistentVolumeClaim:
-                claimName: chineseragkb-backup-offsite
+                claimName: zhige-backup-offsite

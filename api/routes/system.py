@@ -25,7 +25,9 @@ from api.deps import (
 )
 from src.db.models import User
 from src.middleware.identity import get_current_user
+from src.runtime_profile import capabilities, deployment_profile
 from src.utils import get_logger, resolve_path
+from src.version import APP_VERSION
 from sqlalchemy import text as _sa_text
 
 logger = get_logger("api.routes.system")
@@ -335,13 +337,8 @@ async def health_check():
         payload: Dict[str, Any] = {
             "status": collected["status"],
             "timestamp": _cn_timestamp(),
-            "version": "0.3.0",
-            "deployment": {
-                "topology": "single-node",
-                "ha_supported": False,
-                "horizontal_scaling_supported": False,
-                "reason": "local single-writer vector/graph storage",
-            },
+            "version": APP_VERSION,
+            "deployment": deployment_profile(cfg),
             "chunks": collected["chunks"],
             "sources": collected["sources"],
             "checks": collected["checks"],
@@ -372,8 +369,14 @@ async def health_live():
     return {
         "status": "ok",
         "timestamp": _cn_timestamp(),
-        "version": "0.3.0",
+        "version": APP_VERSION,
     }
+
+
+@router.get("/api/v1/system/capabilities", tags=["系统"])
+async def runtime_capabilities() -> Dict[str, Any]:
+    """Expose product, data-boundary and deployment capabilities without secrets."""
+    return capabilities(get_runtime_config())
 
 @router.get("/api/health/invalidate")
 async def health_invalidate(current_user: User = Depends(get_current_user)):

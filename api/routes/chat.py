@@ -45,6 +45,7 @@ from api.deps import (
     get_splitter,
 )
 from src.data_quality import run_data_pipeline
+from src.acl import apply_acl_template
 from src.db.database import SessionLocal, get_db
 from src.db.models import (
     DocumentAsset,
@@ -1341,6 +1342,23 @@ def _resolve_kb(
         db.close()
 
 
+def _resolve_ingest_acl_template(
+    user: User,
+    kb_id: str,
+    template_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Resolve a knowledge-base ACL template in a short-lived DB session."""
+    if not template_id:
+        return None
+    from api.routes.acl import resolve_acl_template
+
+    db = SessionLocal()
+    try:
+        return resolve_acl_template(db, user, kb_id, template_id)
+    finally:
+        db.close()
+
+
 def _maybe_trigger_kg_build(user_id: str, cfg: Dict[str, Any]) -> None:
     """入库后按需异步构建知识图谱（P1-6）。
 
@@ -1398,6 +1416,7 @@ async def ingest_file(
     background: bool = Form(False, description="true=异步入库，立即返回job_id，后台解析+upsert"),
     change_note: str = Form("", description="变更说明，写入文档版本历史"),
     require_review: bool = Form(False, description="只生成待审核版本，不立即发布到检索"),
+    acl_template_id: Optional[str] = Form(None, description="应用知识库内的文档 ACL 模板"),
     current_user: User = Depends(require_editor),
 ) -> Dict[str, Any]:
     """上传文件并入库。需要认证。
@@ -1440,6 +1459,9 @@ async def ingest_file(
                 required_role="editor",
                 quota_scope="ingest",
             )
+            _acl_policy = _resolve_ingest_acl_template(
+                user, _kb_early["id"], acl_template_id
+            )
             _uid, _kbid, _cfg_snapshot = _kb_early["owner_id"], _kb_early["id"], dict(cfg)
             _orig_name = file.filename
             _tmp = str(temp_path)
@@ -1457,6 +1479,7 @@ async def ingest_file(
                     "change_note": change_note,
                     "require_review": bool(require_review),
                     "original_name": _orig_name or safe_name,
+                    "acl_template": _acl_policy,
                 },
             )
 
@@ -1469,7 +1492,11 @@ async def ingest_file(
                 vision_c = (_cfg_snapshot.get("document_loader", {}).get("vision")) or {}
                 docs = enrich_file(
                     _P(_tmp),
-                    default_acl=_cfg_snapshot.get("data_quality", {}).get("default_acl", "*"),
+                    default_acl=(
+                        _acl_policy["acl"]
+                        if _acl_policy
+                        else _cfg_snapshot.get("data_quality", {}).get("default_acl", "*")
+                    ),
                     ocr_cfg=ocr_c,
                     xiaomi_cfg=xiaomi_c,
                     vision_cfg=vision_c,
@@ -1483,9 +1510,13 @@ async def ingest_file(
                         xiaomi_cfg=xiaomi_c,
                         vision_cfg=vision_c,
                     )
+                if _acl_policy:
+                    apply_acl_template(docs, _acl_policy)
                 chunks, rep = run_data_pipeline(
                     docs, _cfg_snapshot, _split,
                     decision_provider=_ingest_guard_provider(_cfg_snapshot))
+                if _acl_policy:
+                    apply_acl_template(chunks, _acl_policy)
                 rep["docs"] = len(docs)
                 rep["actor_id"] = user.id
                 rep["change_note"] = change_note
@@ -1548,6 +1579,14 @@ async def ingest_file(
                     "poll": f"/api/v1/ingest/jobs/{job_id}"}
 
         splitter = get_splitter(cfg)
+        kb = _resolve_kb(
+            user,
+            cfg,
+            kb_id,
+            required_role="editor",
+            quota_scope="ingest",
+        )
+        acl_policy = _resolve_ingest_acl_template(user, kb["id"], acl_template_id)
 
         def _parse_and_chunk() -> tuple:
             """数据层统一管线：元数据增强 → 深度清洗 → 去重 → 准入门 → 分块。
@@ -1560,7 +1599,11 @@ async def ingest_file(
             vision_cfg = cfg.get("document_loader", {}).get("vision") or {}
             docs = enrich_file(
                 temp_path,
-                default_acl=cfg.get("data_quality", {}).get("default_acl", "*"),
+                default_acl=(
+                    acl_policy["acl"]
+                    if acl_policy
+                    else cfg.get("data_quality", {}).get("default_acl", "*")
+                ),
                 ocr_cfg=ocr_cfg,
                 xiaomi_cfg=xiaomi_cfg,
                 vision_cfg=vision_cfg,
@@ -1574,9 +1617,13 @@ async def ingest_file(
                     xiaomi_cfg=xiaomi_cfg,
                     vision_cfg=vision_cfg,
                 )
+            if acl_policy:
+                apply_acl_template(docs, acl_policy)
             chunks, report = run_data_pipeline(
                 docs, cfg, splitter, decision_provider=_ingest_guard_provider(cfg)
             )
+            if acl_policy:
+                apply_acl_template(chunks, acl_policy)
             report["docs"] = len(docs)
             return len(docs), chunks, report
 
@@ -1592,13 +1639,6 @@ async def ingest_file(
             raise HTTPException(status_code=400, detail="文件解析后没有可用内容")
 
         # 知识库隔离：写入目标知识库专属的 collection
-        kb = _resolve_kb(
-            user,
-            cfg,
-            kb_id,
-            required_role="editor",
-            quota_scope="ingest",
-        )
         for c in all_chunks:
             c.metadata["kb_id"] = kb["id"]
         report["actor_id"] = user.id
@@ -1712,6 +1752,7 @@ class IngestURLBody(BaseModel):
     kb_id: Optional[str] = Field(None, description="目标知识库，缺省为默认知识库")
     background: bool = Field(False, description="true=异步入库，立即返回job_id")
     timeout: float = Field(15.0, ge=1.0, le=60.0, description="抓取超时（秒）")
+    acl_template_id: Optional[str] = Field(None, max_length=36, description="知识库 ACL 模板")
 
 
 class WebURLItem(BaseModel):
@@ -1727,6 +1768,7 @@ class IngestURLsBody(BaseModel):
     urls: List[WebURLItem] = Field(..., min_length=1, max_length=20)
     kb_id: Optional[str] = None
     timeout: float = Field(30.0, ge=1.0, le=60.0)
+    acl_template_id: Optional[str] = Field(None, max_length=36)
 
 
 @router.post("/api/v1/ingest/url", tags=["文档"])
@@ -1761,6 +1803,9 @@ async def ingest_url(
                 required_role="editor",
                 quota_scope="ingest",
             )
+            _acl_policy = _resolve_ingest_acl_template(
+                user, _kb_early["id"], body.acl_template_id
+            )
             _uid, _kbid = _kb_early["owner_id"], _kb_early["id"]
             _cfg_snapshot = dict(cfg)
             _body_url, _body_title = body.url, body.title
@@ -1777,6 +1822,7 @@ async def ingest_url(
                     "title": _body_title,
                     "timeout": _body_timeout,
                     "user_id": user.id,
+                    "acl_template": _acl_policy,
                 },
             )
 
@@ -1798,12 +1844,16 @@ async def ingest_url(
                     "final_url": source,
                     "extractor": page.get("extractor", "builtin"),
                     "doc_status": "active",
-                    "acl": _cfg_snapshot.get("data_quality", {}).get("default_acl", "*")})]
+                    "acl": _acl_policy["acl"] if _acl_policy else _cfg_snapshot.get("data_quality", {}).get("default_acl", "*")})]
+                if _acl_policy:
+                    apply_acl_template(docs, _acl_policy)
                 reporter(0.4, "chunk")
                 _split = get_splitter(_cfg_snapshot)
                 chunks, rep = run_data_pipeline(
                     docs, _cfg_snapshot, _split,
                     decision_provider=_ingest_guard_provider(_cfg_snapshot))
+                if _acl_policy:
+                    apply_acl_template(chunks, _acl_policy)
                 rep["docs"] = len(docs)
                 if not chunks:
                     raise RuntimeError("网页正文为空，无法入库")
@@ -1839,6 +1889,14 @@ async def ingest_url(
 
         url_cfg = (cfg.get("document_loader") or {}).get("url") or {}
         allow_private = bool(url_cfg.get("allow_private", False))
+        kb = _resolve_kb(
+            user,
+            cfg,
+            body.kb_id,
+            required_role="editor",
+            quota_scope="ingest",
+        )
+        acl_policy = _resolve_ingest_acl_template(user, kb["id"], body.acl_template_id)
 
         from src.document_loader import Document
         from src.web_loader import WebFetchError
@@ -1875,15 +1933,19 @@ async def ingest_url(
                     "final_url": source,
                     "extractor": page.get("extractor", "builtin"),
                     "doc_status": "active",
-                    "acl": cfg.get("data_quality", {}).get("default_acl", "*"),
+                    "acl": acl_policy["acl"] if acl_policy else cfg.get("data_quality", {}).get("default_acl", "*"),
                 },
             )
         ]
+        if acl_policy:
+            apply_acl_template(docs, acl_policy)
 
         splitter = get_splitter(cfg)
         chunks, report = await run_in_threadpool(
             run_data_pipeline, docs, cfg, splitter, _ingest_guard_provider(cfg)
         )
+        if acl_policy:
+            apply_acl_template(chunks, acl_policy)
         report["docs"] = len(docs)
         if not chunks:
             gate = report.get("gate", {})
@@ -1895,13 +1957,6 @@ async def ingest_url(
             raise HTTPException(status_code=400, detail="网页正文为空，无法入库")
 
         # 知识库隔离：写入目标知识库专属的 collection
-        kb = _resolve_kb(
-            user,
-            cfg,
-            body.kb_id,
-            required_role="editor",
-            quota_scope="ingest",
-        )
         for c in chunks:
             c.metadata["kb_id"] = kb["id"]
         store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
@@ -1973,6 +2028,7 @@ async def ingest_urls(
                     kb_id=body.kb_id,
                     background=True,
                     timeout=body.timeout,
+                    acl_template_id=body.acl_template_id,
                 ),
                 current_user=current_user,
             )
@@ -2010,6 +2066,7 @@ async def ingest_directory(
     recursive: bool = Form(True),
     kb_id: Optional[str] = Form(None),
     background: bool = Form(False, description="true=异步入库，立即返回job_id"),
+    acl_template_id: Optional[str] = Form(None, description="应用知识库内的文档 ACL 模板"),
     current_user: User = Depends(require_editor),
 ) -> Dict[str, Any]:
     """批量入库指定目录。需要认证。
@@ -2028,6 +2085,7 @@ async def ingest_directory(
             required_role="editor",
             quota_scope="ingest",
         )
+        acl_policy = _resolve_ingest_acl_template(user, kb["id"], acl_template_id)
 
         raw_root = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
         user_scope = raw_root / user.id[:8]
@@ -2053,6 +2111,7 @@ async def ingest_directory(
                     "dir": _tgt,
                     "recursive": _rec,
                     "user_id": user.id,
+                    "acl_template": acl_policy,
                 },
             )
 
@@ -2062,12 +2121,18 @@ async def ingest_directory(
                 _dl_cfg = _cfg_s.get("document_loader", {}) or {}
                 docs = enrich_directory(
                     _tgt,
-                    default_acl=_cfg_s.get("data_quality", {}).get("default_acl", "*"),
+                    default_acl=(
+                        acl_policy["acl"]
+                        if acl_policy
+                        else _cfg_s.get("data_quality", {}).get("default_acl", "*")
+                    ),
                     recursive=_rec,
                     ocr_cfg=_dl_cfg.get("ocr") or {},
                     xiaomi_cfg=_dl_cfg.get("xiaomi") or {},
                     vision_cfg=_dl_cfg.get("vision") or {},
                 )
+                if acl_policy:
+                    apply_acl_template(docs, acl_policy)
                 if not docs:
                     docs = load_directory(
                         _tgt,
@@ -2080,6 +2145,8 @@ async def ingest_directory(
                 chunks, rep = run_data_pipeline(
                     docs, _cfg_s, _split,
                     decision_provider=_ingest_guard_provider(_cfg_s))
+                if acl_policy:
+                    apply_acl_template(chunks, acl_policy)
                 for ch in chunks:
                     ch.metadata["kb_id"] = _kb_e["id"]
                 rep["docs"] = len(docs)

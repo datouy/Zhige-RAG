@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: chineseragkb-api
-  namespace: chineseragkb
+  name: zhige-api
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
     component: api
 spec:
   type: ClusterIP
@@ -15,17 +15,17 @@ spec:
       protocol: TCP
 
   selector:
-    app: chineseragkb
+    app: zhige
     component: api
 
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: chineseragkb-api-nodeport
-  namespace: chineseragkb
+  name: zhige-api-nodeport
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
     component: api
 spec:
   type: NodePort
@@ -37,5 +37,5 @@ spec:
       protocol: TCP
 
   selector:
-    app: chineseragkb
+    app: zhige
     component: api

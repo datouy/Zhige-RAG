@@ -14,7 +14,13 @@ from sqlalchemy.orm import Session
 
 from src.db.database import get_db
 from src.db.models import MCPServer, User
-from src.mcp_stdio import MCPError, discover_mcp_tools, mcp_tool_name, resolve_mcp_command
+from src.mcp_stdio import (
+    MCPError,
+    discover_mcp_tools,
+    mcp_tool_name,
+    resolve_mcp_launch,
+    sandbox_status,
+)
 from src.middleware.identity import get_current_user
 from src.team_auth import has_role
 from src.utils import get_logger
@@ -62,6 +68,7 @@ def _server_dict(server: MCPServer) -> Dict[str, Any]:
         else None,
         "created_at": server.created_at.isoformat() if server.created_at else None,
         "updated_at": server.updated_at.isoformat() if server.updated_at else None,
+        "sandbox": sandbox_status(),
     }
 
 
@@ -117,7 +124,11 @@ def list_mcp_servers(
         .order_by(MCPServer.created_at.asc())
         .all()
     )
-    return {"servers": [_server_dict(server) for server in rows], "total": len(rows)}
+    return {
+        "servers": [_server_dict(server) for server in rows],
+        "total": len(rows),
+        "sandbox": sandbox_status(),
+    }
 
 
 @router.post("/api/v1/mcp/servers", status_code=201, tags=["MCP"])
@@ -130,7 +141,7 @@ def create_mcp_server(
     if not name:
         raise HTTPException(status_code=400, detail="名称不能为空")
     try:
-        resolve_mcp_command(body.command)
+        resolve_mcp_launch(body.command, body.args)
     except MCPError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     server = MCPServer(
@@ -167,7 +178,7 @@ def update_mcp_server(
     connection_changed = False
     if body.command is not None:
         try:
-            resolve_mcp_command(body.command)
+            resolve_mcp_launch(body.command, body.args or _server_args(server))
         except MCPError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         server.command = body.command.strip()
