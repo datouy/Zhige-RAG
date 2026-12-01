@@ -200,6 +200,17 @@ def test_chat_endpoint_returns_safe_503_when_generation_dependency_fails(monkeyp
 
     monkeypatch.setattr(chat_routes, "get_runtime_pipeline", lambda **_kwargs: FailingPipeline())
     monkeypatch.setattr(chat_routes, "get_audit_logger", lambda: AuditSink())
+    monkeypatch.setattr(
+        chat_routes,
+        "_resolve_kb",
+        lambda *_args, **_kwargs: {
+            "id": "kb-1",
+            "name": "test",
+            "collection_name": "test-collection",
+            "owner_id": "user-1",
+            "access_role": "owner",
+        },
+    )
 
     app = FastAPI()
     app.include_router(chat_routes.router)
