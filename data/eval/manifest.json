@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-01",
+  "suites": [
+    {
+      "name": "local_readiness",
+      "path": "enterprise_readiness_v1.jsonl",
+      "minimum_samples": 42,
+      "class": "fixed-local-smoke",
+      "ci_role": "fast regression gate",
+      "representativeness": "固定中文示例语料，只用于防止明显回归"
+    },
+    {
+      "name": "local_holdout",
+      "path": "enterprise_holding_out_v1.jsonl",
+      "minimum_samples": 16,
+      "class": "fixed-local-holdout",
+      "ci_role": "independent holdout gate",
+      "representativeness": "与训练式调参隔离的中文示例，但仍不代表企业全量语料"
+    },
+    {
+      "name": "public_enterprise_development",
+      "path": "enterprise_public_200_v1.jsonl",
+      "minimum_samples": 150,
+      "class": "public-enterprise-reference",
+      "ci_role": "dataset integrity and periodic evaluation",
+      "representativeness": "公开 GitLab Handbook 来源的 150 条开发样本，需在导入对应公开语料后运行"
+    },
+    {
+      "name": "public_enterprise_holdout",
+      "path": "enterprise_public_holding_out_50_v1.jsonl",
+      "minimum_samples": 50,
+      "class": "public-enterprise-holdout",
+      "ci_role": "periodic held-out evaluation",
+      "representativeness": "公开 GitLab Handbook 来源的 50 条留出样本；仍不等于客户私有语料"
+    },
+    {
+      "name": "annotation_template",
+      "path": "templates/evidence_retrieval.jsonl",
+      "minimum_samples": 22,
+      "class": "local-template",
+      "ci_role": "schema validation",
+      "representativeness": "用于建立客户自有金标集的字段模板"
+    }
+  ]
+}

@@ -65,7 +65,10 @@ jobs:
       - name: Regression tests
         run: |
           python -m pytest tests -q --disable-warnings --maxfail=1 \
-            --cov=src --cov=api --cov-report=term --cov-fail-under=30
+            --cov=src --cov=api --cov-report=term --cov-fail-under=35
+
+      - name: Audit evaluation datasets
+        run: python scripts/audit_eval_datasets.py
 
       - name: Eval regression gate (retrieval-only, 0.8/0.7/1500ms)
         env:
@@ -94,7 +97,68 @@ jobs:
             --max-p95-latency-ms 1500 \
             --no-archive
 
+      - name: Eval holdout regression gate
+        env:
+          RAG_DATA_DIR: ${{ runner.temp }}/zhige-eval
+          DB_PATH: ${{ runner.temp }}/zhige-eval/users.db
+          EMBEDDING_BACKEND: onnx
+          LLM_BACKEND: extractive
+        run: |
+          python scripts/evaluate.py \
+            --dataset data/eval/enterprise_holding_out_v1.jsonl \
+            --retrieval-only \
+            --kb-name "可信问答示例（评测）" \
+            --min-samples 16 \
+            --min-answerable-samples 11 \
+            --min-hard-samples 4 \
+            --min-refusal-samples 5 \
+            --min-hit-rate 0.8 \
+            --min-ndcg 0.7 \
+            --min-recall 0.9 \
+            --min-source-coverage 1 \
+            --fail-on-source-mismatch \
+            --max-p95-latency-ms 1500 \
+            --no-archive
+
       - name: Test imports
         run: |
           python -c "from src.factories import TenantAwareFactory; print('Factory module OK')"
           python -c "from src.db.models import User; print('DB models OK')"
+
+  browser-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Cache ONNX embedding model
+        uses: actions/cache@v4
+        with:
+          path: models/bge-small-zh-v1.5-onnx
+          key: ${{ runner.os }}-onnx-bge-small-zh-v1.5-${{ hashFiles('scripts/setup_onnx_embedding.py') }}
+
+      - name: Install Python dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Install browser dependencies
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Prepare local embedding model
+        run: python scripts/setup_onnx_embedding.py
+
+      - name: Run browser E2E
+        run: npm run test:e2e
