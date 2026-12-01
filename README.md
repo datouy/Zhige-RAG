@@ -729,7 +729,7 @@ Zhige-RAG/
 ## 开发
 
 ```bash
-pip install -r requirements-dev.txt
+pip install -r requirements-dev.lock.txt
 npm ci
 
 ruff check src/ api/ scripts/ ui/                # 代码检查
