@@ -99,6 +99,16 @@ class DocumentRecord(Base):
     index_status = Column(String(20), default="indexed", nullable=False)
     last_indexed_at = Column(DateTime, nullable=True)
     last_index_error = Column(Text, nullable=True)
+    # 内容治理：责任人、复核节奏与有效期。负责人可以是团队用户 id，也可以
+    # 是外部责任人姓名（例如供应商/业务部门联系人）。
+    responsible_user_id = Column(String(36), nullable=True, index=True)
+    responsible_name = Column(String(128), nullable=True)
+    review_interval_days = Column(Integer, default=90, nullable=False)
+    effective_at = Column(DateTime, nullable=True)
+    valid_until = Column(DateTime, nullable=True, index=True)
+    last_reviewed_at = Column(DateTime, nullable=True)
+    # 指向最后一次已发布版本的快照；恢复旧版本时也会更新到这里。
+    current_version_id = Column(String(36), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -106,6 +116,122 @@ class DocumentRecord(Base):
         UniqueConstraint(
             "user_id", "kb_id", "source", name="uq_docrecord_user_kb_source"
         ),
+    )
+
+
+class DocumentVersion(Base):
+    """可审计的文档版本快照（按知识库和文档隔离）。
+
+    相比旧的 ``data/versions`` 目录，本表把版本归属到用户/知识库，能在
+    API、Web 和团队权限下安全访问。版本分块以 JSON 快照保存，恢复时无需
+    依赖原始文件仍存在。
+    """
+    __tablename__ = "document_versions"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    document_id = Column(String(36), nullable=False, index=True)
+    source = Column(String(512), nullable=False, index=True)
+    version_no = Column(Integer, nullable=False)
+    doc_hash = Column(String(64), nullable=False, index=True)
+    status = Column(String(24), default="published", nullable=False, index=True)
+    change_note = Column(Text, nullable=True)
+    created_by = Column(String(36), nullable=True)
+    reviewer_id = Column(String(36), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    parent_version_id = Column(String(36), nullable=True, index=True)
+    summary_json = Column(Text, default="{}", nullable=False)
+    chunks_json = Column(Text, nullable=False)
+    # 表格行与图片区域等“分块外”资产快照；恢复时一并回滚。
+    sidecar_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    published_at = Column(DateTime, nullable=True, index=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "kb_id", "document_id", "version_no",
+            name="uq_doc_version_number",
+        ),
+        Index("ix_doc_version_doc_created", "document_id", "created_at"),
+    )
+
+
+class DocumentTable(Base):
+    """结构化表格快照，用于列筛选、聚合与自然语言转 SQL。"""
+    __tablename__ = "document_tables"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    document_id = Column(String(36), nullable=False, index=True)
+    source = Column(String(512), nullable=False, index=True)
+    table_id = Column(String(64), nullable=False, index=True)
+    sheet_name = Column(String(255), nullable=True)
+    table_index = Column(Integer, default=0, nullable=False)
+    headers_json = Column(Text, default="[]", nullable=False)
+    rows_json = Column(Text, default="[]", nullable=False)
+    bbox_json = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id", "table_id",
+            name="uq_document_table_location",
+        ),
+    )
+
+
+class DocumentAsset(Base):
+    """图片/图表资产及其可选视觉描述。
+
+    原图不复制到数据库，只保存页码、区域与描述；预览时仍从受权限保护的
+    原始文件读取，避免新增一处可被绕过的文件下载入口。
+    """
+    __tablename__ = "document_assets"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    document_id = Column(String(36), nullable=False, index=True)
+    source = Column(String(512), nullable=False, index=True)
+    asset_key = Column(String(96), nullable=False, index=True)
+    asset_type = Column(String(24), default="image", nullable=False)
+    page = Column(Integer, default=1, nullable=False)
+    asset_index = Column(Integer, default=0, nullable=False)
+    bbox_json = Column(Text, nullable=True)
+    caption = Column(Text, nullable=True)
+    metadata_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "document_id", "asset_key",
+            name="uq_document_asset_location",
+        ),
+    )
+
+
+class GovernanceReminder(Base):
+    """内容时效/索引治理提醒；同一文档同一类型只保留一条活动提醒。"""
+    __tablename__ = "governance_reminders"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    document_id = Column(String(36), nullable=False, index=True)
+    kind = Column(String(32), nullable=False, index=True)
+    assigned_to = Column(String(36), nullable=True, index=True)
+    status = Column(String(20), default="open", nullable=False, index=True)
+    due_at = Column(DateTime, nullable=True, index=True)
+    message = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    acknowledged_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("document_id", "kind", name="uq_document_governance_reminder"),
     )
 
 

@@ -46,7 +46,13 @@ from api.deps import (
 )
 from src.data_quality import run_data_pipeline
 from src.db.database import SessionLocal, get_db
-from src.db.models import DocumentRecord, KnowledgeGap, User
+from src.db.models import (
+    DocumentAsset,
+    DocumentRecord,
+    DocumentTable,
+    KnowledgeGap,
+    User,
+)
 from src.document_loader import load_document, load_directory
 from src.document_meta import enrich_directory, enrich_file
 from src.factories import TenantAwareFactory
@@ -190,6 +196,43 @@ def _allowed_groups(user: User) -> Optional[List[str]]:
     if dept:
         groups.add(dept)
     return sorted(groups)
+
+
+def _detect_answer_conflicts(
+    pipeline: RAGPipeline,
+    query: str,
+    user: User,
+    kb: Optional[Dict[str, Any]],
+    raw_hits: List[Any],
+    cfg: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    """Inspect a wider evidence set so a conflicting source is not hidden by top-k."""
+    from src.conflict_detection import detect_conflicts
+
+    conflict_cfg = cfg.get("conflicts") or {}
+    if not conflict_cfg.get("enabled", True):
+        return []
+    hits = list(raw_hits or [])
+    try:
+        scan_k = max(8, min(100, int(conflict_cfg.get("scan_top_k", 40) or 40)))
+        hits.extend(
+            pipeline.retrieve(
+                query,
+                top_k=scan_k,
+                allowed_groups=_allowed_groups(user),
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 - conflict scan is advisory
+        logger.info("冲突扩展扫描失败，使用已回答候选：%s", exc)
+    by_key: Dict[str, Dict[str, Any]] = {}
+    for hit in hits:
+        metadata = dict(getattr(hit, "metadata", {}) or {})
+        metadata.setdefault("kb_id", (kb or {}).get("id"))
+        metadata.setdefault("kb_name", (kb or {}).get("name"))
+        text = str(getattr(hit, "text", "") or "")
+        key = str(getattr(hit, "id", "") or hashlib.sha1(text.encode("utf-8")).hexdigest())
+        by_key.setdefault(key, {"id": key, "text": text, "metadata": metadata})
+    return detect_conflicts(by_key.values())
 
 
 def _load_session_history(
@@ -338,20 +381,35 @@ def _parse_datetime_safe(raw: Any) -> Optional[Any]:
     """把 metadata 中的 updated_at 字符串转回 datetime（解析失败返回 None）。"""
     from datetime import datetime as _dt
 
+    value = str(raw or "").strip()
+    if not value:
+        return None
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%Y.%m.%d",
+    ):
+        try:
+            return _dt.strptime(value, fmt)
+        except (ValueError, TypeError):
+            continue
     try:
-        return _dt.strptime(str(raw).strip(), "%Y-%m-%d %H:%M:%S")
+        return _dt.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
     except (ValueError, TypeError):
         return None
 
 
-def _register_documents(db: Session, user_id: str, chunks: List[Any], report: Dict[str, Any]) -> None:
+def _register_documents(
+    db: Session, user_id: str, chunks: List[Any], report: Dict[str, Any]
+) -> Dict[str, DocumentRecord]:
     """数据层登记：把本次入库结果写入 document_records 台账（按 source upsert）。
 
     台账是"来源明确"的可审计依据：来源文件名、标题、状态、权限、内容哈希、
     分块数、源文件更新时间。与向量库 metadata 一一对应。
     """
     if not chunks:
-        return
+        return {}
 
     grouped: Dict[tuple[str, Optional[str]], List[Any]] = {}
     for chunk in chunks:
@@ -360,6 +418,7 @@ def _register_documents(db: Session, user_id: str, chunks: List[Any], report: Di
         grouped.setdefault((source, metadata.get("kb_id")), []).append(chunk)
 
     report_hashes = report.get("content_hashes") or []
+    records: Dict[str, DocumentRecord] = {}
     for index, ((source, kb_id), source_chunks) in enumerate(grouped.items()):
         metadata = dict(source_chunks[0].metadata or {})
         content = "\n".join(str(chunk.text or "") for chunk in source_chunks)
@@ -382,6 +441,27 @@ def _register_documents(db: Session, user_id: str, chunks: List[Any], report: Di
             "last_indexed_at": datetime.utcnow(),
             "last_index_error": None,
         }
+        governance_values: Dict[str, Any] = {}
+        explicit_governance = {
+            item.strip()
+            for item in str(metadata.get("governance_source_fields") or "").split(",")
+            if item.strip()
+        }
+        if "responsible_user_id" in explicit_governance:
+            governance_values["responsible_user_id"] = str(metadata["responsible_user_id"]).strip()
+        if "responsible_name" in explicit_governance:
+            governance_values["responsible_name"] = str(metadata["responsible_name"]).strip()
+        if "review_interval_days" in explicit_governance:
+            try:
+                governance_values["review_interval_days"] = max(
+                    1, int(metadata["review_interval_days"])
+                )
+            except (TypeError, ValueError):
+                pass
+        for field_name in ("effective_at", "valid_until", "last_reviewed_at"):
+            if field_name in explicit_governance:
+                parsed = _parse_datetime_safe(metadata.get(field_name))
+                governance_values[field_name] = parsed
         query = db.query(DocumentRecord).filter(
             DocumentRecord.user_id == user_id,
             DocumentRecord.source == source,
@@ -393,10 +473,120 @@ def _register_documents(db: Session, user_id: str, chunks: List[Any], report: Di
         )
         record = query.first()
         if record is None:
-            db.add(DocumentRecord(user_id=user_id, source=source, **values))
+            record = DocumentRecord(
+                user_id=user_id,
+                source=source,
+                **values,
+                **governance_values,
+            )
+            db.add(record)
         else:
-            for key, value in values.items():
+            for key, value in {**values, **governance_values}.items():
                 setattr(record, key, value)
+        records[source] = record
+    db.flush()
+    _sync_document_assets(db, records, chunks, report)
+    return records
+
+
+def _sync_document_assets(
+    db: Session,
+    records: Dict[str, DocumentRecord],
+    chunks: List[Any],
+    report: Dict[str, Any],
+) -> None:
+    """Persist structured tables and image descriptions used by rich citations."""
+    import json as _json
+
+    table_assets_present = "table_assets" in report
+    table_assets = (report.get("table_assets") or []) if table_assets_present else []
+    table_sources = {
+        str(asset.get("source") or "")
+        for asset in table_assets
+        if asset.get("source")
+    }
+    for source in (set(records) | table_sources) if table_assets_present else set():
+        record = records.get(source)
+        if record is None:
+            continue
+        existing = {
+            row.table_id: row
+            for row in db.query(DocumentTable)
+            .filter(DocumentTable.document_id == record.id)
+            .all()
+        }
+        active_ids: set[str] = set()
+        for asset in table_assets:
+            if str(asset.get("source") or "") != source:
+                continue
+            table_id = str(asset.get("table_id") or "")
+            if not table_id:
+                continue
+            active_ids.add(table_id)
+            row = existing.get(table_id)
+            if row is None:
+                row = DocumentTable(
+                    user_id=record.user_id,
+                    kb_id=str(record.kb_id or ""),
+                    document_id=record.id,
+                    source=record.source,
+                    table_id=table_id,
+                )
+                db.add(row)
+            row.sheet_name = str(asset.get("sheet_name") or "") or None
+            row.table_index = int(asset.get("table_index") or 0)
+            row.headers_json = _json.dumps(asset.get("headers") or [], ensure_ascii=False)
+            row.rows_json = _json.dumps(asset.get("rows") or [], ensure_ascii=False)
+            row.bbox_json = _json.dumps(asset.get("bbox") or None, ensure_ascii=False)
+        for table_id, row in existing.items():
+            if table_id not in active_ids:
+                db.delete(row)
+    db.flush()
+
+    # Asset chunks are separate documents, so their metadata is authoritative.
+    image_rows: Dict[str, Dict[str, Any]] = {}
+    for chunk in chunks:
+        metadata = dict(chunk.metadata or {})
+        if str(metadata.get("content_type") or "") != "image":
+            continue
+        asset_key = str(metadata.get("asset_id") or "")
+        if not asset_key:
+            continue
+        image_rows[asset_key] = metadata
+    for asset_key, metadata in image_rows.items():
+        source = str(metadata.get("source") or "")
+        record = records.get(source)
+        if record is None:
+            continue
+        row = (
+            db.query(DocumentAsset)
+            .filter(
+                DocumentAsset.document_id == record.id,
+                DocumentAsset.asset_key == asset_key,
+            )
+            .first()
+        )
+        if row is None:
+            row = DocumentAsset(
+                user_id=record.user_id,
+                kb_id=str(record.kb_id or ""),
+                document_id=record.id,
+                source=record.source,
+                asset_key=asset_key,
+            )
+            db.add(row)
+        row.asset_type = "image"
+        row.page = int(metadata.get("page") or 1)
+        row.asset_index = int(metadata.get("asset_index") or 0)
+        row.bbox_json = str(metadata.get("page_bbox") or "") or None
+        row.caption = str(metadata.get("vision_caption") or "")
+        row.metadata_json = _json.dumps(
+            {
+                "vision_model": metadata.get("vision_model"),
+                "ocr": metadata.get("ocr"),
+            },
+            ensure_ascii=False,
+        )
     db.flush()
 
 
@@ -411,9 +601,139 @@ def _commit_ingestion_metadata(
 
     db = SessionLocal()
     try:
-        _register_documents(db, user_id, chunks, report)
+        records = _register_documents(db, user_id, chunks, report)
+        if report.get("snapshot_version", True):
+            from src.version_service import create_version_snapshot, version_summary
+
+            actor_id = str(report.get("actor_id") or user_id)
+            change_note = str(report.get("change_note") or "文档内容更新")
+            grouped = _group_chunks_by_source(chunks)
+            version_rows: List[Dict[str, Any]] = []
+            for source, source_chunks in grouped.items():
+                record = records.get(source)
+                if record is None:
+                    continue
+                try:
+                    with db.begin_nested():
+                        source_tables = [
+                            asset
+                            for asset in (report.get("table_assets") or [])
+                            if str(asset.get("source") or "") == source
+                        ]
+                        source_images = [
+                            {
+                                "asset_id": chunk.metadata.get("asset_id"),
+                                "page": chunk.metadata.get("page"),
+                                "asset_index": chunk.metadata.get("asset_index"),
+                                "page_bbox": chunk.metadata.get("page_bbox"),
+                                "caption": chunk.metadata.get("vision_caption"),
+                                "metadata": chunk.metadata,
+                            }
+                            for chunk in source_chunks
+                            if str((chunk.metadata or {}).get("content_type") or "") == "image"
+                            and (chunk.metadata or {}).get("asset_id")
+                        ]
+                        version, _created = create_version_snapshot(
+                            db,
+                            record=record,
+                            chunks=source_chunks,
+                            actor_id=actor_id,
+                            change_note=change_note,
+                            status="published",
+                            sidecar={"tables": source_tables, "images": source_images},
+                        )
+                        version_rows.append(version_summary(version))
+                except Exception as version_exc:  # noqa: BLE001 - indexing remains usable
+                    logger.warning("文档版本快照写入失败（不影响索引）: %s", version_exc)
+            report["versions"] = version_rows
         refresh_kb_stats(db, user_id, kb_id, commit=False)
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _stage_document_versions(
+    user_id: str,
+    kb_id: str,
+    chunks: List[Any],
+    *,
+    actor_id: str,
+    change_note: str = "",
+    report: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Persist review-gated snapshots without changing searchable vectors."""
+    from src.version_service import create_version_snapshot, version_summary
+
+    grouped = _group_chunks_by_source(chunks)
+    db = SessionLocal()
+    staged: List[Dict[str, Any]] = []
+    try:
+        for source, source_chunks in grouped.items():
+            metadata = dict(source_chunks[0].metadata or {}) if source_chunks else {}
+            record = (
+                db.query(DocumentRecord)
+                .filter(
+                    DocumentRecord.user_id == user_id,
+                    DocumentRecord.kb_id == kb_id,
+                    DocumentRecord.source == source,
+                )
+                .first()
+            )
+            if record is None:
+                record = DocumentRecord(
+                    user_id=user_id,
+                    kb_id=kb_id,
+                    source=source,
+                    title=metadata.get("title") or source,
+                    doc_status=str(metadata.get("doc_status") or "draft"),
+                    acl=str(metadata.get("acl") or "*"),
+                    department=str(metadata.get("department") or "") or None,
+                    chunk_count=0,
+                    file_ext=metadata.get("ext"),
+                    index_status="pending_review",
+                    last_index_error=None,
+                    review_interval_days=max(
+                        1, int(metadata.get("review_interval_days") or 90)
+                    ),
+                    valid_until=_parse_datetime_safe(metadata.get("valid_until")),
+                    effective_at=_parse_datetime_safe(metadata.get("effective_at")),
+                )
+                db.add(record)
+                db.flush()
+            version, _created = create_version_snapshot(
+                db,
+                record=record,
+                chunks=source_chunks,
+                actor_id=actor_id,
+                change_note=change_note,
+                status="pending_review",
+                sidecar={
+                    "tables": [
+                        asset
+                        for asset in ((report or {}).get("table_assets") or [])
+                        if str(asset.get("source") or "") == source
+                    ],
+                    "images": [
+                        {
+                            "asset_id": chunk.metadata.get("asset_id"),
+                            "page": chunk.metadata.get("page"),
+                            "asset_index": chunk.metadata.get("asset_index"),
+                            "page_bbox": chunk.metadata.get("page_bbox"),
+                            "caption": chunk.metadata.get("vision_caption"),
+                            "metadata": chunk.metadata,
+                        }
+                        for chunk in source_chunks
+                        if str((chunk.metadata or {}).get("content_type") or "") == "image"
+                        and (chunk.metadata or {}).get("asset_id")
+                    ],
+                },
+            )
+            staged.append(version_summary(version))
+        db.commit()
+        return staged
     except Exception:
         db.rollback()
         raise
@@ -482,6 +802,66 @@ def _partition_changed_sources(
     }
 
 
+def _preserve_existing_governance(
+    user_id: str,
+    kb_id: str,
+    chunks: List[Any],
+    sources: List[str],
+) -> None:
+    """Carry UI-managed governance fields onto newly embedded source chunks."""
+    if not chunks or not sources:
+        return
+    db = SessionLocal()
+    try:
+        records = {
+            row.source: row
+            for row in db.query(DocumentRecord)
+            .filter(
+                DocumentRecord.user_id == user_id,
+                DocumentRecord.kb_id == kb_id,
+                DocumentRecord.source.in_(sources),
+            )
+            .all()
+        }
+    finally:
+        db.close()
+    for chunk in chunks:
+        metadata = dict(chunk.metadata or {})
+        source = str(metadata.get("source") or metadata.get("filepath") or "unknown")
+        record = records.get(source)
+        if record is None:
+            continue
+        explicit = {
+            item.strip()
+            for item in str(metadata.get("governance_source_fields") or "").split(",")
+            if item.strip()
+        }
+        if "responsible_user_id" not in explicit:
+            metadata["responsible_user_id"] = record.responsible_user_id or ""
+        if "responsible_name" not in explicit:
+            metadata["responsible_name"] = record.responsible_name or ""
+        if "review_interval_days" not in explicit:
+            metadata["review_interval_days"] = int(record.review_interval_days or 90)
+        if "effective_at" not in explicit:
+            metadata["effective_at"] = (
+                record.effective_at.strftime("%Y-%m-%d") if record.effective_at else ""
+            )
+        if "valid_until" not in explicit:
+            metadata["valid_until"] = (
+                record.valid_until.strftime("%Y-%m-%d") if record.valid_until else ""
+            )
+        if "last_reviewed_at" not in explicit:
+            metadata["last_reviewed_at"] = (
+                record.last_reviewed_at.strftime("%Y-%m-%d")
+                if record.last_reviewed_at
+                else ""
+            )
+        if not bool(metadata.get("status_source_explicit")):
+            metadata["doc_status"] = record.doc_status
+        metadata["kb_id"] = kb_id
+        chunk.metadata = metadata
+
+
 def _replace_changed_sources(
     *,
     store: Any,
@@ -497,6 +877,12 @@ def _replace_changed_sources(
     report["incremental"] = summary
     if not changed_sources:
         return 0, summary
+    _preserve_existing_governance(
+        user_id,
+        kb_id,
+        changed_chunks,
+        changed_sources,
+    )
     inserted = store.replace_chunks_for_sources(
         changed_chunks,
         changed_sources,
@@ -517,6 +903,12 @@ class SearchBody(BaseModel):
         None, ge=1, le=100, description="检索 Top-K；缺省用配置里的 retrieval.top_k"
     )
     kb_id: Optional[str] = Field(None, description="在指定知识库内检索，缺省为默认知识库")
+    kb_ids: List[str] = Field(
+        default_factory=list,
+        max_length=50,
+        description="跨知识库检索范围；与 all_kbs 二选一",
+    )
+    all_kbs: bool = Field(False, description="检索当前用户有权限访问的全部知识库")
 
 
 @router.post("/api/v1/search", tags=["文档"])
@@ -531,15 +923,16 @@ async def search_documents(
     start = time.perf_counter()
     try:
         cfg = get_runtime_config()
-        kb = _resolve_kb(user, cfg, body.kb_id, quota_scope="search")
-        store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
         retrieval_cfg = cfg.get("retrieval", {})
         # 缺省回落：retrieval.top_k 是 top_k 的唯一真值来源
         top_k = body.top_k or int(retrieval_cfg.get("top_k", 8) or 8)
 
-        def _query() -> List[Any]:
+        def _query_store(kb: Dict[str, Any], query_k: int) -> List[Any]:
             from src.vector_store import build_security_where
 
+            store = TenantAwareFactory.get_chroma_store_by_name(
+                kb["collection_name"], cfg
+            )
             acl_groups = (
                 _allowed_groups(user)
                 if retrieval_cfg.get("acl_filter", True)
@@ -549,45 +942,152 @@ async def search_documents(
                 status_filter=bool(retrieval_cfg.get("status_filter", True)),
                 acl_groups=acl_groups,
             )
-            hits = store.query(query_text=body.query, top_k=top_k, where=where)
-            # 旧索引兼容回退：只撤掉 doc_status，ACL 必须继续下发。无 ACL
-            # 元数据的旧分块宁可不可见，也不能通过 fallback 泄露给其它部门。
+            hits = store.query(query_text=body.query, top_k=query_k, where=where)
+            # 旧索引兼容回退：只撤掉 doc_status，ACL 必须继续下发。
             legacy_status_index = False
-            if not hits and where is not None and retrieval_cfg.get("status_filter_fallback", True):
+            if (
+                not hits
+                and where is not None
+                and retrieval_cfg.get("status_filter_fallback", True)
+            ):
                 probe = getattr(store, "has_doc_status_metadata", None)
                 if callable(probe):
                     try:
                         legacy_status_index = not bool(probe())
                     except Exception as probe_exc:
-                        logger.warning("无法确认文档状态元数据，禁用检索回退：%s", probe_exc)
+                        logger.warning(
+                            "无法确认文档状态元数据，禁用检索回退：%s", probe_exc
+                        )
             if not hits and where is not None and legacy_status_index:
-                acl_only_where = build_security_where(
-                    status_filter=False,
-                    acl_groups=acl_groups,
-                )
                 hits = store.query(
                     query_text=body.query,
-                    top_k=top_k,
-                    where=acl_only_where,
+                    top_k=query_k,
+                    where=build_security_where(
+                        status_filter=False,
+                        acl_groups=acl_groups,
+                    ),
                 )
             return hits
 
-        hits = await run_in_threadpool(_query)
+        federated = bool(body.all_kbs or body.kb_ids)
+        if federated:
+            from src.federated_search import annotate_kb, fuse_federated_hits
+            from src.kb_service import ensure_default_kb, list_accessible_kbs
+
+            db = SessionLocal()
+            try:
+                accessible = list_accessible_kbs(db, user)
+                if not accessible:
+                    ensure_default_kb(db, user.id, cfg)
+                    accessible = list_accessible_kbs(db, user)
+                access_by_id = {kb.id: (kb, role) for kb, role in accessible}
+                if body.kb_ids:
+                    unknown = [item for item in body.kb_ids if item not in access_by_id]
+                    if unknown:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="无权访问部分知识库：" + ", ".join(unknown),
+                        )
+                    selected = [access_by_id[item][0] for item in dict.fromkeys(body.kb_ids)]
+                else:
+                    selected = [kb for kb, _role in accessible]
+                kb_payloads = [
+                    {
+                        "id": kb.id,
+                        "name": kb.name,
+                        "collection_name": kb.collection_name,
+                        "owner_id": kb.user_id,
+                    }
+                    for kb in selected
+                ]
+            finally:
+                db.close()
+
+            # Quotas are tenant-scoped: charge each distinct owner once per query.
+            from src.tenant_quota import check_tenant_quota
+
+            for owner_id in dict.fromkeys(kb["owner_id"] for kb in kb_payloads):
+                decision = check_tenant_quota(owner_id, "search")
+                if not decision.allowed:
+                    raise HTTPException(
+                        status_code=429,
+                        detail="部分知识库所属租户已达到检索配额，请稍后重试",
+                        headers={"Retry-After": str(max(1, decision.retry_after))},
+                    )
+
+            per_kb_k = max(top_k * 2, top_k)
+            tasks = [
+                run_in_threadpool(_query_store, kb, per_kb_k)
+                for kb in kb_payloads
+            ]
+            settled = await asyncio.gather(*tasks, return_exceptions=True)
+            ranked_lists: List[List[Any]] = []
+            warnings: List[Dict[str, str]] = []
+            for kb, result in zip(kb_payloads, settled):
+                if isinstance(result, BaseException):
+                    logger.warning("联合检索：知识库 %s 失败：%s", kb["id"], result)
+                    warnings.append({"kb_id": kb["id"], "kb_name": kb["name"], "error": "检索失败"})
+                    continue
+                ranked_lists.append(annotate_kb(result or [], kb))
+            fused_hits = fuse_federated_hits(ranked_lists, limit=top_k)
+            kb_names = {kb["id"]: kb["name"] for kb in kb_payloads}
+            response_hits = []
+            for hit in fused_hits:
+                metadata = dict(hit.metadata or {})
+                response_hits.append(
+                    {
+                        "id": hit.id,
+                        "text": hit.text[:500],
+                        "score": metadata.get("_raw_score", hit.score),
+                        "rrf_score": metadata.get("_federated_rrf_score", hit.score),
+                        "rrf_rank": metadata.get("_federated_rank"),
+                        "kb_id": metadata.get("kb_id"),
+                        "kb_name": metadata.get("kb_name") or kb_names.get(metadata.get("kb_id")),
+                        "duplicate_kbs": metadata.get("_duplicate_kb_ids", []),
+                        "metadata": metadata,
+                    }
+                )
+            metrics_collector.record_request(
+                "POST", "/api/v1/search", 200, time.perf_counter() - start
+            )
+            from src.conflict_detection import detect_conflicts
+
+            conflicts = detect_conflicts(response_hits)
+            return {
+                "query": body.query,
+                "mode": "federated",
+                "kb_id": None,
+                "kb_ids": [kb["id"] for kb in kb_payloads],
+                "knowledge_bases": kb_payloads,
+                "hits": response_hits,
+                "total": len(response_hits),
+                "warnings": warnings,
+                "conflicts": conflicts,
+                "fusion": {"method": "rrf", "k": 60, "deduplicated": True},
+            }
+
+        kb = _resolve_kb(user, cfg, body.kb_id, quota_scope="search")
+        hits = await run_in_threadpool(_query_store, kb, top_k)
         metrics_collector.record_request(
             "POST", "/api/v1/search", 200, time.perf_counter() - start
         )
+        from src.conflict_detection import detect_conflicts
+
+        hit_payloads = [
+            {
+                "id": h.id,
+                "text": h.text[:500],
+                "score": h.score,
+                "metadata": h.metadata,
+            }
+            for h in hits
+        ]
         return {
             "query": body.query,
+            "mode": "single",
             "kb_id": kb["id"],
-            "hits": [
-                {
-                    "id": h.id,
-                    "text": h.text[:500],
-                    "score": h.score,
-                    "metadata": h.metadata,
-                }
-                for h in hits
-            ],
+            "hits": hit_payloads,
+            "conflicts": detect_conflicts(hit_payloads),
             "total": len(hits),
         }
     except HTTPException:
@@ -666,6 +1166,20 @@ def chat_sync(
             allowed_groups=_allowed_groups(user),
             direct=body.direct,
         )
+        conflicts = (
+            []
+            if body.direct
+            else _detect_answer_conflicts(
+                pipeline,
+                body.query,
+                user,
+                kb,
+                result.raw_hits or [],
+                get_runtime_config(),
+            )
+        )
+        if conflicts and isinstance(result.verification, dict):
+            result.verification = {**result.verification, "conflicts": conflicts}
 
         # 回写即时记忆（user + assistant 各一条）
         SESSION_MEMORY.append(user.id, session_id, "user", body.query)
@@ -729,6 +1243,7 @@ def chat_sync(
             "sources": result.sources,
             "timings": result.timings,
             "verification": result.verification,
+            "conflicts": conflicts,
             "session_id": session_id,
             "kb_id": (kb or {}).get("id"),
             "memories_written": memories_written,
@@ -881,6 +1396,8 @@ async def ingest_file(
     version: bool = False,
     kb_id: Optional[str] = Form(None),
     background: bool = Form(False, description="true=异步入库，立即返回job_id，后台解析+upsert"),
+    change_note: str = Form("", description="变更说明，写入文档版本历史"),
+    require_review: bool = Form(False, description="只生成待审核版本，不立即发布到检索"),
     current_user: User = Depends(require_editor),
 ) -> Dict[str, Any]:
     """上传文件并入库。需要认证。
@@ -936,6 +1453,9 @@ async def ingest_file(
                     "owner_id": _uid,
                     "path": _tmp,
                     "user_id": user.id,
+                    "actor_id": user.id,
+                    "change_note": change_note,
+                    "require_review": bool(require_review),
                     "original_name": _orig_name or safe_name,
                 },
             )
@@ -946,11 +1466,13 @@ async def ingest_file(
                 _split = get_splitter(_cfg_snapshot)
                 ocr_c = (_cfg_snapshot.get("document_loader", {}).get("ocr")) or {}
                 xiaomi_c = (_cfg_snapshot.get("document_loader", {}).get("xiaomi")) or {}
+                vision_c = (_cfg_snapshot.get("document_loader", {}).get("vision")) or {}
                 docs = enrich_file(
                     _P(_tmp),
                     default_acl=_cfg_snapshot.get("data_quality", {}).get("default_acl", "*"),
                     ocr_cfg=ocr_c,
                     xiaomi_cfg=xiaomi_c,
+                    vision_cfg=vision_c,
                 )
                 if not docs:
                     docs = load_document(
@@ -959,16 +1481,42 @@ async def ingest_file(
                         encoding=_cfg_snapshot["document_loader"].get("encoding", "utf-8"),
                         ocr_cfg=ocr_c,
                         xiaomi_cfg=xiaomi_c,
+                        vision_cfg=vision_c,
                     )
                 chunks, rep = run_data_pipeline(
                     docs, _cfg_snapshot, _split,
                     decision_provider=_ingest_guard_provider(_cfg_snapshot))
                 rep["docs"] = len(docs)
+                rep["actor_id"] = user.id
+                rep["change_note"] = change_note
                 if not chunks:
                     raise RuntimeError(f"文件解析后没有可用内容: {rep.get('gate', {})}")
-                reporter(0.55, "upsert")
                 for c in chunks:
                     c.metadata["kb_id"] = _kbid
+                if require_review:
+                    reporter(0.55, "stage_review")
+                    versions = _stage_document_versions(
+                        _uid,
+                        _kbid,
+                        chunks,
+                        actor_id=user.id,
+                        change_note=change_note,
+                        report=rep,
+                    )
+                    reporter(0.95, "pending_review")
+                    return {
+                        "filename": _orig_name,
+                        "docs": len(docs),
+                        "chunks": len(chunks),
+                        "ingested": 0,
+                        "changed": 0,
+                        "unchanged": 0,
+                        "status": "pending_review",
+                        "versions": versions,
+                        "kb_id": _kbid,
+                        "data_quality": rep,
+                    }
+                reporter(0.55, "upsert")
                 _kb_info = {"id": _kbid,
                             "collection_name": _kb_early["collection_name"]}
                 _store = TenantAwareFactory.get_chroma_store_by_name(
@@ -1009,11 +1557,13 @@ async def ingest_file(
             """
             ocr_cfg = cfg.get("document_loader", {}).get("ocr") or {}
             xiaomi_cfg = cfg.get("document_loader", {}).get("xiaomi") or {}
+            vision_cfg = cfg.get("document_loader", {}).get("vision") or {}
             docs = enrich_file(
                 temp_path,
                 default_acl=cfg.get("data_quality", {}).get("default_acl", "*"),
                 ocr_cfg=ocr_cfg,
                 xiaomi_cfg=xiaomi_cfg,
+                vision_cfg=vision_cfg,
             )
             if not docs:
                 docs = load_document(
@@ -1022,6 +1572,7 @@ async def ingest_file(
                     encoding=cfg["document_loader"].get("encoding", "utf-8"),
                     ocr_cfg=ocr_cfg,
                     xiaomi_cfg=xiaomi_cfg,
+                    vision_cfg=vision_cfg,
                 )
             chunks, report = run_data_pipeline(
                 docs, cfg, splitter, decision_provider=_ingest_guard_provider(cfg)
@@ -1050,6 +1601,30 @@ async def ingest_file(
         )
         for c in all_chunks:
             c.metadata["kb_id"] = kb["id"]
+        report["actor_id"] = user.id
+        report["change_note"] = change_note
+        if require_review:
+            versions = await run_in_threadpool(
+                _stage_document_versions,
+                kb["owner_id"],
+                kb["id"],
+                all_chunks,
+                actor_id=user.id,
+                change_note=change_note,
+                report=report,
+            )
+            return {
+                "filename": file.filename,
+                "docs": docs_count,
+                "chunks": len(all_chunks),
+                "ingested": 0,
+                "changed": 0,
+                "unchanged": 0,
+                "status": "pending_review",
+                "versions": versions,
+                "kb_id": kb["id"],
+                "data_quality": report,
+            }
         store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
 
         def _replace() -> tuple[int, Dict[str, int]]:
@@ -1079,6 +1654,9 @@ async def ingest_file(
             "ingested": n,
             "changed": incremental["changed"],
             "unchanged": incremental["unchanged"],
+            "status": "published",
+            "versions": report.get("versions", []),
+            "kb_id": kb["id"],
             "data_quality": report,
         }
     except HTTPException:
@@ -1488,6 +2066,7 @@ async def ingest_directory(
                     recursive=_rec,
                     ocr_cfg=_dl_cfg.get("ocr") or {},
                     xiaomi_cfg=_dl_cfg.get("xiaomi") or {},
+                    vision_cfg=_dl_cfg.get("vision") or {},
                 )
                 if not docs:
                     docs = load_directory(
@@ -1496,6 +2075,7 @@ async def ingest_directory(
                         recursive=_rec,
                         ocr_cfg=_dl_cfg.get("ocr") or {},
                         xiaomi_cfg=_dl_cfg.get("xiaomi") or {},
+                        vision_cfg=_dl_cfg.get("vision") or {},
                         encoding=_dl_cfg.get("encoding", "utf-8"))
                 chunks, rep = run_data_pipeline(
                     docs, _cfg_s, _split,
@@ -1540,6 +2120,7 @@ async def ingest_directory(
                 recursive=recursive,
                 ocr_cfg=_dl_cfg.get("ocr") or {},
                 xiaomi_cfg=_dl_cfg.get("xiaomi") or {},
+                vision_cfg=_dl_cfg.get("vision") or {},
             )
             if not docs:
                 docs = load_directory(
@@ -1548,6 +2129,7 @@ async def ingest_directory(
                     recursive=recursive,
                     ocr_cfg=_dl_cfg.get("ocr") or {},
                     xiaomi_cfg=_dl_cfg.get("xiaomi") or {},
+                    vision_cfg=_dl_cfg.get("vision") or {},
                     encoding=_dl_cfg.get("encoding", "utf-8"),
                 )
             chunks, report = run_data_pipeline(
@@ -1794,6 +2376,25 @@ async def websocket_chat(websocket: WebSocket):
                 # P1-4：流式结束后发送汇总元数据事件
                 total_ms = round((time.perf_counter() - started) * 1000, 2)
                 metadata_buf["timings"]["total_ms"] = total_ms
+                conflicts = []
+                if not direct:
+                    try:
+                        conflicts = await asyncio.to_thread(
+                            _detect_answer_conflicts,
+                            pipeline,
+                            query,
+                            ws_user,
+                            kb,
+                            [],
+                            _cfg_ws,
+                        )
+                    except Exception as conflict_exc:  # noqa: BLE001
+                        logger.info("流式问答冲突扫描失败（已忽略）: %s", conflict_exc)
+                if conflicts:
+                    metadata_buf["verification"] = {
+                        **(metadata_buf.get("verification") or {}),
+                        "conflicts": conflicts,
+                    }
                 
                 await _safe_send({
                     "event": "metadata",
@@ -1801,6 +2402,7 @@ async def websocket_chat(websocket: WebSocket):
                         "sources": metadata_buf["sources"],
                         "verification": metadata_buf["verification"],
                         "timings": metadata_buf["timings"],
+                        "conflicts": conflicts,
                     },
                     "request_id": request_id,
                 })

@@ -45,6 +45,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import threading
@@ -221,6 +222,24 @@ async def lifespan(app: FastAPI):
             ).start()
             logger.info("已在后台开始预热（embedding / 向量库 / pipeline）")
 
+        governance_task = None
+        governance_cfg = (get_runtime_config().get("governance") or {}) if "get_runtime_config" in locals() else {}
+        if governance_cfg.get("enabled", True):
+            interval = max(60, int(governance_cfg.get("sync_interval_seconds", 3600) or 3600))
+
+            async def _governance_loop() -> None:
+                from src.governance_service import sync_governance_once
+
+                while True:
+                    try:
+                        await asyncio.to_thread(sync_governance_once, governance_cfg)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("内容治理后台同步失败（稍后重试）: %s", exc)
+                    await asyncio.sleep(interval)
+
+            governance_task = asyncio.create_task(_governance_loop())
+            logger.info("内容治理同步任务已启动（间隔 %ds）", interval)
+
         logger.info("ChineseRAGKB API 启动完成")
         logger.info("=" * 50)
     except Exception as startup_err:
@@ -233,6 +252,12 @@ async def lifespan(app: FastAPI):
     logger.info("ChineseRAGKB API 正在关闭...")
     logger.info("=" * 50)
     try:
+        if "governance_task" in locals() and governance_task is not None:
+            governance_task.cancel()
+            try:
+                await governance_task
+            except asyncio.CancelledError:
+                pass
         from src.db.database import close_db
 
         close_db()
@@ -346,6 +371,7 @@ from api.routes import (
     documents_router,
     eval_router,
     feedback_router,
+    governance_router,
     kb_router,
     kg_router,
     mcp_router,
@@ -365,6 +391,7 @@ app.include_router(kb_router)
 app.include_router(chat_router)
 app.include_router(connectors_router)
 app.include_router(documents_router)
+app.include_router(governance_router)
 app.include_router(web_router)
 app.include_router(kg_router)
 app.include_router(agent_router)
@@ -423,11 +450,24 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
             exc.status_code,
             exc.detail,
         )
-        content = {
-            "error": "Internal Server Error",
-            "message": "服务暂时不可用，请稍后重试",
-            "request_id": request_id,
-        }
+        response_headers = getattr(exc, "headers", None) or {}
+        safe_error_code = response_headers.get("X-Zhige-Error-Code")
+        if safe_error_code:
+            # Routes set this marker only after translating dependency errors
+            # into a user-safe message. Preserve it so callers can distinguish
+            # a retryable outage from an opaque internal failure.
+            content = {
+                "error": "Dependency Unavailable",
+                "message": str(exc.detail),
+                "code": safe_error_code,
+                "request_id": request_id,
+            }
+        else:
+            content = {
+                "error": "Internal Server Error",
+                "message": "服务暂时不可用，请稍后重试",
+                "request_id": request_id,
+            }
     else:
         content = {
             "error": "HTTP Error",
