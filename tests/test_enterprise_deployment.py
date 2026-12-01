@@ -4,6 +4,9 @@ from pathlib import Path
 
 import yaml
 
+from api.main import app
+from src.db.models import Base
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,6 +39,7 @@ def test_kubernetes_probes_and_cpu_defaults_are_consistent():
     assert container["readinessProbe"]["httpGet"]["path"] == "/api/ready"
     assert "nvidia.com/gpu" not in deployment_text
     assert "gpu: \"true\"" not in deployment_text
+    assert "ZHIGE_SECRETS_KEY" in deployment_text
     configmap = next(
         doc
         for doc in yaml.safe_load_all(
@@ -44,11 +48,23 @@ def test_kubernetes_probes_and_cpu_defaults_are_consistent():
         if doc and doc.get("kind") == "ConfigMap"
     )
     assert configmap["data"]["ZHIGE_LOCAL_OVERRIDES_PATH"] == "/data/local_overrides.yaml"
+    hpa = next(
+        doc
+        for doc in yaml.safe_load_all(
+            (ROOT / "k8s" / "hpa.yaml").read_text(encoding="utf-8")
+        )
+        if doc and doc.get("kind") == "HorizontalPodAutoscaler"
+    )
+    assert hpa["spec"]["minReplicas"] == 1
+    assert hpa["spec"]["maxReplicas"] == 1
 
 
 def test_ci_actually_runs_regression_tests():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "python -m pytest tests" in ci
+    assert "scripts/seed_eval_corpus.py" in ci
+    assert "--fail-on-source-mismatch" in ci
+    assert "--allow-empty-eval" not in ci
 
 
 def test_runtime_images_include_postgres_backup_tools():
@@ -61,3 +77,25 @@ def test_ingest_worker_healthcheck_uses_worker_heartbeat():
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     worker_healthcheck = compose["services"]["ingest-worker"]["healthcheck"]["test"]
     assert any("ingest_worker_heartbeat.json" in item for item in worker_healthcheck)
+
+
+def test_incremental_connector_schema_and_cronjob_are_available():
+    assert "source_connectors" in Base.metadata.tables
+    cronjob = yaml.safe_load(
+        (ROOT / "k8s" / "connector-sync-cronjob.yaml").read_text(encoding="utf-8")
+    )
+    assert cronjob["kind"] == "CronJob"
+    command = cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"][
+        "containers"
+    ][0]["command"]
+    assert "scripts/sync_connectors.py" in command
+
+
+def test_document_routes_are_registered_from_their_own_module():
+    paths = app.openapi()["paths"]
+    assert "/api/v1/documents/{doc_id}/chunks" in paths
+    assert "/api/v1/documents/{doc_id}/file" in paths
+    assert "/api/v1/documents/{doc_id}/page-image" in paths
+    assert "/api/v1/documents/{record_id}/reindex" in paths
+    assert "/api/v1/connectors" in paths
+    assert "/api/v1/connectors/{connector_id}/sync" in paths
