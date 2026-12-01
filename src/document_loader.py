@@ -21,6 +21,8 @@ HTML 转纯文本时保留 `#` 标题标记，供后续标题切分恢复层级�
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +31,47 @@ from typing import Dict, List, Optional
 from .utils import IMAGE_EXTENSIONS, clean_text, get_logger, resolve_path
 
 logger = get_logger("document_loader")
+
+
+def _json_cell(value):
+    if value is None:
+        return ""
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except Exception:
+            pass
+    return str(value)
+
+
+def _structured_table_id(source: str, sheet: str, table_index: int) -> str:
+    raw = f"{source}|{sheet}|{table_index}"
+    return "tbl_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _table_metadata(
+    path_source: str,
+    sheet: str,
+    table_index: int,
+    table_rows: List[List[object]],
+    **extra,
+) -> Dict[str, object]:
+    safe_rows = [[_json_cell(cell) for cell in row] for row in table_rows]
+    headers = [str(cell) for cell in safe_rows[0]] if safe_rows else []
+    return {
+        "table_id": _structured_table_id(path_source, sheet, table_index),
+        "table_index": table_index,
+        "sheet": sheet,
+        "content_type": "table",
+        "table_headers_json": json.dumps(headers, ensure_ascii=False),
+        "_table_rows_json": json.dumps(safe_rows, ensure_ascii=False),
+        "row_count": max(0, len(safe_rows) - 1),
+        "column_count": len(headers),
+        "chunk_part": f"table:{table_index}",
+        **extra,
+    }
 
 
 @dataclass
@@ -215,6 +258,99 @@ def _augment_pdf_with_ocr(path: Path, docs: List[Document], ocr_cfg: Dict) -> Li
     return docs
 
 
+def _augment_pdf_with_visuals(
+    path: Path,
+    docs: List[Document],
+    vision_cfg: Optional[Dict],
+) -> List[Document]:
+    """Append optional multimodal descriptions for embedded PDF images."""
+    from .visual_understanding import describe_image, vision_available
+
+    if not vision_available(vision_cfg):
+        return docs
+    pymupdf = _import_pymupdf()
+    if pymupdf is None:
+        return docs
+    max_images = max(1, int((vision_cfg or {}).get("max_images_per_document", 30) or 30))
+    min_width = max(0, int((vision_cfg or {}).get("min_width", 160) or 160))
+    min_height = max(0, int((vision_cfg or {}).get("min_height", 120) or 120))
+    added = 0
+    seen_assets: set[str] = set()
+    try:
+        with pymupdf.open(str(path)) as pdf:
+            for page_index, page in enumerate(pdf, start=1):
+                if added >= max_images:
+                    break
+                for image_index, image_info in enumerate(page.get_images(full=True), start=1):
+                    if added >= max_images:
+                        break
+                    xref = int(image_info[0])
+                    try:
+                        image = pdf.extract_image(xref)
+                        width = int(image.get("width") or 0)
+                        height = int(image.get("height") or 0)
+                        if width < min_width or height < min_height:
+                            continue
+                        rects = page.get_image_rects(xref)
+                        rect = rects[0] if rects else None
+                        bbox = (
+                            [round(float(rect.x0), 2), round(float(rect.y0), 2),
+                             round(float(rect.x1), 2), round(float(rect.y1), 2)]
+                            if rect is not None else None
+                        )
+                        asset_id = hashlib.sha1(
+                            f"{path.name}|{page_index}|{xref}".encode("utf-8")
+                        ).hexdigest()[:16]
+                        if asset_id in seen_assets:
+                            continue
+                        seen_assets.add(asset_id)
+                        caption = describe_image(
+                            image.get("image") or b"",
+                            vision_cfg,
+                            mime_type=f"image/{image.get('ext') or 'png'}",
+                            context=f"{path.name} 第 {page_index} 页",
+                        )
+                        if not caption:
+                            continue
+                        metadata = {
+                            "source": path.name,
+                            "filepath": str(path),
+                            "ext": path.suffix.lower(),
+                            "page_count": int(pdf.page_count),
+                            "page": page_index,
+                            "content_type": "image",
+                            "asset_id": f"img_{asset_id}",
+                            "asset_index": image_index,
+                            "vision_caption": caption,
+                            "vision_model": str((vision_cfg or {}).get("model") or ""),
+                            "chunk_part": f"image:{asset_id}",
+                        }
+                        if bbox:
+                            metadata["page_bbox"] = json.dumps(bbox, separators=(",", ":"))
+                            metadata["_image_bbox"] = bbox
+                        docs.append(
+                            Document(
+                                page=page_index,
+                                content=clean_text(f"【图片内容】{caption}"),
+                                metadata=metadata,
+                            )
+                        )
+                        added += 1
+                    except Exception as image_exc:  # noqa: BLE001
+                        logger.debug(
+                            "PDF 图片处理跳过（page=%d, xref=%s）: %s",
+                            page_index,
+                            xref,
+                            image_exc,
+                        )
+    except Exception as exc:  # noqa: BLE001 - optional visual enrichment
+        logger.warning("PDF 图片视觉描述失败（保留文本）: %s", exc)
+    if added:
+        docs.sort(key=lambda item: (item.page, 0 if item.metadata.get("content_type") != "image" else 1))
+        logger.info("PDF 视觉描述补充 %d 张图片（%s）", added, path.name)
+    return docs
+
+
 def _ocr_image_file(path, engine, max_side=3000):
     """对单张图片文件做 OCR，返回识别出的文本。
 
@@ -244,33 +380,55 @@ def _ocr_image_file(path, engine, max_side=3000):
     return "\n".join(str(item[1]) for item in result if len(item) > 1)
 
 
-def _load_image(path, ocr_cfg):
+def _load_image(path, ocr_cfg, vision_cfg: Optional[Dict] = None):
     """解析单张图片文件：用 RapidOCR 提取文字，作为单页 Document 返回。
 
     图片没有文本层，OCR 是唯一提取手段：引擎不可用或 OCR 被显式关闭时
     返回空列表（图片无法入库），由调用方决定提示。
     """
     ocr_cfg = ocr_cfg or {}
-    if not ocr_cfg.get("enabled", True):
-        logger.info("扫描件 OCR 已关闭，跳过图片解析：%s", path.name)
+    text = ""
+    if ocr_cfg.get("enabled", True):
+        engine = _get_ocr_engine()
+        if engine is not None:
+            text = clean_text(_ocr_image_file(path, engine))
+    caption = ""
+    try:
+        from .visual_understanding import describe_image, vision_available
+
+        if vision_available(vision_cfg):
+            caption = describe_image(
+                path.read_bytes(),
+                vision_cfg,
+                mime_type=f"image/{path.suffix.lstrip('.').lower()}",
+                context=path.name,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("图片视觉描述跳过（保留 OCR）: %s", exc)
+    if not text and not caption:
         return []
-    engine = _get_ocr_engine()
-    if engine is None:
-        return []
-    text = clean_text(_ocr_image_file(path, engine))
-    if not text:
-        return []
+    content_parts: List[str] = []
+    if text:
+        content_parts.append(text)
+    if caption:
+        content_parts.append(f"【图片内容】{caption}")
     return [
         Document(
             page=1,
-            content=text,
+            content=clean_text("\n\n".join(content_parts)),
             metadata={
                 "source": path.name,
                 "filepath": str(path),
                 "ext": path.suffix.lower(),
                 "page_count": 1,
-                "ocr": True,
-                "ocr_engine": "rapidocr",
+                "ocr": bool(text),
+                "ocr_engine": "rapidocr" if text else "",
+                "content_type": "image",
+                "asset_id": "img_" + hashlib.sha1(path.name.encode("utf-8")).hexdigest()[:16],
+                "asset_index": 1,
+                "vision_caption": caption,
+                "vision_model": str((vision_cfg or {}).get("model") or "") if caption else "",
+                "chunk_part": "image:1",
             },
         )
     ]
@@ -303,12 +461,40 @@ def _load_pdf_via_xiaomi(path: Path, cfg: Dict) -> List[Document]:
     base_url = str(cfg.get("base_url") or "http://127.0.0.1:8088").rstrip("/")
     parse_mode = str(cfg.get("parse_mode") or "ocr")
     model = str(cfg.get("model") or "xiaomi-ocr-0")
+    profile = str(cfg.get("profile") or "").strip()
     timeout = float(cfg.get("timeout", 300.0) or 300.0)
+
+    # Any2Markdown's form field is a *profile id*, not the upstream model name.
+    # Resolve the configured model name against /models so both profile-based
+    # Any2Markdown and bare model servers work without fragile manual mapping.
+    if not profile:
+        try:
+            model_request = urllib.request.Request(f"{base_url}/models", method="GET")
+            with opener_for(f"{base_url}/models").open(model_request, timeout=5.0) as response:
+                model_data = _json.loads(response.read().decode("utf-8", errors="ignore"))
+            profiles = model_data.get("profiles") if isinstance(model_data, dict) else None
+            if isinstance(profiles, list):
+                ids = {str(item.get("id") or "") for item in profiles if isinstance(item, dict)}
+                if model in ids:
+                    profile = model
+                else:
+                    profile = next(
+                        (
+                            str(item.get("id"))
+                            for item in profiles
+                            if isinstance(item, dict) and str(item.get("model") or "") == model
+                        ),
+                        "",
+                    )
+                if not profile and len(profiles) == 1 and isinstance(profiles[0], dict):
+                    profile = str(profiles[0].get("id") or "")
+        except Exception as exc:  # noqa: BLE001 - legacy servers may not expose /models
+            logger.debug("Any2Markdown 模型 profile 探测跳过: %s", exc)
 
     url = f"{base_url}/convert/file"
     fields: Dict[str, str] = {"parse_mode": parse_mode}
-    if model:
-        fields["model"] = model
+    if profile or model:
+        fields["model"] = profile or model
 
     # 用标准库构造 multipart/form-data（项目远程调用统一不依赖 requests）
     boundary = "----zhige_xiaomi_%x" % (int(_time.time() * 1000) & 0xFFFFFFFF)
@@ -394,6 +580,7 @@ def _load_pdf(
     engine: str = "pdfplumber",
     ocr_cfg: Optional[Dict] = None,
     xiaomi_cfg: Optional[Dict] = None,
+    vision_cfg: Optional[Dict] = None,
 ) -> List[Document]:
     """解析 PDF，每页一个 Document（xiaomi 路径例外：整份一个 Document）。
 
@@ -427,6 +614,7 @@ def _load_pdf(
         docs = _load_pdf_with_engine(path, other)
 
     docs = _augment_pdf_with_ocr(path, docs, ocr_cfg or {})
+    docs = _augment_pdf_with_visuals(path, docs, vision_cfg)
 
     if not docs:
         logger.warning(
@@ -443,38 +631,79 @@ def _load_pdf_with_engine(path: Path, engine: str) -> List[Document]:
         if engine == "pdfplumber":
             import pdfplumber  # type: ignore
 
-            from .pdf_layout import extract_table_markdown, extract_word_boxes, union_bboxes
+            from .pdf_layout import extract_structured_tables, extract_word_boxes, union_bboxes
 
             with pdfplumber.open(str(path)) as pdf:
                 total = len(pdf.pages)
                 for i, page in enumerate(pdf.pages, start=1):
                     raw_text = page.extract_text() or ""
-                    text = clean_text(raw_text)
-                    table_markdown, table_bbox = extract_table_markdown(page)
-                    if table_markdown:
-                        text = f"{text}\n\n{table_markdown}".strip()
-                    if not text:
-                        continue
+                    prose_text = clean_text(raw_text)
+                    tables = extract_structured_tables(page)
                     word_boxes = extract_word_boxes(page)
+                    table_bboxes = [item.get("bbox") for item in tables if item.get("bbox")]
                     page_bbox = union_bboxes(
-                        [*word_boxes, table_bbox] if table_bbox else word_boxes
+                        [*word_boxes, *table_bboxes] if table_bboxes else word_boxes
                     )
-                    docs.append(
-                        Document(
-                            page=i,
-                            content=text,
-                            metadata={
-                                "source": str(path.name),
-                                "filepath": str(path),
-                                "ext": path.suffix.lower(),
-                                "page_count": total,
-                                "layout_engine": "pdfplumber",
-                                "has_tables": bool(table_markdown),
-                                "_pdf_word_boxes": word_boxes,
-                                "_pdf_page_bbox": page_bbox,
-                            },
+                    structured_tables: List[Dict] = []
+                    table_sections: List[str] = []
+                    for table_item in tables:
+                        rows = table_item.get("rows") or []
+                        if len(rows) < 2:
+                            continue
+                        table_index = int(table_item.get("table_index") or 1)
+                        table_id = _structured_table_id(
+                            str(path.name), f"page-{i}", table_index
                         )
+                        bbox = table_item.get("bbox")
+                        table_metadata = _table_metadata(
+                            str(path.name),
+                            f"page-{i}",
+                            table_index,
+                            rows,
+                            source=str(path.name),
+                            filepath=str(path),
+                            ext=path.suffix.lower(),
+                            page_count=total,
+                            layout_engine="pdfplumber",
+                            has_tables=True,
+                            table_id=table_id,
+                            _table_bbox=bbox,
+                        )
+                        if bbox:
+                            table_metadata["_pdf_page_bbox"] = bbox
+                        structured_tables.append(
+                            {
+                                **table_metadata,
+                                "markdown": table_item.get("markdown") or "",
+                            }
+                        )
+                        table_sections.append(
+                            f"### 表格 {table_index}\n{table_item.get('markdown') or ''}"
+                        )
+                    content = "\n\n".join(
+                        part for part in [prose_text, *table_sections] if part
                     )
+                    if content:
+                        docs.append(
+                            Document(
+                                page=i,
+                                content=clean_text(content),
+                                metadata={
+                                    "source": str(path.name),
+                                    "filepath": str(path),
+                                    "ext": path.suffix.lower(),
+                                    "page_count": total,
+                                    "layout_engine": "pdfplumber",
+                                    "has_tables": bool(structured_tables),
+                                    "_pdf_word_boxes": word_boxes,
+                                    "_pdf_page_bbox": page_bbox,
+                                    "_table_free_text": prose_text,
+                                    "_structured_tables_json": json.dumps(
+                                        structured_tables, ensure_ascii=False
+                                    ) if structured_tables else "",
+                                },
+                            )
+                        )
         else:
             from pypdf import PdfReader  # type: ignore
 
@@ -718,23 +947,35 @@ def _load_excel(path: Path) -> List[Document]:
     try:
         wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
         for i, ws in enumerate(wb.worksheets, start=1):
-            rows: List[List[str]] = []
+            rows: List[List[object]] = []
             for row in ws.iter_rows(values_only=True):
-                vals = [(str(v).strip() if v is not None else "") for v in row]
+                vals = [_json_cell(v) for v in row]
                 if any(vals):
                     rows.append(vals)
                 if len(rows) >= 500:
                     break
             if not rows:
                 continue
-            tbl = _rows_to_markdown_table(rows, max_rows=500)
+            display_rows = [
+                [str(value).strip() for value in row]
+                for row in rows
+            ]
+            tbl = _rows_to_markdown_table(display_rows, max_rows=500)
             title = str(ws.title or f"Sheet{i}")
             text = clean_text(f"# {title}\n\n{tbl}" if tbl else f"# {title}")
             if text.strip("# \n"):
-                docs.append(Document(page=i, content=text, metadata={
-                    "source": str(path.name), "filepath": str(path),
-                    "ext": path.suffix.lower(), "sheet": title,
-                    "sheet_index": i, "title": title}))
+                metadata = _table_metadata(
+                    str(path.name),
+                    title,
+                    0,
+                    rows,
+                    source=str(path.name),
+                    filepath=str(path),
+                    ext=path.suffix.lower(),
+                    sheet_index=i,
+                    title=title,
+                )
+                docs.append(Document(page=i, content=text, metadata=metadata))
         try:
             wb.close()
         except Exception:
@@ -772,10 +1013,20 @@ def _load_csv(path: Path, encoding: str = "auto") -> List[Document]:
             return []
         tbl = _rows_to_markdown_table(rows, max_rows=2000)
         if tbl:
-            docs.append(Document(page=1, content=clean_text(tbl), metadata={
-                "source": str(path.name), "filepath": str(path),
-                "ext": path.suffix.lower(), "encoding": used_enc,
-                "delimiter": delim, "rows": len(rows)}))
+            metadata = _table_metadata(
+                str(path.name),
+                path.stem,
+                0,
+                rows,
+                source=str(path.name),
+                filepath=str(path),
+                ext=path.suffix.lower(),
+                encoding=used_enc,
+                delimiter=delim,
+                rows=len(rows),
+                title=path.stem,
+            )
+            docs.append(Document(page=1, content=clean_text(tbl), metadata=metadata))
     except Exception as exc:
         logger.error("解析 CSV 失败 %s: %s", path, exc)
     return docs
@@ -885,6 +1136,7 @@ def load_document(
     clean: bool = True,
     ocr_cfg: Optional[Dict] = None,
     xiaomi_cfg: Optional[Dict] = None,
+    vision_cfg: Optional[Dict] = None,
 ) -> List[Document]:
     """根据文件扩展名分发到对应解析器。
 
@@ -907,7 +1159,13 @@ def load_document(
 
     ext = path.suffix.lower()
     if ext == ".pdf":
-        docs = _load_pdf(path, engine=pdf_engine, ocr_cfg=ocr_cfg, xiaomi_cfg=xiaomi_cfg)
+        docs = _load_pdf(
+            path,
+            engine=pdf_engine,
+            ocr_cfg=ocr_cfg,
+            xiaomi_cfg=xiaomi_cfg,
+            vision_cfg=vision_cfg,
+        )
     elif ext == ".docx":
         docs = _load_docx(path)
     elif ext in (".md", ".markdown"):
@@ -923,7 +1181,7 @@ def load_document(
     elif ext in (".html", ".htm", ".xhtml"):
         docs = _load_html(path, encoding=encoding)
     elif ext in IMAGE_EXTENSIONS:
-        docs = _load_image(path, ocr_cfg)
+        docs = _load_image(path, ocr_cfg, vision_cfg=vision_cfg)
     else:
         logger.warning("不支持的扩展名 %s，已跳过: %s", ext, path)
         return []
@@ -942,6 +1200,7 @@ def load_directory(
     encoding: str = "utf-8",
     ocr_cfg: Optional[Dict] = None,
     xiaomi_cfg: Optional[Dict] = None,
+    vision_cfg: Optional[Dict] = None,
 ) -> List[Document]:
     """批量解析目录下所有受支持文档。"""
     from .utils import iter_doc_files
@@ -956,6 +1215,7 @@ def load_directory(
                 encoding=encoding,
                 ocr_cfg=ocr_cfg,
                 xiaomi_cfg=xiaomi_cfg,
+                vision_cfg=vision_cfg,
             )
         )
     logger.info("目录 %s 共解析 %d 个 Document", root, len(all_docs))

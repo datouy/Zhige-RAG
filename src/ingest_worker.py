@@ -96,11 +96,13 @@ def _ingest_file(job: Dict[str, Any], report: Callable[[float, str], None]) -> D
     loader = cfg.get("document_loader") or {}
     ocr_cfg = loader.get("ocr") or {}
     xiaomi_cfg = loader.get("xiaomi") or {}
+    vision_cfg = loader.get("vision") or {}
     docs = enrich_file(
         path,
         default_acl=(cfg.get("data_quality") or {}).get("default_acl", "*"),
         ocr_cfg=ocr_cfg,
         xiaomi_cfg=xiaomi_cfg,
+        vision_cfg=vision_cfg,
     )
     if not docs:
         docs = load_document(
@@ -109,6 +111,7 @@ def _ingest_file(job: Dict[str, Any], report: Callable[[float, str], None]) -> D
             encoding=loader.get("encoding", "utf-8"),
             ocr_cfg=ocr_cfg,
             xiaomi_cfg=xiaomi_cfg,
+            vision_cfg=vision_cfg,
         )
     chunks, data_report = run_data_pipeline(
         docs,
@@ -263,6 +266,7 @@ def _ingest_dir(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
         recursive=bool(meta.get("recursive", True)),
         ocr_cfg=loader.get("ocr") or {},
         xiaomi_cfg=loader.get("xiaomi") or {},
+        vision_cfg=loader.get("vision") or {},
     )
     if not docs:
         docs = load_directory(
@@ -271,6 +275,7 @@ def _ingest_dir(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
             recursive=bool(meta.get("recursive", True)),
             ocr_cfg=loader.get("ocr") or {},
             xiaomi_cfg=loader.get("xiaomi") or {},
+            vision_cfg=loader.get("vision") or {},
             encoding=loader.get("encoding", "utf-8"),
         )
     chunks, data_report = run_data_pipeline(

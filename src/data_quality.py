@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -26,6 +27,97 @@ from .pdf_layout import attach_layout_metadata
 from .utils import get_logger
 
 logger = get_logger("data_quality")
+
+
+def _excel_column_name(index: int) -> str:
+    value = max(1, int(index))
+    chars: List[str] = []
+    while value:
+        value, remainder = divmod(value - 1, 26)
+        chars.append(chr(65 + remainder))
+    return "".join(reversed(chars))
+
+
+def _table_rows_from_metadata(metadata: Dict[str, Any]) -> List[List[Any]]:
+    try:
+        rows = json.loads(str(metadata.get("_table_rows_json") or "[]"))
+    except (TypeError, ValueError):
+        return []
+    return [list(row) for row in rows if isinstance(row, list)] if isinstance(rows, list) else []
+
+
+def _structured_tables_from_metadata(metadata: Dict[str, Any]) -> List[Dict[str, Any]]:
+    try:
+        tables = json.loads(str(metadata.get("_structured_tables_json") or "[]"))
+    except (TypeError, ValueError):
+        return []
+    return [item for item in tables if isinstance(item, dict)] if isinstance(tables, list) else []
+
+
+def _split_table_document(
+    document: Document,
+    metadata: Dict[str, Any],
+    chunk_size: int,
+) -> List[Any]:
+    """Create row-aware chunks with precise sheet/cell citations."""
+    from .document_loader import _rows_to_markdown_table
+    from .text_splitter import Chunk
+
+    rows = _table_rows_from_metadata(metadata)
+    if len(rows) < 2:
+        return []
+    headers = [str(value) for value in rows[0]]
+    data_rows = rows[1:]
+    width = max(len(headers), max((len(row) for row in data_rows), default=0), 1)
+    chunks: List[Chunk] = []
+    group: List[List[Any]] = []
+    chars = 0
+    group_start = 2
+
+    def _flush(end_row: int) -> None:
+        nonlocal group, chars, group_start
+        if not group:
+            return
+        display = [headers, *[[str(value) for value in row] for row in group]]
+        markdown = _rows_to_markdown_table(display, max_rows=len(display) + 1)
+        label = str(metadata.get("sheet") or metadata.get("title") or "表格")
+        chunk_meta = {
+            k: v
+            for k, v in metadata.items()
+            if k != "_table_rows_json" and not k.startswith("_pdf_")
+        }
+        chunk_meta.update(
+            {
+                "content_type": "table",
+                "table_headers_json": json.dumps(headers, ensure_ascii=False),
+                "row_start": group_start,
+                "row_end": end_row,
+                "cell_range": f"A{group_start}:{_excel_column_name(width)}{end_row}",
+                "chunk_part": f"{metadata.get('table_id') or 'table'}:rows:{group_start}-{end_row}",
+            }
+        )
+        bbox = metadata.get("_table_bbox") or metadata.get("_pdf_page_bbox")
+        if bbox:
+            chunk_meta["page_bbox"] = json.dumps(bbox, separators=(",", ":"))
+        chunks.append(
+            Chunk(
+                text=f"【表格：{label}｜第 {group_start}-{end_row} 行】\n{markdown}",
+                index=len(chunks),
+                metadata=chunk_meta,
+            )
+        )
+        group = []
+        chars = 0
+
+    for row_number, row in enumerate(data_rows, start=2):
+        rendered_len = sum(len(str(value)) for value in row) + 3 * width
+        if group and chars + rendered_len > max(80, chunk_size):
+            _flush(row_number - 1)
+            group_start = row_number
+        group.append(row)
+        chars += rendered_len
+    _flush(len(data_rows) + 1)
+    return chunks
 
 # ----------------------------------------------------------------------
 #  1. 深度清洗
@@ -307,6 +399,39 @@ def run_data_pipeline(
     """
     dq_cfg = cfg.get("data_quality", {}) or {}
     report: Dict[str, Any] = {}
+    table_assets: List[Dict[str, Any]] = []
+    for document in docs:
+        metadata = dict(document.metadata or {})
+        for table in _structured_tables_from_metadata(metadata):
+            rows = _table_rows_from_metadata(table)
+            if not rows:
+                continue
+            table_assets.append(
+                {
+                    "table_id": table.get("table_id"),
+                    "source": table.get("source") or metadata.get("source"),
+                    "sheet_name": table.get("sheet"),
+                    "table_index": table.get("table_index", 0),
+                    "headers": rows[0] if rows else [],
+                    "rows": rows[1:] if len(rows) > 1 else [],
+                    "bbox": table.get("_table_bbox") or table.get("_pdf_page_bbox"),
+                }
+            )
+        rows = _table_rows_from_metadata(metadata)
+        if not rows:
+            continue
+        table_assets.append(
+            {
+                "table_id": metadata.get("table_id"),
+                "source": metadata.get("source"),
+                "sheet_name": metadata.get("sheet"),
+                "table_index": metadata.get("table_index", 0),
+                "headers": rows[0] if rows else [],
+                "rows": rows[1:] if len(rows) > 1 else [],
+                "bbox": metadata.get("_table_bbox") or metadata.get("page_bbox"),
+            }
+        )
+    report["table_assets"] = table_assets
 
     # 1. 深度清洗（开关默认开）
     if dq_cfg.get("deep_clean", True):
@@ -335,7 +460,8 @@ def run_data_pipeline(
     for d in docs:
         _md = dict(d.metadata or {})
         _src = str(_md.get("source") or _md.get("filepath") or "unknown")
-        _key = f"{_src}|{_md.get('page', d.page)}"
+        _part = str(_md.get("chunk_part") or _md.get("table_id") or "text")
+        _key = f"{_src}|{_md.get('page', d.page)}|{_part}"
         _parent_text_by_key[_key] = (d.content or "")[:parent_truncate]
     chunks: List[Any] = []
     for d in docs:
@@ -345,10 +471,51 @@ def run_data_pipeline(
         md = dict(d.metadata or {})
         md.setdefault("page", d.page)
         _src = str(md.get("source") or md.get("filepath") or "unknown")
-        _key = f"{_src}|{md.get('page', d.page)}"
+        _part = str(md.get("chunk_part") or md.get("table_id") or "text")
+        _key = f"{_src}|{md.get('page', d.page)}|{_part}"
         _pid = _hl.md5(_key.encode("utf-8")).hexdigest()[:16]
-        for ck in splitter.split_text(d.content, metadata=md):
+        structured_tables = _structured_tables_from_metadata(md)
+        if structured_tables:
+            raw_chunks = []
+            prose_text = str(md.get("_table_free_text") or d.content or "")
+            if prose_text.strip():
+                prose_meta = {
+                    key: value
+                    for key, value in md.items()
+                    if not key.startswith("_structured_tables") and key != "_table_free_text"
+                }
+                prose_meta["chunk_part"] = "text"
+                raw_chunks.extend(splitter.split_text(prose_text, metadata=prose_meta))
+            for table in structured_tables:
+                table_metadata = {
+                    **{
+                        key: value
+                        for key, value in md.items()
+                        if not key.startswith("_structured_tables")
+                        and key != "_table_free_text"
+                    },
+                    **table,
+                }
+                raw_chunks.extend(
+                    _split_table_document(
+                        d,
+                        table_metadata,
+                        int(getattr(splitter, "chunk_size", 400) or 400),
+                    )
+                )
+        elif _table_rows_from_metadata(md) and str(md.get("content_type") or "") == "table":
+            raw_chunks = _split_table_document(
+                d,
+                md,
+                int(getattr(splitter, "chunk_size", 400) or 400),
+            )
+        else:
+            raw_chunks = splitter.split_text(d.content, metadata=md)
+        for ck in raw_chunks:
             ck_md = dict(ck.metadata or {})
+            ck_md["_table_rows_json"] = ""
+            ck_md["_structured_tables_json"] = ""
+            ck_md["_table_free_text"] = ""
             # 检索层默认要求 doc_status=active。所有入库入口（网页、上传、
             # 目录、内置示例）都必须在分块级携带同一安全元数据，不能只依赖
             # 各调用方手工补齐，否则某一路缺少状态时会“入库成功但检索不到”。
@@ -356,7 +523,16 @@ def run_data_pipeline(
             ck_md["acl"] = str(
                 md.get("acl") or dq_cfg.get("default_acl") or "*"
             )
-            ck_md.setdefault("parent_id", _pid)
+            ck_part = str(
+                ck_md.get("chunk_part")
+                or ck_md.get("table_id")
+                or ck_md.get("asset_id")
+                or "text"
+            )
+            ck_pid = _hl.md5(
+                f"{_src}|{ck_md.get('page', d.page)}|{ck_part}".encode("utf-8")
+            ).hexdigest()[:16]
+            ck_md.setdefault("parent_id", ck_pid)
             if "parent_text" not in ck_md:
                 ck_md["parent_text"] = _parent_text_by_key.get(_key, "") or ""
             ck.metadata = ck_md

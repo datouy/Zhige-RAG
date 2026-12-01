@@ -152,6 +152,7 @@ def get_model_settings(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     cfg = cfg or effective_config()
     llm = cfg.get("llm") or {}
     emb = cfg.get("embedding") or {}
+    vision = (cfg.get("document_loader") or {}).get("vision") or {}
 
     def _section(source: Dict[str, Any], backend: str) -> Dict[str, Any]:
         section = source.get(backend) or {}
@@ -174,6 +175,15 @@ def get_model_settings(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "local": {"model": emb.get("model_name", ""), "device": emb.get("device", "auto")},
             "ollama": _section(emb, "ollama"),
             "openai": _section(emb, "openai"),
+        },
+        "vision": {
+            "enabled": bool(vision.get("enabled", False)),
+            "backend": "openai",
+            "base_url": vision.get("base_url", ""),
+            "model": vision.get("model", ""),
+            "api_key": _mask(vision.get("api_key", "")),
+            "timeout": float(vision.get("timeout", 90.0) or 90.0),
+            "max_images_per_document": int(vision.get("max_images_per_document", 30) or 30),
         },
         "supports": {
             "llm_backends": list(SUPPORTED_LLM_BACKENDS),
@@ -217,6 +227,7 @@ def update_model_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     llm_in = payload.get("llm") or {}
     emb_in = payload.get("embedding") or {}
+    vision_in = payload.get("vision") or {}
 
     llm_backend = str(llm_in.get("backend") or "").strip().lower()
     emb_backend = str(emb_in.get("backend") or "").strip().lower()
@@ -264,6 +275,32 @@ def update_model_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     overrides["llm"] = llm_over
     overrides["embedding"] = emb_over
+    if vision_in:
+        loader_over = dict(overrides.get("document_loader") or {})
+        vision_over = dict(loader_over.get("vision") or {})
+        if "enabled" in vision_in:
+            vision_over["enabled"] = bool(vision_in.get("enabled"))
+        for key in (
+            "base_url",
+            "model",
+            "api_key",
+            "prompt",
+        ):
+            value = vision_in.get(key)
+            if value is not None and str(value).strip():
+                vision_over[key] = str(value).strip()
+        for key in ("timeout", "max_images_per_document", "min_width", "min_height", "max_tokens"):
+            if vision_in.get(key) is not None:
+                vision_over[key] = vision_in[key]
+        if vision_over.get("enabled"):
+            merged = {
+                **(before.get("document_loader", {}).get("vision") or {}),
+                **vision_over,
+            }
+            if not merged.get("base_url") or not merged.get("model"):
+                raise SettingsError("启用图片视觉理解时必须填写视觉模型 base_url 和 model")
+        loader_over["vision"] = vision_over
+        overrides["document_loader"] = loader_over
     save_overrides(overrides)
 
     # 立即生效：清配置缓存 + 销毁模型/向量库单例（下次请求按新配置重建）

@@ -72,12 +72,14 @@ def ingest_path(
     _dl_cfg = cfg.get("document_loader", {}) or {}
     _ocr = _dl_cfg.get("ocr") or {}
     _xiaomi = _dl_cfg.get("xiaomi") or {}
+    _vision = _dl_cfg.get("vision") or {}
     if target.is_file():
         docs = enrich_file(
             target,
             default_acl=cfg.get("data_quality", {}).get("default_acl", "*"),
             ocr_cfg=_ocr,
             xiaomi_cfg=_xiaomi,
+            vision_cfg=_vision,
         )
     elif target.is_dir():
         docs = enrich_directory(
@@ -86,6 +88,7 @@ def ingest_path(
             recursive=True,
             ocr_cfg=_ocr,
             xiaomi_cfg=_xiaomi,
+            vision_cfg=_vision,
         )
     else:
         logger.warning("路径不存在: %s", target)

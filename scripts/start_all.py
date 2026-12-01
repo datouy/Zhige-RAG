@@ -129,6 +129,31 @@ def main() -> int:
         if not openserp_managed:
             print("  [warn] OpenSERP 启动失败；网页搜索暂不可用，普通网址导入仍会回退内置抓取器")
 
+    # Xiaomi-OCR-0 / Any2Markdown (optional, local GPU/CPU model server).
+    xiaomi_managed = False
+    try:
+        sys.path.insert(0, str(ROOT))
+        from src.settings_service import effective_config
+
+        loader_cfg = (effective_config().get("document_loader") or {})
+        xiaomi_enabled = bool((loader_cfg.get("xiaomi") or {}).get("enabled"))
+        xiaomi_script = ROOT / "scripts" / "xiaomi_ocr.ps1"
+        if xiaomi_enabled and os.name == "nt" and xiaomi_script.exists():
+            print("\n[Xiaomi OCR] 启动 Xiaomi-OCR-0 与 Any2Markdown ...")
+            started = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(xiaomi_script), "start",
+                ],
+                cwd=str(ROOT),
+                check=False,
+            )
+            xiaomi_managed = started.returncode == 0
+            if not xiaomi_managed:
+                print("  [warn] Xiaomi OCR 启动失败；PDF 将自动回退到传统解析 + RapidOCR")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  [warn] Xiaomi OCR 启动检查失败: {exc}")
+
     backend_env = dict(os.environ, HF_ENDPOINT="https://hf-mirror.com")
     frontend_env = dict(os.environ, HF_ENDPOINT="https://hf-mirror.com",
                         STREAMLIT_SERVER_PORT="8501",
@@ -283,6 +308,16 @@ def main() -> int:
             [
                 "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                 "-File", str(openserp_script), "stop",
+            ],
+            cwd=str(ROOT),
+            check=False,
+        )
+
+    if xiaomi_managed and os.name == "nt":
+        subprocess.run(
+            [
+                "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-File", str(ROOT / "scripts" / "xiaomi_ocr.ps1"), "stop",
             ],
             cwd=str(ROOT),
             check=False,
