@@ -14,6 +14,18 @@
 
 </div>
 
+<p align="center">
+  <a href="docs/assets/zhige-demo-30s.mp4">
+    <img src="docs/assets/zhige-demo-preview.gif" alt="知阁 30 秒演示：载入资料、带引用回答、点回原文与无依据拒答" width="100%">
+  </a>
+</p>
+
+<p align="center">
+  <strong>30 秒看完：</strong>载入示例资料 → 带引用回答 → 点回原始段落 → 资料不足时明确拒答
+  ·
+  <a href="docs/assets/zhige-demo-30s.mp4">观看完整 MP4</a>
+</p>
+
 > **轻量部署预设**：默认 `extractive + ONNX` 不需要生成式 LLM，也不依赖
 > PyTorch、CUDA 或重排权重。文档、向量和检索结果留在本机；只有显式切换到
 > `openai` 等远程后端时，选中的文本才会发送到对应服务。
@@ -684,6 +696,8 @@ Zhige-RAG/
 
 ## 最近更新
 
+- 2026-12-01：新增 30 秒产品演示视频与 README 动态预览，覆盖示例资料载入、
+  带引用回答、原文溯源和无依据拒答流程。
 - 2026-11-29：评测语料固定并加入来源缺失硬门禁；依赖锁和覆盖率门禁上线；
   PDF 表格/版面坐标与原文预览；复杂问题规则拆解；接入 GitHub、S3、飞书和
   Confluence 增量数据源；核心路由与检索策略完成模块拆分。
