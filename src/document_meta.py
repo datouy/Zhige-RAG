@@ -140,6 +140,31 @@ def _parse_valid_until(value: Any) -> Optional[datetime]:
     return None
 
 
+def _parse_datetime(value: Any) -> Optional[datetime]:
+    """Parse common frontmatter date/date-time values."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if hasattr(value, "year") and hasattr(value, "month") and hasattr(value, "day"):
+        return datetime(value.year, value.month, value.day)
+    raw = str(value).strip()
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%Y/%m/%d",
+        "%Y.%m.%d",
+    ):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+
 # ----------------------------------------------------------------------
 #  标题层级切分
 # ----------------------------------------------------------------------
@@ -367,6 +392,7 @@ def enrich_file(
     default_status: str = "active",
     ocr_cfg: Optional[Dict] = None,
     xiaomi_cfg: Optional[Dict] = None,
+    vision_cfg: Optional[Dict] = None,
 ) -> List[Document]:
     """解析单个文件并产出带完整元数据的小节 Document 列表。
 
@@ -392,6 +418,7 @@ def enrich_file(
 
     # 1. 读取原始文本 + frontmatter（仅 MD）
     front: Dict[str, Any] = {}
+    section_metadata: List[Dict[str, Any]] = []
     if ext in (".md", ".markdown"):
         try:
             # 编码自动探测（utf-8-sig → gb18030 → big5），避免 GBK 文件被硬按
@@ -406,6 +433,7 @@ def enrich_file(
         sections = _split_markdown_sections(body, fallback_title)
         if len(sections) == 1 and not sections[0][0]:
             sections = _split_chinese_numbered_sections(body, fallback_title)
+        section_metadata = [{} for _ in sections]
         core_meta: Dict[str, Any] = {}
     elif ext == ".docx":
         try:
@@ -413,6 +441,7 @@ def enrich_file(
         except Exception as exc:
             logger.error("解析 DOCX 失败 %s: %s", p, exc)
             return []
+        section_metadata = [{} for _ in sections]
         body = ""
     else:
         # PDF / TXT / Office / HTML：复用既有解析器。PDF 若带书签大纲，
@@ -421,12 +450,20 @@ def enrich_file(
         # PPTX 按幻灯片、XLSX 按工作表各自成节；CSV/HTML 为单节。
         from .document_loader import load_document
 
-        docs = load_document(p, clean=True, ocr_cfg=ocr_cfg, xiaomi_cfg=xiaomi_cfg)
+        docs = load_document(
+            p,
+            clean=True,
+            ocr_cfg=ocr_cfg,
+            xiaomi_cfg=xiaomi_cfg,
+            vision_cfg=vision_cfg,
+        )
         if ext == ".txt":
             plain = "\n".join(d.content for d in docs)
             sections = _split_chinese_numbered_sections(plain, fallback_title)
+            section_metadata = [{} for _ in sections]
         elif ext in (".pptx", ".ppt", ".xlsx", ".xls", ".csv", ".html", ".htm", ".xhtml"):
             sections = []
+            section_metadata = []
             for d in docs:
                 md = d.metadata or {}
                 hpath = [str(md.get("sheet") or md.get("title") or fallback_title)] \
@@ -435,17 +472,21 @@ def enrich_file(
                              or f"幻灯片 {d.page}" if ext in (".pptx", ".ppt")
                              else fallback_title)
                 sections.append((hpath, str(sec_title), d.content))
+                section_metadata.append(dict(md))
             if not sections and docs:
                 sections = [([], fallback_title,
                              "\n".join(d.content for d in docs))]
+                section_metadata = [dict(docs[0].metadata or {})]
         else:
             outline = _pdf_outline_paths(p) if ext == ".pdf" else {}
             sections = []
+            section_metadata = []
             for d in docs:
                 page0 = (d.page or 1) - 1
                 hpath = list(outline.get(page0, []))
                 sec_title = hpath[-1] if hpath else (d.metadata or {}).get("title") or fallback_title
                 sections.append((hpath, sec_title, d.content))
+                section_metadata.append(dict(d.metadata or {}))
         core_meta = {}
         body = ""
 
@@ -458,12 +499,69 @@ def enrich_file(
     if acl == "*" and default_acl and default_acl != "*":
         acl = _normalize_acl(default_acl)
     raw_status = front.get("status")
+    status_source_explicit = raw_status is not None
     if raw_status is not None and str(raw_status).strip().lower() in _STATUS_VALUES:
         status = _normalize_status(raw_status)
     else:
         status = _normalize_status(default_status)
     department = str(front.get("department") or core_meta.get("department") or "").strip() or None
     valid_until = _parse_valid_until(front.get("valid_until") or front.get("expires_at"))
+    effective_at = _parse_datetime(
+        front.get("effective_at") or front.get("effective_date") or front.get("starts_at")
+    )
+    last_reviewed_at = _parse_datetime(
+        front.get("last_reviewed_at") or front.get("reviewed_at")
+    )
+    responsible_user_id = str(
+        front.get("responsible_user_id") or front.get("owner_id") or ""
+    ).strip()
+    responsible_name = str(
+        front.get("responsible_name")
+        or front.get("owner")
+        or front.get("document_owner")
+        or ""
+    ).strip()
+    try:
+        review_interval_days = max(
+            1,
+            int(
+                front.get("review_interval_days")
+                or front.get("review_cycle_days")
+                or 90
+            ),
+        )
+    except (TypeError, ValueError):
+        review_interval_days = 90
+    governance_source_fields = ",".join(
+        name
+        for name, values in (
+            (
+                "responsible_user_id",
+                (front.get("responsible_user_id"), front.get("owner_id")),
+            ),
+            (
+                "responsible_name",
+                (front.get("responsible_name"), front.get("owner"), front.get("document_owner")),
+            ),
+            (
+                "review_interval_days",
+                (front.get("review_interval_days"), front.get("review_cycle_days")),
+            ),
+            (
+                "effective_at",
+                (front.get("effective_at"), front.get("effective_date"), front.get("starts_at")),
+            ),
+            (
+                "valid_until",
+                (front.get("valid_until"), front.get("expires_at")),
+            ),
+            (
+                "last_reviewed_at",
+                (front.get("last_reviewed_at"), front.get("reviewed_at")),
+            ),
+        )
+        if any(value not in (None, "") for value in values)
+    )
     updated_at = core_meta.get("updated_at") or _file_updated_at(p) or now
 
     documents: List[Document] = []
@@ -480,6 +578,36 @@ def enrich_file(
         annot, entry_count = _numbered_entry_annot(text)
         if annot:
             breadcrumb = f"{breadcrumb}｜{annot}"
+        extra_metadata = (
+            section_metadata[sec_no - 1]
+            if sec_no - 1 < len(section_metadata)
+            else {}
+        )
+        metadata = {
+            "source": p.name,
+            "filepath": str(p),
+            "ext": ext,
+            "title": title,
+            "heading_path": heading_path,
+            "breadcrumb": breadcrumb,
+            "chunk_prefix": " > ".join(heading_path[-1:]) + (f"｜{annot}" if annot else ""),
+            "entry_count": entry_count or "",
+            "acl": acl,
+            "doc_status": status,
+            "status_source_explicit": status_source_explicit,
+            "department": department or "",
+            "updated_at": updated_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "valid_until": valid_until.strftime("%Y-%m-%d") if valid_until else "",
+            "effective_at": effective_at.strftime("%Y-%m-%d") if effective_at else "",
+            "last_reviewed_at": last_reviewed_at.strftime("%Y-%m-%d") if last_reviewed_at else "",
+            "responsible_user_id": responsible_user_id,
+            "responsible_name": responsible_name,
+            "review_interval_days": review_interval_days,
+            "governance_source_fields": governance_source_fields,
+        }
+        for key, value in (extra_metadata or {}).items():
+            if key not in metadata or not metadata[key]:
+                metadata[key] = value
         documents.append(
             Document(
                 # page 语义：PDF = 物理页码；MD/DOCX = 小节序号。
@@ -487,28 +615,7 @@ def enrich_file(
                 # 同一文件不同小节的 id 不冲突（否则 upsert 会互相覆盖）。
                 page=sec_no,
                 content=text,
-                metadata={
-                    "source": p.name,
-                    "filepath": str(p),
-                    "ext": ext,
-                    "title": title,
-                    "heading_path": heading_path,
-                    # MD/DOCX 的首个标题通常就是文档标题，此时直接用层级路径，
-                    # 避免 "员工手册 > 员工手册 > 考勤制度" 式的重复拼接
-                    "breadcrumb": breadcrumb,
-                    # 分块前缀用短版：只保留末级章节名（+计数注记）。完整层级
-                    # 路径（含文档全名）在低参数量模型上会稀释章节语义信号、
-                    # 挤占上下文 token，还容易被误当作正文复读。
-                    "chunk_prefix": " > ".join(heading_path[-1:]) + (f"｜{annot}" if annot else ""),
-                    # 编号条目小节的条目数（如参考文献共 30 条），供生成侧
-                    # 在上下文标题中直接展示，聚合统计类问题据此可靠作答
-                    "entry_count": entry_count or "",
-                    "acl": acl,
-                    "doc_status": status,
-                    "department": department or "",
-                    "updated_at": updated_at.strftime("%Y-%m-%d %H:%M:%S"),
-                    "valid_until": valid_until.strftime("%Y-%m-%d") if valid_until else "",
-                },
+                metadata=metadata,
             )
         )
     logger.info("元数据增强 %s：%d 个小节（title=%s, acl=%s, status=%s）", p.name, len(documents), title, acl, status)
@@ -521,6 +628,7 @@ def enrich_directory(
     recursive: bool = True,
     ocr_cfg: Optional[Dict] = None,
     xiaomi_cfg: Optional[Dict] = None,
+    vision_cfg: Optional[Dict] = None,
 ) -> List[Document]:
     """批量增强目录下所有受支持文档。"""
     from .utils import iter_doc_files
@@ -534,6 +642,7 @@ def enrich_directory(
                 default_acl=default_acl,
                 ocr_cfg=ocr_cfg,
                 xiaomi_cfg=xiaomi_cfg,
+                vision_cfg=vision_cfg,
             )
         )
     logger.info("目录 %s 元数据增强完成，共 %d 个小节", root_p, len(all_docs))

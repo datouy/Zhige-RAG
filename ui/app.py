@@ -364,11 +364,13 @@ def page_upload(cfg: dict, embed: EmbeddingModel, store: ChromaStore):
                 progress.progress(i / (len(saved_paths) + 1), text=f"解析 {p.name}…")
                 ocr_cfg = cfg.get("document_loader", {}).get("ocr") or {}
                 xiaomi_cfg = cfg.get("document_loader", {}).get("xiaomi") or {}
+                vision_cfg = cfg.get("document_loader", {}).get("vision") or {}
                 docs = enrich_file(
                     p,
                     default_acl=dq_cfg.get("default_acl", "*"),
                     ocr_cfg=ocr_cfg,
                     xiaomi_cfg=xiaomi_cfg,
+                    vision_cfg=vision_cfg,
                 )
                 if not docs:
                     docs = load_document(
@@ -377,6 +379,7 @@ def page_upload(cfg: dict, embed: EmbeddingModel, store: ChromaStore):
                         encoding=cfg["document_loader"].get("encoding", "utf-8"),
                         ocr_cfg=ocr_cfg,
                         xiaomi_cfg=xiaomi_cfg,
+                        vision_cfg=vision_cfg,
                     )
                 chunks, _report = run_data_pipeline(docs, cfg, splitter)
                 store.delete_by_metadata({"source": p.name})
@@ -407,6 +410,7 @@ def page_upload(cfg: dict, embed: EmbeddingModel, store: ChromaStore):
             default_acl=(cfg.get("data_quality", {}) or {}).get("default_acl", "*"),
             ocr_cfg=_dl_cfg.get("ocr") or {},
             xiaomi_cfg=_dl_cfg.get("xiaomi") or {},
+            vision_cfg=_dl_cfg.get("vision") or {},
         )
         chunks = []
         sources = set()

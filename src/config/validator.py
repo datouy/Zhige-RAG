@@ -212,6 +212,7 @@ class DocumentLoaderConfig(_StrictModel):
     max_pdf_pages: int = Field(1000, ge=1, description="最大 PDF 页数")
     markdown_extensions: List[str] = Field(default_factory=list)
     ocr: Dict[str, Any] = Field(default_factory=dict)
+    vision: Dict[str, Any] = Field(default_factory=dict)
     url: Dict[str, Any] = Field(default_factory=dict)
     xiaomi: Dict[str, Any] = Field(default_factory=dict)
 
@@ -401,6 +402,10 @@ class ConfigSchema(_StrictModel):
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     vector_store: VectorStoreConfig = Field(default_factory=VectorStoreConfig)
     data_quality: Dict[str, Any] = Field(default_factory=dict)
+    governance: Dict[str, Any] = Field(default_factory=dict)
+    versions: Dict[str, Any] = Field(default_factory=dict)
+    table_understanding: Dict[str, Any] = Field(default_factory=dict)
+    conflicts: Dict[str, Any] = Field(default_factory=dict)
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     reranker: RerankerConfig = Field(default_factory=RerankerConfig)
     decision: Dict[str, Any] = Field(default_factory=dict)

@@ -51,9 +51,19 @@ class KindSettings(BaseModel):
     openai: Optional[BackendSection] = None
 
 
+class VisionSettings(BaseModel):
+    enabled: Optional[bool] = None
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+    api_key: Optional[str] = None
+    timeout: Optional[float] = Field(None, ge=1, le=600)
+    max_images_per_document: Optional[int] = Field(None, ge=1, le=500)
+
+
 class ModelSettingsBody(BaseModel):
     llm: Optional[KindSettings] = None
     embedding: Optional[KindSettings] = None
+    vision: Optional[VisionSettings] = None
 
 
 class TestBody(BaseModel):

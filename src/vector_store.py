@@ -843,10 +843,20 @@ class Hit:
         return {"id": self.id, "text": self.text, "score": self.score, "metadata": self.metadata}
 
 
-def _make_id(source: str, page: int, chunk_index: int) -> str:
-    """生成稳定 id。"""
-    raw = f"{source}|{page}|{chunk_index}"
+def _make_id(source: str, page: int, chunk_index: int, part: str = "") -> str:
+    """生成稳定 id；``part`` 区分同一页内的正文、表格和图片区域。"""
+    raw = f"{source}|{page}|{chunk_index}" + (f"|{part}" if part else "")
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def _chunk_storage_id(source: str, page: int, chunk_index: int, metadata: Dict[str, Any]) -> str:
+    part = str(
+        metadata.get("chunk_part")
+        or metadata.get("table_id")
+        or metadata.get("asset_id")
+        or ""
+    )
+    return _make_id(source, page, chunk_index, part)
 
 
 def build_security_where(
@@ -1269,7 +1279,7 @@ class ChromaStore(BaseVectorStore):
                 md = dict(c.metadata or {})
                 src = str(md.get("source") or md.get("filepath") or "unknown")
                 page = int(md.get("page") or 1)
-                cid = _make_id(src, page, c.index)
+                cid = _chunk_storage_id(src, page, c.index, md)
                 safe_md = {k: (v if isinstance(v, (str, int, float, bool)) else str(v)) for k, v in md.items()}
                 # 落库时记住分块在文档内的原始序号。检索结果默认按相似度排序，
                 # 直接拿它当上下文会把原文顺序打乱 —— 因果链、时间线都断了，
@@ -1296,7 +1306,7 @@ class ChromaStore(BaseVectorStore):
                     md = dict(c.metadata or {})
                     src = str(md.get("source") or md.get("filepath") or "unknown")
                     page = int(md.get("page") or 1)
-                    aligned[_make_id(src, page, c.index)] = list(map(float, e))
+                aligned[_chunk_storage_id(src, page, c.index, md)] = list(map(float, e))
                 embeds = [list(map(float, aligned[i])) for i in ids]
 
             with Timer(f"chroma upsert x{len(batch)}"):
@@ -1359,7 +1369,7 @@ class ChromaStore(BaseVectorStore):
                     or "unknown"
                 )
                 page = int(metadata.get("page") or 1)
-                new_ids.append(_make_id(source, page, chunk.index))
+                new_ids.append(_chunk_storage_id(source, page, chunk.index, metadata))
             new_id_set = set(new_ids)
 
             def _restore_old() -> None:

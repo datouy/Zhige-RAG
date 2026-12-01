@@ -70,6 +70,20 @@ document_loader:
     dpi: 200               # 渲染分辨率：越高越准也越慢（200 通常够用）
     max_pages: 50          # 单文件最多 OCR 多少页（安全阀，防一次上传占满 CPU）
 
+  # 图片视觉理解（默认关闭）。OCR 只提取文字；开启后会调用 OpenAI 兼容的
+  # 视觉模型，为 PDF 内嵌图片、扫描页和独立图片补一条可检索的客观描述。
+  # 服务异常不会影响 OCR/正文入库。
+  vision:
+    enabled: false
+    base_url: ""             # 如 https://api.siliconflow.cn/v1
+    model: ""                # 支持 image_url 的视觉模型
+    api_key: ${VISION_API_KEY:-}
+    timeout: 90.0
+    max_images_per_document: 30
+    min_width: 160
+    min_height: 120
+    max_tokens: 500
+
   # 网页导入（实现见 src/web_loader.py，接口 POST /api/v1/ingest/url）
   #
   # 安全：默认拒绝内网地址。校验的是**域名解析后的 IP**，重定向逐跳复检 ——
@@ -96,10 +110,11 @@ document_loader:
   #
   # 服务不可用 / 未配置时自动回落到 pdfplumber/pypdf + RapidOCR，不影响开箱即用。
   xiaomi:
-    enabled: false          # 装了 Any2Markdown + 模型服务后再开
+    enabled: true           # 已部署本地 Any2Markdown + Xiaomi-OCR-0
     base_url: "http://127.0.0.1:8088"   # Any2Markdown HTTP server 地址
     parse_mode: "ocr"       # ocr=每页渲染给模型（最高保真）；auto=有文本层直读；direct=不调模型
     model: "xiaomi-ocr-0"   # 传给 Any2Markdown 的模型名（须等于 vLLM --served-model-name）
+    profile: "default"      # Any2Markdown 模型配置 ID；留空时自动按 model 名称匹配
     timeout: 300.0          # 单文件整体超时（秒），大 PDF 解析较慢
     fallback_on_error: true # 失败/无产出时回落到传统引擎（建议保持 true）
 
@@ -264,6 +279,24 @@ data_quality:
     max_chunks: 200                # 单文件最多检查多少块（成本护栏）
     min_quality_score: 0.3         # 归一化质量分低于此 → 判为低质
     compliance_min_probability: 0.7 # P(违规) ≥ 此值 → 判为可疑
+
+# ------------------ 内容治理与文档版本 ------------------
+governance:
+  enabled: true
+  expiry_warning_days: 30       # 到期前多少天开始提醒
+  sync_interval_seconds: 3600   # 自动标记过期并刷新提醒
+
+versions:
+  enabled: true                 # 每次内容变化自动生成快照
+  major_change_ratio: 0.35      # 变更块占比达到该值时标记为重大变更
+
+table_understanding:
+  enabled: true
+  max_query_rows: 200
+
+conflicts:
+  enabled: true
+  scan_top_k: 40                # 回答后扩展扫描，避免冲突文档被普通 Top-K 挤出
 
 # ------------------ 检索参数（优化版）------------------
 #

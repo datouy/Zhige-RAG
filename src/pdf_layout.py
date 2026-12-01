@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -47,29 +47,41 @@ def table_to_markdown(
     return "\n".join(lines)
 
 
-def extract_table_markdown(page: Any) -> tuple[str, Optional[List[float]]]:
-    """Extract all detected page tables and return their combined bbox."""
+def extract_structured_tables(page: Any) -> List[Dict[str, Any]]:
+    """Extract tables with rows and independent bounding boxes."""
     try:
         tables = list(page.find_tables())
     except Exception:
-        return "", None
-    markdown: List[str] = []
-    boxes: List[List[float]] = []
-    for table in tables:
+        return []
+    extracted: List[Dict[str, Any]] = []
+    for table_index, table in enumerate(tables, start=1):
         try:
-            rendered = table_to_markdown(table.extract() or [])
+            rows = table.extract() or []
         except Exception:
             continue
-        if rendered:
-            markdown.append(rendered)
+        rendered = table_to_markdown(rows)
+        if not rendered:
+            continue
         bbox = getattr(table, "bbox", None)
-        if bbox and len(bbox) == 4:
-            boxes.append([float(v) for v in bbox])
-    if not markdown:
+        extracted.append(
+            {
+                "table_index": table_index,
+                "rows": [list(map(lambda value: "" if value is None else str(value), row)) for row in rows],
+                "markdown": rendered,
+                "bbox": [float(v) for v in bbox] if bbox and len(bbox) == 4 else None,
+            }
+        )
+    return extracted
+
+
+def extract_table_markdown(page: Any) -> tuple[str, Optional[List[float]]]:
+    """Extract all detected page tables and return their combined bbox."""
+    tables = extract_structured_tables(page)
+    if not tables:
         return "", None
     return "\n\n".join(
-        f"### 表格 {index}\n{value}" for index, value in enumerate(markdown, start=1)
-    ), union_bboxes(boxes)
+        f"### 表格 {item['table_index']}\n{item['markdown']}" for item in tables
+    ), union_bboxes([item["bbox"] for item in tables if item.get("bbox")])
 
 
 def extract_word_boxes(page: Any) -> List[List[Any]]:

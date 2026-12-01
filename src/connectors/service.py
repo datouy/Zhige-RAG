@@ -214,6 +214,7 @@ def _sync_connector(
             default_acl=(cfg.get("data_quality", {}) or {}).get("default_acl", "*"),
             ocr_cfg=loader_cfg.get("ocr") or {},
             xiaomi_cfg=loader_cfg.get("xiaomi") or {},
+            vision_cfg=loader_cfg.get("vision") or {},
         )
         for doc in parsed:
             doc.metadata["source"] = remote.source
