@@ -1,4 +1,4 @@
-"""ChineseRAGKB - 一键启动脚本 (Windows)
+"""Zhige - 一键启动脚本 (Windows)
 同时启动后端 FastAPI + 前端 Streamlit + LLM 预加载
 用法: python scripts/start_all.py
 """

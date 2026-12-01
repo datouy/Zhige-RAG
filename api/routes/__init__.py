@@ -23,6 +23,7 @@
 - ``admin``        : 质量治理、审计、评估和工作区备份恢复
 - ``web``          : OpenSERP 全网关键词搜索与候选资源发现
 """
+from .acl import router as acl_router
 from .admin import router as admin_router
 from .agent import router as agent_router
 from .chat import router as chat_router
@@ -36,12 +37,14 @@ from .kg import router as kg_router
 from .mcp import router as mcp_router
 from .onboarding import router as onboarding_router
 from .saved_agents import router as saved_agents_router
+from .scim import router as scim_router
 from .settings import router as settings_router
 from .system import router as system_router
 from .team import router as team_router
 from .web import router as web_router
 
 __all__ = [
+    "acl_router",
     "admin_router",
     "agent_router",
     "chat_router",
@@ -55,6 +58,7 @@ __all__ = [
     "mcp_router",
     "onboarding_router",
     "saved_agents_router",
+    "scim_router",
     "settings_router",
     "system_router",
     "team_router",

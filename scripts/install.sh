@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#   ChineseRAGKB 一键安装脚本 (Linux / macOS)
+#   Zhige 一键安装脚本 (Linux / macOS)
 #   用法： bash scripts/install.sh
 # ============================================================
 set -e
@@ -9,7 +9,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==================================================="
-echo "  ChineseRAGKB 一键安装脚本 (Linux/macOS)"
+echo "  Zhige 一键安装脚本 (Linux/macOS)"
 echo "==================================================="
 echo ""
 

@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 def main() -> int:
     print("=" * 60)
-    print("LLM 预加载 - ChineseRAGKB")
+    print("LLM 预加载 - Zhige")
     print("=" * 60)
 
     start_time = time.time()

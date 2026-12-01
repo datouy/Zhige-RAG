@@ -109,6 +109,11 @@ _LIGHT_COLUMN_MIGRATIONS = {
         ("approved_by", "VARCHAR(36)"),
         ("approved_at", "TIMESTAMP"),
     ],
+    "source_connectors": [
+        ("webhook_secret_ciphertext", "TEXT"),
+        ("webhook_last_received_at", "TIMESTAMP"),
+        ("webhook_received_count", "INTEGER NOT NULL DEFAULT 0"),
+    ],
 }
 
 

@@ -1,4 +1,4 @@
-"""ChineseRAGKB FastAPI API 模块。"""
+"""Zhige FastAPI API 模块。"""
 
 from .main import app
 

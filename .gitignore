@@ -108,6 +108,12 @@ e2e_*.json
 e2e_*.txt
 *.bak
 .pytest_cache/
+.coverage
+.coverage.*
+node_modules/
+playwright-report/
+test-results/
+.e2e-runtime/
 *.egg-info/
 build/
 dist/

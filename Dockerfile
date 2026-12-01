@@ -1,5 +1,5 @@
 # ============================================================
-# ChineseRAGKB Dockerfile - Multi-stage production build
+# Zhige Dockerfile - Multi-stage production build
 # ============================================================
 
 # ---- Stage 1: Builder ----

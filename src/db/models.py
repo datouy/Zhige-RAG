@@ -119,6 +119,26 @@ class DocumentRecord(Base):
     )
 
 
+class ACLTemplate(Base):
+    """Reusable document-level access policy scoped to one knowledge base."""
+
+    __tablename__ = "acl_templates"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    acl = Column(String(512), nullable=False)
+    department = Column(String(100), nullable=True)
+    description = Column(String(500), default="", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "kb_id", "name", name="uq_acl_template_name"),
+    )
+
+
 class DocumentVersion(Base):
     """可审计的文档版本快照（按知识库和文档隔离）。
 
@@ -378,6 +398,9 @@ class SourceConnector(Base):
     sync_status = Column(String(20), default="idle", nullable=False, index=True)
     last_synced_at = Column(DateTime, nullable=True)
     last_error = Column(Text, nullable=True)
+    webhook_secret_ciphertext = Column(Text, nullable=True)
+    webhook_last_received_at = Column(DateTime, nullable=True)
+    webhook_received_count = Column(Integer, default=0, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

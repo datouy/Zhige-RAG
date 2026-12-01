@@ -1,14 +1,16 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: chineseragkb-config
-  namespace: chineseragkb
+  name: zhige-config
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
     version: v1
 data:
   # Application settings
-  APP_VERSION: "0.3.0"
+  APP_VERSION: "0.4.0"
+  # This release supports one API replica with local single-writer state.
+  ZHIGE_DEPLOYMENT_MODE: "single-node"
   LOG_LEVEL: "INFO"
   LOG_FORMAT: "json"
 
@@ -25,13 +27,16 @@ data:
   KG_ENABLED: "true"
   KG_BACKEND: "sqlite"
 
+  # Task state is persisted as a locked JSON file on the shared data volume.
+  INGEST_JOB_BACKEND: "json"
+
   # LLM-free answer and local CPU embedding
   LLM_BACKEND: "extractive"
   EMBEDDING_BACKEND: "onnx"
 
   # Monitoring settings
   PROMETHEUS_MULTIPROC_DIR: "/tmp/prometheus-multiprocess"
-  OTEL_SERVICE_NAME: "ChineseRAGKB"
+  OTEL_SERVICE_NAME: "Zhige"
   OTEL_EXPORTER_TYPE: "otlp"
   OTEL_EXPORTER_ENDPOINT: "http://otel-collector:4317"
 
@@ -55,6 +60,12 @@ data:
   INGEST_EXECUTION_MODE: "worker"
   INGEST_WORKERS: "1"
   INGEST_MAX_PENDING: "100"
+
+  # Optional MCP isolation. Set mode=container and provide a trusted image,
+  # plus MCP_SANDBOX_DOCKER_HOST to run on a separate Docker host.
+  MCP_SANDBOX_MODE: "process"
+  MCP_SANDBOX_NETWORK: "none"
+  ZHIGE_RESTORE_AUTO_RESTART_ALLOWED: "1"
 
   # Backups are authenticated and encrypted before leaving the process.
   ZHIGE_BACKUP_ENCRYPTION: "required"

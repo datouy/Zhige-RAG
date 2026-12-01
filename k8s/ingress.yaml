@@ -1,10 +1,10 @@
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: chineseragkb-api-internal
-  namespace: chineseragkb
+  name: zhige-api-internal
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
   annotations:
     # 本项目默认无登录。这里只暴露集群内部域名；如需公网访问，必须先接入
     # 认证代理（OAuth2 Proxy / IAP 等）并完成多用户隔离。
@@ -29,27 +29,27 @@ metadata:
 spec:
   ingressClassName: nginx
   rules:
-    - host: chineseragkb-api.internal
+    - host: zhige-api.internal
       http:
         paths:
           - path: /api
             pathType: Prefix
             backend:
               service:
-                name: chineseragkb-api
+                name: zhige-api
                 port:
                   name: http
           - path: /ws
             pathType: Prefix
             backend:
               service:
-                name: chineseragkb-api
+                name: zhige-api
                 port:
                   name: http
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: chineseragkb-api
+                name: zhige-api
                 port:
                   name: http

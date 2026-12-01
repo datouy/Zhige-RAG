@@ -58,15 +58,16 @@
 | **d1 决策层** | 可选：用决策原语（`noul`/`choice`/`score`）增强**重排 / 意图路由 / Agent 工具调度 / 答案校验 / 检索充分性 / 差评分流 / 入库质检**七处；支持原生 d1-3B 或用现有本地模型模拟 |
 | **扫描件 OCR** | 图片型 PDF（扫描件 / 拍照件 / 传真件）自动补 OCR，**混合型 PDF 逐页补齐** |
 | **全网搜索与网页导入** | OpenSERP 聚合多搜索引擎；勾选候选后批量入库，也支持直接粘贴 URL；内置 SSRF 防护与浏览器渲染回退 |
-| **增量数据源** | GitHub / S3 兼容存储 / 飞书 Wiki / Confluence，加密保存凭据、按游标只重嵌变更内容 |
+| **增量数据源** | GitHub / S3 兼容存储 / 飞书 Wiki / Confluence，加密保存凭据、按游标增量同步，并支持 Webhook 触发 |
 | **多知识库** | 按主题分库（人事制度 / 产品手册 / 客户合同），各自独立向量库，互不串数据 |
 | **会话管理** | 会话列表 / 自动标题 / 历史回看 / 重命名 / 删除，问答持久化 |
 | **知识图谱** | 可选 GraphRAG，支持 SQLite / Neo4j 双后端，含 Cypher 注入防护 |
 | **引文可验证** | 答案标注来源片段，并校验引用覆盖率；PDF 引用展示页码、版面坐标和高亮页面预览 |
 | **证据卡** | 每次回答展示可信状态、句子引用率、来源数、检索 / 首字 / 总耗时；拒答可直接补资料 |
-| **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话 |
+| **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话；提供 SCIM 2.0 用户同步 |
 | **质量闭环** | 差评分类与纠错、自动知识缺口、处理指派、审计和评估回归入口 |
-| **MCP 治理** | 非管理员新增连接进入审批队列；未批准连接不会加载给 Agent |
+| **MCP 治理** | 非管理员新增连接进入审批队列；可选容器沙箱、无网络、只读挂载和远程 Docker 主机执行 |
+| **文档 ACL 模板** | 在知识库内复用文档可见分组与责任部门，入库时覆盖文档默认权限 |
 | **安全备份** | 一键备份数据库、向量库、原文、评估集和知识图谱；环境与模型密钥不打包，恢复需二次确认并重启应用 |
 | **多轮记忆** | 会话内短期记忆 + 跨会话长期记忆（支持显式"记住…"） |
 | **Agent** | 内置 ReAct 多步推理与工具调用 |
@@ -469,14 +470,14 @@ EMBEDDING_BACKEND=onnx             # 本地 CPU 向量
 ### 稳定性 / 性能相关环境变量
 
 除上面的功能开关外，以下开关用于在高并发或资源受限时稳住服务。它们都有保守默认值，
-本地单机一般无需修改；容器化或多副本部署建议按需调整。
+本地单机一般无需修改；单节点容器化部署可结合 worker 数按需调整。
 
 | 变量 | 默认 | 作用 |
 |------|------|------|
 | LLM_MAX_CONCURRENT | 5 | 同时进行生成式 LLM 调用的上限（背压，防并发击穿） |
 | LLM_MAX_QUEUE | 64 | LLM 调用排队上限；超出即拒绝 |
 | LLM_QUEUE_TIMEOUT | 120 | LLM 调用排队等待超时（秒） |
-| RATE_LIMIT_STORAGE_URL | 空=内存 | 限流计数存储；多副本部署指向 redis://... |
+| RATE_LIMIT_STORAGE_URL | 空=内存 | 限流计数存储；同一节点多 worker 部署指向 redis://... |
 | REDIS_URL | 空 | Redis 地址（RATE_LIMIT_STORAGE_URL 未设时作为回退） |
 | CACHE_STORAGE_URL | 空=进程内 | 检索/答案共享缓存存储；多 worker 部署指向 redis://...（回退 REDIS_URL） |
 | HEALTH_CACHE_TTL | 5 | 健康检查结果缓存秒数，避免探针穿透下游 |
@@ -489,6 +490,7 @@ EMBEDDING_BACKEND=onnx             # 本地 CPU 向量
 - GET /api/health/live：轻量存活探针，只证明进程/事件循环存活，不碰 DB/Redis/Chroma/磁盘，适合 livenessProbe 或外部高频监控。
 - GET /api/health：全量体检（DB / Chroma / LLM 配置 / 磁盘 / 内存 / Redis / 存储），带 TTL 缓存。
 - GET /api/ready：就绪探针，只查 DB + Chroma，带 READY_TIMEOUT_SECONDS 硬超时。
+- GET /api/v1/system/capabilities：机器可读的回答能力、数据边界、外部依赖、企业功能和部署拓扑。
 
 ---
 
@@ -507,6 +509,9 @@ curl http://127.0.0.1:8000/api/ready         # DB + Chroma 就绪
 `dry_run=true` 预览。
 
 ### 检索与回答评估
+
+当前 CI 运行 96 项 Python 回归测试，覆盖率下限为 35%，并另跑 3 个 Chromium
+浏览器 E2E；任何一项失败都会阻断发布。
 
 固定评估流程会先在隔离工作区创建专用评测库。来源文件缺失、集合选错或数据
 与评估集漂移时直接失败，不再产生“0 指标但流水线通过”的结果：
@@ -533,8 +538,13 @@ python scripts/evaluate.py \
 ```
 
 门禁会检查可回答样本数、hard 样本数、拒答样本数、检索覆盖率、可验证率和
-应答题误拒率。CI 固定使用 42 条 `enterprise_readiness_v1` 样例集；更换语料后应重新
-标注，而不是直接沿用旧结论。
+应答题误拒率。CI 会用 42 条 `enterprise_readiness_v1` 做快速回归，再用独立的
+16 条 `enterprise_holding_out_v1` 做留出集门禁。仓库还包含 150 条公开企业开发集和
+50 条公开企业留出集；它们需要先导入对应 GitLab Handbook 语料后再运行。
+`data/eval/manifest.json` 记录每个集合的来源、样本数和适用范围。
+
+这些固定集合只能证明已知场景没有回归，不能代表客户全部私有语料。上线前必须用
+客户自己的文档和真实问法重新标注，并至少保留一份未参与调参的留出集。
 
 ### 真实 HTTP 压测
 
@@ -553,7 +563,7 @@ python scripts/load_test.py --base-url http://localhost:8000 --requests 150
 
 | 镜像 | 依赖 | 体积 | 适用 |
 |------|------|------|------|
-| `Dockerfile.lite` | 不含 torch | ~1 GB | **默认推荐**：模型走 Ollama 或云端 API |
+| `Dockerfile.lite` | 不含 torch | ~1 GB | **默认推荐**：extractive + ONNX，也可切换 Ollama / 云端 API |
 | `Dockerfile` | 含 torch | ~10 GB | 需要在容器内做本地推理 |
 
 ```bash
@@ -584,6 +594,10 @@ Kubernetes 清单见 `k8s/`。
 
 代码保留了 pgvector 适配层，但集中式图谱、跨节点任务锁和 pgvector 端到端回归
 尚未形成正式发布路径，不能仅切换一个配置项就宣称可多副本运行。
+
+`/api/v1/system/capabilities` 会把当前拓扑、单写存储原因、恢复方式和各外部依赖
+边界一并返回。若显式设置 `ZHIGE_DEPLOYMENT_MODE=ha`，而本地单写状态尚未迁移，
+服务会拒绝启动，避免监控和发布流程误报高可用。
 
 ---
 
@@ -673,31 +687,37 @@ Zhige-RAG/
 - **公网搜索受上游影响**：搜索引擎可能触发限流、验证码或单引擎失败；多引擎聚合会返回
   可用结果并提示失败引擎，可稍后重试或切换指定引擎。
 - **网页提取受页面形态影响**：登录页、付费墙、反爬页面或极重的交互式站点仍可能无法提取正文。
-- **连接器按轮询同步**：当前不接收 GitHub/Feishu/Confluence Webhook，适合由
-  界面手动触发，或通过 `scripts/sync_connectors.py` 与 CronJob 定时运行。
+- **连接器支持推送与轮询兜底**：每个连接器会生成只显示一次的共享密钥；支持
+  `X-Zhige-Webhook-Secret` 和 GitHub `X-Hub-Signature-256`。若上游原生签名格式
+  不同，可由网关验签后转发。Webhook 丢失时仍由 CronJob 或手动同步兜底。
 - **连接器凭据不随备份导出**：恢复工作区时需要保持同一个 `ZHIGE_SECRETS_KEY`
   或密钥文件，否则需重新填写外部数据源凭据。
 - **正式支持的向量后端是 ChromaDB**：适合单节点 / 中小规模。代码包含 pgvector
   适配层，但尚未纳入正式高可用发布路径；多副本部署需要同时迁移向量库、图谱、
   任务锁与共享缓存。
-- **工作区恢复需要重启**：恢复包先校验并隔离暂存，下一次启动、数据库初始化前
-  才应用；应用前会自动再生成当前数据备份。
-- **MCP 仍运行在本机**：审批解决“谁能启用”的问题，不提供跨机器沙箱隔离。
-- **内部标识仍为 `ChineseRAGKB`**：日志前缀与 Python 包路径沿用原名，
-  不影响使用；品牌展示名已统一为「知阁 Zhige」。
+- **工作区恢复仍以重启为安全边界**：恢复包先校验并隔离暂存，下一次启动、数据库
+  初始化前才应用；应用前会自动再生成当前数据备份。Docker/K8s/gunicorn 部署可
+  在恢复请求中传 `auto_restart=true`，响应后自动重启；本地前台进程仍需手工拉起。
+- **MCP 隔离取决于部署配置**：默认 `process` 模式仍运行在本机；设置
+  `MCP_SANDBOX_MODE=container` 后使用无网络、只读根文件系统、capability 丢弃和资源
+  上限。配置 `MCP_SANDBOX_DOCKER_HOST` 可转到另一台 Docker 主机。它不等同于经过
+  租户级 VM 强隔离审计的云沙箱。
+- **SCIM 当前只同步用户**：支持用户创建、更新、停用与角色/部门字段；组到知识库
+  的自动映射和单点登录仍需企业身份平台另行配置。
 
 ## 规划
 
 - 图片理解（VLM 生成图片描述，让图文混排的文档也能被检索到）
-- 更细的文档级 ACL 模板与企业目录同步
-- 恢复后自动重新加载运行中模型与向量连接
+- SCIM 组织组与知识库 ACL 的自动映射
+- 恢复后的原地重载（当前使用暂存 + 受监管重启）
 
 ---
 
 ## 最近更新
 
-- 2026-12-01：新增 30 秒产品演示视频与 README 动态预览，覆盖示例资料载入、
-  带引用回答、原文溯源和无依据拒答流程。
+- 2026-12-01：发布 0.4.0。新增文档 ACL 模板、SCIM 用户同步、连接器 Webhook、
+  可选 MCP 容器沙箱与远程 Docker 主机；CI 覆盖率门槛提高到 35%，新增 Playwright
+  浏览器 E2E 和 16 条留出集门禁；内部标识、镜像和 Kubernetes 资源统一为 `Zhige`。
 - 2026-11-29：评测语料固定并加入来源缺失硬门禁；依赖锁和覆盖率门禁上线；
   PDF 表格/版面坐标与原文预览；复杂问题规则拆解；接入 GitHub、S3、飞书和
   Confluence 增量数据源；核心路由与检索策略完成模块拆分。
@@ -710,9 +730,12 @@ Zhige-RAG/
 
 ```bash
 pip install -r requirements-dev.txt
+npm ci
 
 ruff check src/ api/ scripts/ ui/                # 代码检查
 python -m compileall -q src api scripts ui       # 语法闸门
+python scripts/audit_eval_datasets.py             # 评测集结构与留出集审计
+npm run test:e2e                                  # Chromium 浏览器 E2E
 ```
 
 提交前请确保以上三条通过。CI 配置见 `.github/workflows/ci.yml`。
@@ -720,10 +743,10 @@ python -m compileall -q src api scripts ui       # 语法闸门
 双远程同步：
 
 ```bash
-git remote add origin https://github.com/datouy/Zhige-RAG.git   # 已存在可跳过
-git remote add gitee https://gitee.com/tokyi/Zhige-RAG.git
+git remote add origin https://gitee.com/tokyi/Zhige-RAG.git
+git remote add github ssh://git@ssh.github.com:443/datouy/Zhige-RAG.git
 git push origin main
-git push gitee main
+git push github main
 ```
 
 ---

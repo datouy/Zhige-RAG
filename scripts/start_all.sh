@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-#   ChineseRAGKB 一键启动 (Linux / macOS)
+#   Zhige 一键启动 (Linux / macOS)
 #   用法： bash scripts/start_all.sh
 # ============================================================
 set -e
@@ -9,7 +9,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 echo "==================================================="
-echo "  ChineseRAGKB 一键启动"
+echo "  Zhige 一键启动"
 echo "==================================================="
 echo ""
 

@@ -1,15 +1,15 @@
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: chineseragkb-api
-  namespace: chineseragkb
+  name: zhige-api
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: chineseragkb-api
+    name: zhige-api
 
   # 当前存储层是单写文件库。仅在迁移到集中式向量库并补充分布式锁后，
   # 才允许把 maxReplicas 调高；否则扩容会放大锁冲突和索引损坏风险。
@@ -74,15 +74,15 @@ spec:
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: chineseragkb-api
-  namespace: chineseragkb
+  name: zhige-api
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
 spec:
   minAvailable: 1
   selector:
     matchLabels:
-      app: chineseragkb
+      app: zhige
       component: api
 
 ---
@@ -90,15 +90,15 @@ spec:
 apiVersion: autoscaling.k8s.io/v1
 kind: VerticalPodAutoscaler
 metadata:
-  name: chineseragkb-api
-  namespace: chineseragkb
+  name: zhige-api
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
 spec:
   targetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: chineseragkb-api
+    name: zhige-api
   updatePolicy:
     updateMode: "Auto"
   resourcePolicy:

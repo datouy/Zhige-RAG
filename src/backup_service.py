@@ -12,11 +12,13 @@ import json
 import os
 import base64
 import secrets
+import signal
 import shutil
 import sqlite3
 import stat
 import subprocess
 import time
+import threading
 import uuid
 import zipfile
 from contextlib import closing
@@ -776,6 +778,43 @@ def cancel_pending_restore() -> bool:
     return True
 
 
+def restart_supported() -> bool:
+    """Whether the current deployment has a supervisor that can restart workers."""
+    if Path("/.dockerenv").exists() or os.getenv("KUBERNETES_SERVICE_HOST"):
+        return True
+    server_software = os.getenv("SERVER_SOFTWARE", "").lower()
+    return bool(os.getenv("GUNICORN_VERSION") or server_software.startswith("gunicorn"))
+
+
+def schedule_process_restart(delay_seconds: float = 1.0) -> bool:
+    """Restart the service after the restore response has been flushed."""
+    if os.getenv("ZHIGE_RESTORE_AUTO_RESTART_ALLOWED", "1").lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return False
+
+    def _terminate() -> None:
+        pid = os.getpid()
+        try:
+            parent_cmdline = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().lower()
+            if b"gunicorn" in parent_cmdline:
+                pid = os.getppid()
+        except Exception:
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            logger.exception("自动重启信号发送失败")
+
+    timer = threading.Timer(max(0.2, float(delay_seconds)), _terminate)
+    timer.daemon = True
+    timer.start()
+    return True
+
+
 def _replace_file(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.restore-{uuid.uuid4().hex}")
@@ -984,6 +1023,8 @@ __all__ = [
     "encrypt_file",
     "last_restore_status",
     "pending_restore",
+    "restart_supported",
+    "schedule_process_restart",
     "stage_restore",
     "verify_backup",
 ]

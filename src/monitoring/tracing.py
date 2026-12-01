@@ -80,7 +80,7 @@ class TracingManager:
 
     def setup_tracing(
         self,
-        service_name: str = "ChineseRAGKB",
+        service_name: str = "Zhige",
         exporter_type: str = None,
         endpoint: str = None,
     ) -> "TracingManager":
@@ -100,7 +100,7 @@ class TracingManager:
 
         resource = Resource.create({
             "service.name": service_name,
-            "service.version": os.getenv("APP_VERSION", "0.3.0"),
+            "service.version": os.getenv("APP_VERSION", "0.4.0"),
             "deployment.environment": os.getenv("DEPLOYMENT_ENV", "development"),
         })
 
@@ -154,7 +154,7 @@ class TracingManager:
     def get_tracer(self) -> trace.Tracer:
         """获取追踪器实例。"""
         if self._tracer is None:
-            self._tracer = trace.get_tracer("ChineseRAGKB")
+            self._tracer = trace.get_tracer("Zhige")
         return self._tracer
 
     @contextmanager
@@ -245,7 +245,7 @@ tracing_manager = TracingManager()
 
 
 def setup_tracing(
-    service_name: str = "ChineseRAGKB",
+    service_name: str = "Zhige",
     exporter_type: str = None,
     endpoint: str = None,
 ) -> TracingManager:

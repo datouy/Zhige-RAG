@@ -18,7 +18,7 @@
 所有业务路由实现位于 ``api/routes/*.py``，单例与共享依赖位于 ``api/deps.py``，
 安全中间件位于 ``api/middleware.py``。
 
-## ChineseRAGKB 企业知识库系统
+## Zhige 企业知识库系统
 
 ### Rate Limiting
 - 查询端点: 60 requests/minute
@@ -76,6 +76,8 @@ from src.middleware.logging import (
     RequestLoggingMiddleware,
 )
 from src.utils import get_logger
+from src.runtime_profile import validate_runtime_profile
+from src.version import APP_NAME, APP_VERSION
 
 logger = get_logger("api")
 
@@ -165,7 +167,7 @@ async def lifespan(app: FastAPI):
         - 重置熔断器状态
     """
     logger.info("=" * 50)
-    logger.info("ChineseRAGKB API 正在启动...")
+    logger.info("%s API %s 正在启动...", APP_NAME, APP_VERSION)
     logger.info("=" * 50)
 
     try:
@@ -200,6 +202,14 @@ async def lifespan(app: FastAPI):
             from api.deps import get_runtime_config
 
             cfg = get_runtime_config()
+            profile = validate_runtime_profile(cfg)
+            logger.info(
+                "运行配置：%s，向量库=%s，图谱=%s，任务状态=%s",
+                profile["topology"],
+                profile["vector_backend"],
+                profile["graph_backend"],
+                profile["task_state_backend"],
+            )
             logger.info("配置预热完成（%d 个顶级字段）", len(cfg))
         except Exception as cfg_err:
             logger.warning("配置预热失败（继续启动）: %s", cfg_err)
@@ -240,7 +250,7 @@ async def lifespan(app: FastAPI):
             governance_task = asyncio.create_task(_governance_loop())
             logger.info("内容治理同步任务已启动（间隔 %ds）", interval)
 
-        logger.info("ChineseRAGKB API 启动完成")
+        logger.info("%s API 启动完成", APP_NAME)
         logger.info("=" * 50)
     except Exception as startup_err:
         logger.error("启动失败: %s", startup_err)
@@ -249,7 +259,7 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("=" * 50)
-    logger.info("ChineseRAGKB API 正在关闭...")
+    logger.info("%s API 正在关闭...", APP_NAME)
     logger.info("=" * 50)
     try:
         if "governance_task" in locals() and governance_task is not None:
@@ -290,7 +300,7 @@ async def lifespan(app: FastAPI):
         except ImportError as cb_err:
             logger.warning("熔断器模块导入失败，跳过重置: %s", cb_err)
 
-        logger.info("ChineseRAGKB API 关闭完成")
+        logger.info("Zhige API 关闭完成")
         logger.info("=" * 50)
     except Exception as shutdown_err:
         logger.error("关闭时出错: %s", shutdown_err)
@@ -300,7 +310,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="知阁 Zhige API",
     description="知阁（Zhige）—— 本地中文知识库 RAG 平台，无需登录，支持多模型后端",
-    version="0.3.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -364,6 +374,7 @@ app.add_middleware(
 
 # =========================== 路由挂载 ===========================
 from api.routes import (
+    acl_router,
     admin_router,
     agent_router,
     chat_router,
@@ -377,6 +388,7 @@ from api.routes import (
     mcp_router,
     onboarding_router,
     saved_agents_router,
+    scim_router,
     settings_router,
     system_router,
     team_router,
@@ -386,6 +398,7 @@ from api.routes import (
 # 直接使用子路由里写明的 ``Depends(get_current_user)``：每个端点都要拿
 # 当前用户身份（本地单用户），P1 阶段无需 ``dependency_overrides`` hack。
 app.include_router(system_router)
+app.include_router(acl_router)
 app.include_router(settings_router)
 app.include_router(kb_router)
 app.include_router(chat_router)
@@ -396,6 +409,7 @@ app.include_router(web_router)
 app.include_router(kg_router)
 app.include_router(agent_router)
 app.include_router(saved_agents_router)
+app.include_router(scim_router)
 app.include_router(mcp_router)
 app.include_router(eval_router)
 app.include_router(feedback_router)

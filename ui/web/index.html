@@ -325,6 +325,10 @@
             </div>
             <form id="upload-options-form" class="stack-form">
                 <div id="upload-file-summary" class="upload-file-summary"></div>
+                <label class="form-label" for="upload-acl-template">文档权限模板</label>
+                <select id="upload-acl-template" class="form-control">
+                    <option value="">使用文档元数据 / 系统默认 ACL</option>
+                </select>
                 <label class="form-label" for="upload-change-note">变更说明</label>
                 <textarea id="upload-change-note" class="form-control" rows="3" maxlength="4000" placeholder="例如：更新 2026 年差旅住宿标准"></textarea>
                 <label class="check-row"><input id="upload-require-review" type="checkbox"> 重大变更先提交审核，不立即影响线上检索</label>
@@ -461,6 +465,9 @@
             <div class="modal-body settings-body">
                 <section class="settings-section">
                     <h3>回答</h3>
+                    <p id="answer-mode-note" class="settings-hint" aria-live="polite">
+                        原文摘录模式只返回可核验的资料片段，不执行文章级总结、改写或开放式写作。
+                    </p>
                     <label class="form-label" for="llm-backend">后端</label>
                     <select id="llm-backend" class="form-control">
                         <option value="extractive">原文摘录</option>

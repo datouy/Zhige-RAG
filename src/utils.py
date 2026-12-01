@@ -110,7 +110,7 @@ class JSONFormatter(logging.Formatter):
 
 
 def setup_logger(
-    name: str = "ChineseRAGKB",
+    name: str = "Zhige",
     level: str = "INFO",
     log_file: Optional[str | Path] = None,
     console: bool = True,
@@ -168,9 +168,9 @@ def get_logger(name: Optional[str] = None) -> logging.Logger:
     handler 上，确保每条日志都自动带上当前请求的 ``request_id``（P3.1）。
     """
     if name:
-        sub = logging.getLogger(f"ChineseRAGKB.{name}")
+        sub = logging.getLogger(f"Zhige.{name}")
     else:
-        sub = logging.getLogger("ChineseRAGKB")
+        sub = logging.getLogger("Zhige")
     _ensure_request_id_filter()
     return sub
 
@@ -187,7 +187,7 @@ def _ensure_request_id_filter() -> None:
         from src.middleware.logging import RequestIDContextFilter
     except ImportError:
         return
-    root = logging.getLogger("ChineseRAGKB")
+    root = logging.getLogger("Zhige")
     for handler in root.handlers:
         # 幂等：检查是否已挂过
         if not any(isinstance(f, RequestIDContextFilter) for f in handler.filters):

@@ -1,14 +1,14 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: chineseragkb-data
-  namespace: chineseragkb
+  name: zhige-data
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
     type: data
 spec:
   accessModes:
-    - ReadWriteMany
+    - ReadWriteOnce
   storageClassName: standard
   resources:
     requests:
@@ -18,10 +18,10 @@ spec:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: chineseragkb-models
-  namespace: chineseragkb
+  name: zhige-models
+  namespace: zhige
   labels:
-    app: chineseragkb
+    app: zhige
     type: models
 spec:
   accessModes:
@@ -36,12 +36,12 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: chineseragkb-api-network-policy
-  namespace: chineseragkb
+  name: zhige-api-network-policy
+  namespace: zhige
 spec:
   podSelector:
     matchLabels:
-      app: chineseragkb
+      app: zhige
       component: api
   policyTypes:
     - Ingress

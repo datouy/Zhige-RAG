@@ -25,7 +25,9 @@ try:  # pragma: no cover - 环境相关的兜底，dotenv 缺失或 .env 不存�
 except Exception:
     pass
 
-__version__ = "0.1.0"
+from src.version import APP_VERSION as __version__
+
+__all__ = ["__version__"]
 __all__ = [
     "document_loader",
     "text_splitter",

@@ -2,7 +2,7 @@
 chcp 65001 >nul
 
 echo ===================================================
-echo   ChineseRAGKB 一键停止
+echo   Zhige 一键停止
 echo ===================================================
 echo.
 
@@ -10,7 +10,7 @@ echo [1/4] 关闭 Xiaomi OCR / Any2Markdown ...
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0xiaomi_ocr.ps1" stop >nul 2>nul
 
 echo [2/4] 关闭窗口 ...
-taskkill /FI "WINDOWTITLE: ChineseRAGKB-*" /T /F >nul 2>nul
+taskkill /FI "WINDOWTITLE: Zhige-*" /T /F >nul 2>nul
 
 echo [3/4] 结束 uvicorn 进程 ...
 taskkill /IM "uvicorn.exe" /F >nul 2>nul
@@ -27,6 +27,6 @@ foreach (\$c in \$conns) {
 " >nul 2>nul
 
 echo.
-echo [OK] 所有 ChineseRAGKB 服务已停止。
+echo [OK] 所有 Zhige 服务已停止。
 echo.
 pause

@@ -468,6 +468,7 @@ def _persist_upload(upload: UploadFile, destination: Path, max_bytes: int) -> in
 async def stage_workspace_restore(
     file: UploadFile = File(...),
     confirm: str = Form(...),
+    auto_restart: bool = Form(False),
     current_user: User = Depends(require_admin_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
@@ -493,6 +494,11 @@ async def stage_workspace_restore(
             temp_path,
             file.filename or "backup.zip",
         )
+        restart_scheduled = False
+        if auto_restart:
+            from src.backup_service import restart_supported, schedule_process_restart
+
+            restart_scheduled = restart_supported() and schedule_process_restart()
         get_audit_logger().log(
             AuditAction.BACKUP_RESTORE,
             user_id=current_user.id,
@@ -502,10 +508,15 @@ async def stage_workspace_restore(
         )
         return {
             "status": "staged",
-            "requires_restart": True,
+            "requires_restart": not restart_scheduled,
+            "restart_scheduled": restart_scheduled,
             "token": pending["token"],
             "filename": pending.get("original_name"),
-            "message": "恢复包校验通过；重启知阁后将在数据库初始化前应用",
+            "message": (
+                "恢复包校验通过；服务将在本次响应后自动重启并应用恢复"
+                if restart_scheduled
+                else "恢复包校验通过；重启知阁后将在数据库初始化前应用"
+            ),
         }
     except BackupError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

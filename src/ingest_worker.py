@@ -82,12 +82,14 @@ def _ingest_file(job: Dict[str, Any], report: Callable[[float, str], None]) -> D
     )
     from api.deps import get_splitter
     from src.data_quality import run_data_pipeline
+    from src.acl import apply_acl_template
     from src.document_loader import load_document
     from src.document_meta import enrich_file
 
     cfg = _runtime()
     kb, store = _store_for(job, cfg)
     meta = dict(job.get("meta") or {})
+    acl_policy = meta.get("acl_template") if isinstance(meta.get("acl_template"), dict) else None
     path = Path(str(meta.get("path") or ""))
     if not path.is_file():
         raise FileNotFoundError("待入库文件不存在或已被清理")
@@ -99,7 +101,11 @@ def _ingest_file(job: Dict[str, Any], report: Callable[[float, str], None]) -> D
     vision_cfg = loader.get("vision") or {}
     docs = enrich_file(
         path,
-        default_acl=(cfg.get("data_quality") or {}).get("default_acl", "*"),
+        default_acl=(
+            acl_policy["acl"]
+            if acl_policy
+            else (cfg.get("data_quality") or {}).get("default_acl", "*")
+        ),
         ocr_cfg=ocr_cfg,
         xiaomi_cfg=xiaomi_cfg,
         vision_cfg=vision_cfg,
@@ -113,12 +119,16 @@ def _ingest_file(job: Dict[str, Any], report: Callable[[float, str], None]) -> D
             xiaomi_cfg=xiaomi_cfg,
             vision_cfg=vision_cfg,
         )
+    if acl_policy:
+        apply_acl_template(docs, acl_policy)
     chunks, data_report = run_data_pipeline(
         docs,
         cfg,
         get_splitter(cfg),
         decision_provider=_ingest_guard_provider(cfg),
     )
+    if acl_policy:
+        apply_acl_template(chunks, acl_policy)
     data_report["docs"] = len(docs)
     if not chunks:
         raise RuntimeError(f"文件解析后没有可用内容: {data_report.get('gate', {})}")
@@ -162,10 +172,12 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
     from src.data_quality import run_data_pipeline
     from src.document_loader import Document
     from src.web_search import fetch_page_for_ingest
+    from src.acl import apply_acl_template
 
     cfg = _runtime()
     kb, store = _store_for(job, cfg)
     meta = dict(job.get("meta") or {})
+    acl_policy = meta.get("acl_template") if isinstance(meta.get("acl_template"), dict) else None
     url = str(meta.get("url") or "")
     if not url:
         raise ValueError("网页任务缺少 URL")
@@ -195,10 +207,12 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
                 "final_url": source,
                 "extractor": page.get("extractor", "builtin"),
                 "doc_status": "active",
-                "acl": (cfg.get("data_quality") or {}).get("default_acl", "*"),
+                "acl": acl_policy["acl"] if acl_policy else (cfg.get("data_quality") or {}).get("default_acl", "*"),
             },
         )
     ]
+    if acl_policy:
+        apply_acl_template(docs, acl_policy)
     report(0.4, "chunk")
     chunks, data_report = run_data_pipeline(
         docs,
@@ -206,6 +220,8 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
         get_splitter(cfg),
         decision_provider=_ingest_guard_provider(cfg),
     )
+    if acl_policy:
+        apply_acl_template(chunks, acl_policy)
     data_report["docs"] = 1
     if not chunks:
         raise RuntimeError("网页正文为空，无法入库")
@@ -251,10 +267,12 @@ def _ingest_dir(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
     from src.data_quality import run_data_pipeline
     from src.document_loader import load_directory
     from src.document_meta import enrich_directory
+    from src.acl import apply_acl_template
 
     cfg = _runtime()
     kb, store = _store_for(job, cfg)
     meta = dict(job.get("meta") or {})
+    acl_policy = meta.get("acl_template") if isinstance(meta.get("acl_template"), dict) else None
     target = Path(str(meta.get("dir") or ""))
     if not target.is_dir():
         raise FileNotFoundError("批量入库目录不存在")
@@ -262,7 +280,11 @@ def _ingest_dir(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
     report(0.1, "parse")
     docs = enrich_directory(
         str(target),
-        default_acl=(cfg.get("data_quality") or {}).get("default_acl", "*"),
+        default_acl=(
+            acl_policy["acl"]
+            if acl_policy
+            else (cfg.get("data_quality") or {}).get("default_acl", "*")
+        ),
         recursive=bool(meta.get("recursive", True)),
         ocr_cfg=loader.get("ocr") or {},
         xiaomi_cfg=loader.get("xiaomi") or {},
@@ -278,12 +300,16 @@ def _ingest_dir(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
             vision_cfg=loader.get("vision") or {},
             encoding=loader.get("encoding", "utf-8"),
         )
+    if acl_policy:
+        apply_acl_template(docs, acl_policy)
     chunks, data_report = run_data_pipeline(
         docs,
         cfg,
         get_splitter(cfg),
         decision_provider=_ingest_guard_provider(cfg),
     )
+    if acl_policy:
+        apply_acl_template(chunks, acl_policy)
     data_report["docs"] = len(docs)
     if not chunks:
         raise RuntimeError("目录中没有可入库内容")

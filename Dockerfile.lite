@@ -1,5 +1,5 @@
 # ============================================================
-# ChineseRAGKB Dockerfile.lite —— 无 LLM 轻量部署（不安装 torch）
+# Zhige Dockerfile.lite —— 无 LLM 轻量部署（不安装 torch）
 # ============================================================
 # 与 Dockerfile（全量）的主要区别：不安装需要 PyTorch 的本地生成式运行时。
 # 也就是不打进 torch（2~3 GB），镜像体积从 ~10 GB 降到 ~1 GB 量级。
@@ -11,8 +11,8 @@
 # 需要完全离线本地推理时，请改用全量 Dockerfile。
 #
 # 启动示例：
-#   docker build -f Dockerfile.lite -t chineseragkb:lite .
-#   docker run -p 8000:8000 chineseragkb:lite
+#   docker build -f Dockerfile.lite -t zhige:lite .
+#   docker run -p 8000:8000 zhige:lite
 # ============================================================
 
 # ---- Stage 1: Builder ----
