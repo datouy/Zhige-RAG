@@ -65,7 +65,16 @@ jobs:
       - name: Regression tests
         run: |
           python -m pytest tests -q --disable-warnings --maxfail=1 \
-            --cov=src --cov=api --cov-report=term --cov-fail-under=35
+            --cov=src --cov=api --cov-report=term --cov-fail-under=35 \
+            --junitxml=test-results/pytest.xml
+
+      - name: Upload Python failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-results
+          path: test-results/
+          if-no-files-found: ignore
 
       - name: Audit evaluation datasets
         run: python scripts/audit_eval_datasets.py
@@ -164,3 +173,13 @@ jobs:
 
       - name: Run browser E2E
         run: npm run test:e2e
+
+      - name: Upload browser failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-results
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
