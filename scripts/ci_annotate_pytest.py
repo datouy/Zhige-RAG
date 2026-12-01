@@ -16,28 +16,49 @@ def _message(node: ET.Element | None) -> str:
 
 def main() -> int:
     junit = Path(sys.argv[1] if len(sys.argv) > 1 else "test-results/pytest.xml")
+    log_path = Path(sys.argv[2] if len(sys.argv) > 2 else "pytest.log")
     if not junit.is_file():
         print(f"::error title=pytest::JUnit report missing: {junit}")
-        return 0
-    root = ET.parse(junit).getroot()
-    found = 0
-    for case in root.iter("testcase"):
-        failure = case.find("failure") or case.find("error")
-        if failure is None:
-            continue
-        found += 1
-        name = "::".join(
-            item for item in (case.get("classname"), case.get("name")) if item
-        )
-        print(f"::error title=pytest {name}::{_message(failure)}")
+        found = 0
+    else:
+        root = ET.parse(junit).getroot()
+        found = 0
+        for case in root.iter("testcase"):
+            failure = case.find("failure")
+            if failure is None:
+                failure = case.find("error")
+            if failure is None:
+                continue
+            found += 1
+            name = "::".join(
+                item for item in (case.get("classname"), case.get("name")) if item
+            )
+            print(f"::error title=pytest {name}::{_message(failure)}")
     if not found:
-        total = root.get("tests", "?")
-        failures = root.get("failures", "?")
-        errors = root.get("errors", "?")
+        root = ET.parse(junit).getroot() if junit.is_file() else None
+        total = root.get("tests", "?") if root is not None else "?"
+        failures = root.get("failures", "?") if root is not None else "?"
+        errors = root.get("errors", "?") if root is not None else "?"
         print(
             "::error title=pytest::No individual testcase failed; "
             f"tests={total}, failures={failures}, errors={errors}. Check the coverage gate and prior log."
         )
+        if log_path.is_file():
+            lines = [line.strip() for line in log_path.read_text(errors="replace").splitlines() if line.strip()]
+            keywords = (
+                "FAILED",
+                "ERROR",
+                "Traceback",
+                "Segmentation",
+                "Aborted",
+                "Killed",
+                "coverage",
+                "Coverage",
+            )
+            important = [line for line in lines if any(word in line for word in keywords)]
+            detail = " | ".join((important or lines)[-8:])[:1800]
+            if detail:
+                print(f"::error title=pytest log tail::{detail}")
     return 0
 
 

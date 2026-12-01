@@ -65,13 +65,14 @@ jobs:
       - name: Regression tests
         run: |
           set -o pipefail
+          mkdir -p test-results
           python -m pytest tests -q --disable-warnings --maxfail=1 \
             --cov=src --cov=api --cov-report=term --cov-fail-under=36 \
             --junitxml=test-results/pytest.xml 2>&1 | tee pytest.log
 
       - name: Annotate Python test failure
         if: failure()
-        run: python scripts/ci_annotate_pytest.py test-results/pytest.xml
+        run: python scripts/ci_annotate_pytest.py test-results/pytest.xml pytest.log
 
       - name: Upload Python failure diagnostics
         if: failure()
