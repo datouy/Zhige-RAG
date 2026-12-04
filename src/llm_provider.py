@@ -42,6 +42,7 @@ import time
 from typing import Any, Dict, Generator, List, Optional
 
 from src.circuit_breaker import get_circuit_breaker
+from src.extensions import get_llm_provider
 from src.http_client import (
     RemoteServiceError,
     async_post_json,
@@ -104,7 +105,7 @@ class OpenAICompatLLM:
         generation: Optional[GenerationConfig] = None,
         timeout: float = DEFAULT_TIMEOUT,
         provider_label: str = BACKEND_OPENAI,
-        http_backend: str = "sync",
+        http_backend: str = "httpx",
     ) -> None:
         if not model_name:
             raise LLMProviderError(f"{provider_label} 后端缺少 model 配置")
@@ -117,7 +118,7 @@ class OpenAICompatLLM:
         self.gen_cfg = generation or GenerationConfig()
         self.timeout = float(timeout)
         self.provider_label = provider_label
-        self.http_backend = (http_backend or "sync").strip().lower()
+        self.http_backend = (http_backend or "httpx").strip().lower()
 
     # ------------------------------------------------------------------
     def __repr__(self) -> str:  # pragma: no cover - 仅调试用
@@ -500,7 +501,7 @@ def _build_remote_llm(
         generation=gen,
         timeout=timeout,
         provider_label=backend,
-        http_backend=str(llm_cfg.get("http_backend") or "sync"),
+        http_backend=str(llm_cfg.get("http_backend") or "httpx"),
     )
 
 
@@ -531,12 +532,25 @@ def create_llm(llm_cfg: Optional[Dict[str, Any]] = None) -> Any:
         )
         return llm
 
-    if backend != BACKEND_LOCAL:
-        raise ValueError(
-            f"未知的 llm.backend={backend!r}，可选值：{' / '.join(SUPPORTED_BACKENDS)}"
-        )
+    if backend == BACKEND_LOCAL:
+        return _build_local_llm(cfg, gen)
 
-    return _build_local_llm(cfg, gen)
+    plugin_factory = get_llm_provider(backend)
+    if plugin_factory is not None:
+        llm = plugin_factory(cfg)
+        if llm is None:
+            raise LLMProviderError(f"LLM provider {backend!r} 返回空实例")
+        logger.info("LLM 后端：%s（第三方注册）", backend)
+        return llm
+
+    from src.extensions import list_llm_providers
+
+    providers = sorted(
+        {*SUPPORTED_BACKENDS, *(item.name for item in list_llm_providers())}
+    )
+    raise ValueError(
+        f"未知的 llm.backend={backend!r}，可选值：{' / '.join(providers)}"
+    )
 
 
 __all__ = [

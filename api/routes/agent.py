@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -379,6 +380,7 @@ async def websocket_agent(websocket: WebSocket):
 
     tasks: set[asyncio.Task] = set()
     cancellations: Dict[str, threading.Event] = {}
+    producers: set[Any] = set()
 
     async def send_event(event: Dict[str, Any], request_id: str) -> None:
         payload = dict(event)
@@ -419,32 +421,72 @@ async def websocket_agent(websocket: WebSocket):
         sentinel = object()
         loop = asyncio.get_running_loop()
 
+        def _post(item: Any) -> bool:
+            """把事件投递到事件循环；取消后立即放弃。
+
+            ``queue.put`` 本身由有界 pool 中的生产任务消费，队列仍可能暂时
+            满载；取消时放弃投递，避免连接关闭后线程永久等待。
+            """
+            if cancel_event.is_set():
+                return False
+            try:
+                future = asyncio.run_coroutine_threadsafe(queue.put(item), loop)
+            except RuntimeError:
+                return False  # 事件循环已关闭
+            while True:
+                try:
+                    future.result(timeout=0.5)
+                    return True
+                except concurrent.futures.TimeoutError:
+                    if cancel_event.is_set():
+                        future.cancel()
+                        return False
+                except Exception:  # noqa: BLE001
+                    return False
+
         def produce() -> None:
             try:
-                if saved_agent:
-                    agent = _get_agent(
-                        user_id,
-                        kb=saved_agent["kb"],
-                        saved_agent=saved_agent,
-                        allowed_groups=allowed_groups,
-                    )
-                else:
-                    agent = _get_agent(
-                        user_id, allowed_groups=allowed_groups
-                    )
-                agent = _with_steps(agent, max_steps)
-                for event in agent.run(query, stream=True):
-                    if cancel_event.is_set():
-                        break
-                    asyncio.run_coroutine_threadsafe(queue.put(event), loop).result()
-            except Exception as exc:  # noqa: BLE001
-                asyncio.run_coroutine_threadsafe(
-                    queue.put({"event": "error", "data": str(exc)}), loop
-                ).result()
+                try:
+                    if saved_agent:
+                        agent = _get_agent(
+                            user_id,
+                            kb=saved_agent["kb"],
+                            saved_agent=saved_agent,
+                            allowed_groups=allowed_groups,
+                        )
+                    else:
+                        agent = _get_agent(
+                            user_id, allowed_groups=allowed_groups
+                        )
+                    agent = _with_steps(agent, max_steps)
+                    for event in agent.run(query, stream=True):
+                        if not _post(event):
+                            return
+                except Exception as exc:  # noqa: BLE001
+                    _post({"event": "error", "data": str(exc)})
+                finally:
+                    _post(sentinel)
             finally:
-                asyncio.run_coroutine_threadsafe(queue.put(sentinel), loop).result()
+                # The bounded pool owns the operating-system thread. The
+                # future is removed by the consumer's finally block.
+                return
 
-        threading.Thread(target=produce, daemon=True).start()
+        from src.bounded_executor import WorkPoolBackpressureError
+        from src.rag_pipeline import _get_stream_producer_pool
+
+        try:
+            producer_future = _get_stream_producer_pool().submit_nowait(produce)
+        except WorkPoolBackpressureError:
+            await send_event(
+                {
+                    "event": "error",
+                    "data": "Agent 服务当前繁忙，请稍后重试",
+                    "code": "agent_capacity_exhausted",
+                },
+                request_id,
+            )
+            return
+        producers.add(producer_future)
         gate = get_llm_gate()
         try:
             if gate is not None:
@@ -463,6 +505,15 @@ async def websocket_agent(websocket: WebSocket):
                     return
                 await send_event(event, request_id)
         finally:
+            cancel_event.set()
+            producer_future.cancel()
+            producers.discard(producer_future)
+            # 放行仍阻塞在 queue.put 的生产者线程，避免其永久等待
+            try:
+                while not queue.empty():
+                    queue.get_nowait()
+            except Exception:  # noqa: BLE001
+                pass
             if gate is not None:
                 await gate.__aexit__(None, None, None)
 

@@ -164,23 +164,20 @@ class GetDocumentChunksTool(Tool):
                 extra_where={"source": {"$eq": source}},
                 acl_groups=self.allowed_groups,
             )
-            res = self.vector_store.collection.get(
+            hits = self.vector_store.get_source_chunks(
+                source,
                 where=security_where,
-                include=["documents", "metadatas"],
                 limit=limit,
             )
         except Exception as exc:  # noqa: BLE001
             return ToolResult(success=False, content=None, error=str(exc))
         chunks: List[Dict[str, Any]] = []
-        ids = res.get("ids") or []
-        docs = res.get("documents") or []
-        metas = res.get("metadatas") or []
-        for i, doc in enumerate(docs):
+        for i, hit in enumerate(hits):
             chunks.append(
                 {
-                    "id": ids[i] if i < len(ids) else f"chunk_{i}",
-                    "text": doc[:500],
-                    "metadata": metas[i] if i < len(metas) else {},
+                    "id": hit.id or f"chunk_{i}",
+                    "text": hit.text[:500],
+                    "metadata": hit.metadata,
                 }
             )
         return ToolResult(

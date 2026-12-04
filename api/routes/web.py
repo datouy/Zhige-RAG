@@ -33,7 +33,7 @@ class WebSearchBody(BaseModel):
 
 
 @router.get("/api/v1/web/search/status", tags=["网页搜索"])
-async def web_search_status(
+def web_search_status(
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Report OpenSERP availability without exposing credentials."""
@@ -43,7 +43,7 @@ async def web_search_status(
 
 @router.post("/api/v1/web/search", tags=["网页搜索"])
 @limiter.limit("20/minute")
-async def web_search(
+def web_search(
     request: Request,
     body: WebSearchBody,
     current_user: User = Depends(get_current_user),

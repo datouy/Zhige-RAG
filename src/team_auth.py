@@ -28,6 +28,11 @@ SESSION_DAYS = max(1, int(os.getenv("ZHIGE_SESSION_DAYS", "7")))
 LOGIN_MAX_ATTEMPTS = max(1, int(os.getenv("ZHIGE_LOGIN_MAX_ATTEMPTS", "5")))
 LOGIN_LOCKOUT_MINUTES = max(1, int(os.getenv("ZHIGE_LOGIN_LOCKOUT_MINUTES", "15")))
 
+# 每个请求都写 last_seen_at 会把只读请求放大成持续写库；按节流窗口更新。
+LAST_SEEN_THROTTLE_SECONDS = max(
+    60, int(os.getenv("ZHIGE_LAST_SEEN_THROTTLE_SECONDS", "300") or 300)
+)
+
 
 def auth_mode() -> str:
     return "team" if os.getenv("ZHIGE_AUTH_MODE", "local").strip().lower() == "team" else "local"
@@ -135,26 +140,25 @@ def user_from_token(db: Session, raw_token: Optional[str]) -> Optional[User]:
     if not raw_token:
         return None
     now = datetime.utcnow()
-    session = (
-        db.query(AuthSession)
+    row = (
+        db.query(AuthSession, User)
+        .join(User, AuthSession.user_id == User.id)
         .filter(
             AuthSession.token_hash == _token_hash(raw_token),
             AuthSession.revoked_at.is_(None),
             AuthSession.expires_at > now,
+            User.is_active.is_(True),
         )
         .first()
     )
-    if session is None:
+    if row is None:
         return None
-    user = (
-        db.query(User)
-        .filter(User.id == session.user_id, User.is_active.is_(True))
-        .first()
-    )
-    if user is None:
-        return None
-    session.last_seen_at = now
-    db.commit()
+    session, user = row
+
+    last_seen = getattr(session, "last_seen_at", None)
+    if last_seen is None or (now - last_seen).total_seconds() >= LAST_SEEN_THROTTLE_SECONDS:
+        session.last_seen_at = now
+        db.commit()
     return user
 
 

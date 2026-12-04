@@ -16,6 +16,7 @@ LLM 与 Embedding 的远程后端都需要同一套东西：
 from __future__ import annotations
 
 import json
+import os
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Generator, Optional
@@ -63,6 +64,45 @@ import threading as _threading
 _POOLED_CONNS: Dict[str, list] = {}
 _POOL_LOCK = _threading.Lock()
 _POOL_MAX_PER_HOST = 8
+
+# 响应体/SSE 行大小上限与异步连接池上限，统一在此处配置。
+_MAX_RESPONSE_BYTES = int(os.getenv("HTTP_MAX_RESPONSE_BYTES", str(50 * 1024 * 1024)))
+_MAX_SSE_LINE_BYTES = int(os.getenv("HTTP_MAX_SSE_LINE_BYTES", str(1024 * 1024)))
+_ASYNC_MAX_CONNECTIONS = int(os.getenv("HTTP_ASYNC_MAX_CONNECTIONS", "100"))
+_ASYNC_MAX_KEEPALIVE = int(os.getenv("HTTP_ASYNC_MAX_KEEPALIVE", "20"))
+
+
+def _read_bounded(resp, label: str, url: str) -> bytes:
+    """读取响应体并施加字节上限，防止无界 ``read()`` 打爆内存。"""
+    data = resp.read(_MAX_RESPONSE_BYTES + 1)
+    if len(data) > _MAX_RESPONSE_BYTES:
+        raise RemoteServiceError(
+            f"{label} 响应体超过上限 {_MAX_RESPONSE_BYTES} 字节 [url={url}]"
+        )
+    return data
+
+
+_async_clients: Dict[bool, Any] = {}
+_async_clients_lock = _threading.Lock()
+
+
+def _get_async_client(trust_env: bool):
+    """按代理策略复用 ``httpx.AsyncClient``，避免每个请求重建连接池。"""
+    key = bool(trust_env)
+    with _async_clients_lock:
+        client = _async_clients.get(key)
+        if client is None:
+            import httpx
+
+            client = httpx.AsyncClient(
+                trust_env=key,
+                limits=httpx.Limits(
+                    max_connections=_ASYNC_MAX_CONNECTIONS,
+                    max_keepalive_connections=_ASYNC_MAX_KEEPALIVE,
+                ),
+            )
+            _async_clients[key] = client
+        return client
 
 
 def _pool_key(url: str) -> Optional[str]:
@@ -129,7 +169,7 @@ def _pooled_post(url: str, payload_bytes: bytes, headers: Dict[str, str], timeou
         conn.request("POST", path, body=payload_bytes, headers=headers)
         resp = conn.getresponse()
         status, reason = resp.status, resp.reason
-        body = resp.read()
+        body = _read_bounded(resp, "本地服务", url)
         # 仅 2xx 复用连接，其余关闭防脏状态
         if 200 <= status < 300:
             _return_pooled_conn(key, conn)
@@ -205,7 +245,7 @@ def describe_http_error(
 ) -> str:
     detail = ""
     try:
-        detail = exc.read().decode("utf-8", errors="ignore")[:300]
+        detail = exc.read(_MAX_RESPONSE_BYTES).decode("utf-8", errors="ignore")[:300]
     except Exception:  # noqa: BLE001 - 读错误体失败不应掩盖原始错误
         pass
 
@@ -292,7 +332,7 @@ def post_json(
     request = make_request(url, payload, headers)
     try:
         with opener_for(url).open(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", errors="ignore")
+            raw = _read_bounded(response, label, url).decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as exc:
         raise RemoteServiceError(
             describe_http_error(exc, label=label, url=url, model=model)
@@ -338,6 +378,8 @@ def post_sse(
 
     with response:
         for raw_line in response:
+            if len(raw_line) > _MAX_SSE_LINE_BYTES:
+                continue
             line = raw_line.decode("utf-8", errors="ignore").strip()
             if not line or not line.startswith("data:"):
                 continue
@@ -386,9 +428,11 @@ async def async_post_json(
     except ImportError as exc:
         raise _httpx_import_error() from exc
 
+    client = _get_async_client(_async_trust_env(url))
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=_async_trust_env(url)) as client:
-            resp = await client.post(url, json=payload, headers=headers)
+        async with client.stream(
+            "POST", url, json=payload, headers=headers, timeout=timeout
+        ) as resp:
             if resp.status_code == 401:
                 raise RemoteServiceError(f"{label} 鉴权失败：请检查 api_key [url={url}, model={model}]")
             if resp.status_code == 404:
@@ -399,14 +443,28 @@ async def async_post_json(
                 raise RemoteServiceError(
                     f"{label} 返回 HTTP {resp.status_code}。请检查 base_url、模型名与账号状态。[url={url}, model={model}]"
                 )
-            raw = resp.text
+            declared = resp.headers.get("content-length", "").strip()
+            if declared.isdigit() and int(declared) > _MAX_RESPONSE_BYTES:
+                raise RemoteServiceError(
+                    f"{label} 响应体超过上限 {_MAX_RESPONSE_BYTES} 字节 [url={url}, model={model}]"
+                )
+            chunks = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > _MAX_RESPONSE_BYTES:
+                    raise RemoteServiceError(
+                        f"{label} 响应体超过上限 {_MAX_RESPONSE_BYTES} 字节 [url={url}, model={model}]"
+                    )
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
+        raw = raw_bytes.decode("utf-8", errors="ignore")
     except RemoteServiceError:
         raise
     except httpx.HTTPError as exc:
         raise RemoteServiceError(
             describe_url_error(exc, label=label, base_url=url, model=model)
         ) from exc
-
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -434,38 +492,65 @@ async def async_post_sse(
     except ImportError as exc:
         raise _httpx_import_error() from exc
 
+    client = _get_async_client(_async_trust_env(url))
     try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=_async_trust_env(url)) as client:
-            async with client.stream("POST", url, json=payload, headers=headers) as resp:
-                if resp.status_code == 401:
-                    raise RemoteServiceError(f"{label} 鉴权失败：请检查 api_key [url={url}, model={model}]")
-                if resp.status_code == 404:
-                    raise RemoteServiceError(f"{label} 路径不存在：base_url 是否正确？ [url={url}, model={model}]")
-                if resp.status_code == 429:
-                    raise RemoteServiceError(f"{label} 触发限流或余额不足 [url={url}, model={model}]")
-                if not (200 <= resp.status_code < 300):
-                    raise RemoteServiceError(
-                        f"{label} 返回 HTTP {resp.status_code}。请检查 base_url、模型名与账号状态。[url={url}, model={model}]"
-                    )
-                async for raw_line in resp.aiter_lines():
-                    line = raw_line.strip()
-                    if not line or not line.startswith("data:"):
-                        continue
-                    body = line[len("data:"):].strip()
-                    if body == "[DONE]":
-                        return
-                    try:
-                        obj = json.loads(body)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(obj, dict):
-                        yield obj
+        async with client.stream("POST", url, json=payload, headers=headers, timeout=timeout) as resp:
+            if resp.status_code == 401:
+                raise RemoteServiceError(f"{label} 鉴权失败：请检查 api_key [url={url}, model={model}]")
+            if resp.status_code == 404:
+                raise RemoteServiceError(f"{label} 路径不存在：base_url 是否正确？ [url={url}, model={model}]")
+            if resp.status_code == 429:
+                raise RemoteServiceError(f"{label} 触发限流或余额不足 [url={url}, model={model}]")
+            if not (200 <= resp.status_code < 300):
+                raise RemoteServiceError(
+                    f"{label} 返回 HTTP {resp.status_code}。请检查 base_url、模型名与账号状态。[url={url}, model={model}]"
+                )
+            async for raw_line in resp.aiter_lines():
+                if len(raw_line) > _MAX_SSE_LINE_BYTES:
+                    continue
+                line = raw_line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                body = line[len("data:"):].strip()
+                if body == "[DONE]":
+                    return
+                try:
+                    obj = json.loads(body)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
     except RemoteServiceError:
         raise
     except httpx.HTTPError as exc:
         raise RemoteServiceError(
             describe_url_error(exc, label=label, base_url=url, model=model)
         ) from exc
+
+
+async def close_async_http_clients() -> None:
+    """Close shared async HTTP clients during application shutdown."""
+    with _async_clients_lock:
+        clients = list(_async_clients.values())
+        _async_clients.clear()
+    for client in clients:
+        await client.aclose()
+
+
+def close_sync_http_clients() -> None:
+    """Close pooled synchronous local-backend connections."""
+    with _POOL_LOCK:
+        connections = [
+            connection
+            for values in _POOLED_CONNS.values()
+            for connection in values
+        ]
+        _POOLED_CONNS.clear()
+    for connection in connections:
+        try:
+            connection.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 __all__ = [
@@ -480,4 +565,6 @@ __all__ = [
     "post_sse",
     "async_post_json",
     "async_post_sse",
+    "close_async_http_clients",
+    "close_sync_http_clients",
 ]

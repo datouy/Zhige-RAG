@@ -35,6 +35,7 @@ DEFAULT_MAX_RETRIES = 2
 # 超时控制用的共享线程池。线程无法被强制中断，因此超时后放弃的是
 # "等待结果"，worker 线程会随解释器退出（daemon）。池只按需创建。
 _TIMEOUT_POOL: Optional[ThreadPoolExecutor] = None
+_TIMEOUT_POOL_LOCK = threading.Lock()
 
 
 def _detect_device(device: str) -> str:
@@ -70,13 +71,20 @@ def _get_timeout_pool() -> ThreadPoolExecutor:
     """
     global _TIMEOUT_POOL
     if _TIMEOUT_POOL is None:
-        max_workers = max(
-            2,
-            int(os.getenv("LLM_TIMEOUT_POOL_WORKERS", os.getenv("LLM_MAX_CONCURRENT", "4"))),
-        )
-        _TIMEOUT_POOL = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="llm-timeout"
-        )
+        with _TIMEOUT_POOL_LOCK:
+            if _TIMEOUT_POOL is None:
+                max_workers = max(
+                    2,
+                    int(
+                        os.getenv(
+                            "LLM_TIMEOUT_POOL_WORKERS",
+                            os.getenv("LLM_MAX_CONCURRENT", "4"),
+                        )
+                    ),
+                )
+                _TIMEOUT_POOL = ThreadPoolExecutor(
+                    max_workers=max_workers, thread_name_prefix="llm-timeout"
+                )
     return _TIMEOUT_POOL
 
 
@@ -277,15 +285,20 @@ class LocalLLM:
         prompt = self._build_prompt(messages)
         gen_cfg = generation or self.gen_cfg
         if stream:
-            return self._stream_generate(prompt, gen_cfg)
+            return self._stream_generate_with_gate(prompt, gen_cfg, timeout)
         return self._generate_with_timeout(prompt, gen_cfg, timeout)
 
-    def _generate_with_retry(self, prompt: str, gen_cfg: GenerationConfig) -> str:
+    def _generate_with_retry(
+        self,
+        prompt: str,
+        gen_cfg: GenerationConfig,
+        generation_id: Optional[int] = None,
+    ) -> str:
         """带重试的生成方法，处理临时性失败。"""
         last_error = None
         for attempt in range(self.max_retries + 1):
             try:
-                return self._generate(prompt, gen_cfg)
+                return self._generate(prompt, gen_cfg, generation_id)
             except Exception as exc:
                 last_error = exc
                 if attempt < self.max_retries:
@@ -299,65 +312,63 @@ class LocalLLM:
     def _generate_with_timeout(self, prompt: str, gen_cfg: GenerationConfig, timeout: float) -> str:
         """带超时的生成方法。
 
-        P1-5 修复：超时度量不准确
-        - 问题：future.result(timeout) 把排队时间计入超时
-        - 方案：在任务开始时记录时刻，只度量真正的生成耗时
-        
         说明：之前这里用 ``signal.alarm/SIGALRM`` 实现，但 Windows 上根本没有
         ``alarm``，且 signal 处理器只能在主线程生效（FastAPI 的同步端点跑在
         线程池里），因此跨平台一律改为线程池 + ``future.result(timeout)``。
         超时后放弃等待并抛出 :class:`TimeoutError`；推理线程本身无法被强制
-        中断，作为 daemon 线程随进程退出。
+        中断，但会设置 generate 停止条件，让模型在当前 token 边界结束。
         """
         gate = get_llm_call_gate()
         pool = _get_timeout_pool()
-        
-        # P1-5 修复：使用队列传递开始时间，排除排队延迟
-        import queue
-        start_queue: queue.Queue = queue.Queue(maxsize=1)
-
-        def _run(generation_id: int) -> str:
-            # 任务真正开始时记录时刻
-            start_queue.put(time.time())
-            return self._generate_with_retry(prompt, gen_cfg)
-
-        submit_time = time.time()
         generation_id = self._register_generation()
-        future = pool.submit(_run, generation_id)
         stop_flag = _TimeoutStopFlag(self, generation_id)
-        
         try:
-            # 等待任务开始（最多等 timeout）
-            try:
-                actual_start = start_queue.get(timeout=timeout)
-                # 计算剩余超时时间（排除排队时间）
-                elapsed_queue = actual_start - submit_time
-                remaining_timeout = max(0.1, timeout - elapsed_queue)
-            except queue.Empty:
-                # 排队超时
-                future.cancel()
-                logger.warning("LLM 任务排队超时（%.1f 秒）", timeout)
-                raise TimeoutError(f"LLM 任务排队超时（{timeout}s）") from None
-            
-            # 等待实际生成完成（只计生成时间），同时持有全局 LLM 并发闸。
-            with gate.blocking(timeout=remaining_timeout):
+            # Acquire the shared inference permit before submitting any work.
+            # Otherwise ThreadPoolExecutor's unbounded internal queue can grow
+            # before the model gate has a chance to reject or queue callers.
+            with gate.blocking(timeout=timeout):
                 self._increment_active_generate()
                 try:
-                    return future.result(timeout=remaining_timeout)
+                    future = pool.submit(
+                        self._generate_with_retry, prompt, gen_cfg, generation_id
+                    )
+                    try:
+                        return future.result(timeout=timeout)
+                    except FuturesTimeoutError:
+                        future.cancel()
+                        logger.warning("LLM 生成超时（%.1f 秒）", timeout)
+                        raise TimeoutError(
+                            f"LLM 生成超时（{timeout}s）"
+                        ) from None
                 finally:
                     stop_flag.request_stop()
                     self._unregister_generation(generation_id)
                     self._decrement_active_generate()
-        except FuturesTimeoutError:
-            future.cancel()
-            logger.warning("LLM 生成超时（%.1f 秒）", timeout)
-            raise TimeoutError(f"LLM 生成超时（{timeout}s）") from None
+        finally:
+            stop_flag.request_stop()
 
-    def _generate(self, prompt: str, gen_cfg: GenerationConfig) -> str:
+    def _stream_generate_with_gate(
+        self,
+        prompt: str,
+        gen_cfg: GenerationConfig,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> Generator[str, None, None]:
+        """Hold one shared inference permit for the complete streamed answer."""
+        with get_llm_call_gate().blocking(timeout=timeout):
+            yield from self._stream_generate(prompt, gen_cfg)
+
+    def _generate(
+        self,
+        prompt: str,
+        gen_cfg: GenerationConfig,
+        generation_id: Optional[int] = None,
+    ) -> str:
         import torch  # type: ignore
 
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.model.device)
-        generation_id = self._register_generation()
+        owned_generation_id = generation_id is None
+        if generation_id is None:
+            generation_id = self._register_generation()
         with Timer("llm generate"):
             with torch.no_grad():
                 output_ids = self.model.generate(
@@ -372,7 +383,8 @@ class LocalLLM:
                 )
         new_ids = output_ids[0][inputs["input_ids"].shape[1] :]
         text = self.tokenizer.decode(new_ids, skip_special_tokens=True)
-        self._unregister_generation(generation_id)
+        if owned_generation_id:
+            self._unregister_generation(generation_id)
         return text.strip()
 
     def _stream_generate(self, prompt: str, gen_cfg: GenerationConfig) -> Generator[str, None, None]:

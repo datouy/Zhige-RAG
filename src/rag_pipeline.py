@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 import re
 import threading
 import time
@@ -25,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from .embeddings import EmbeddingModel
+from .bounded_executor import BoundedThreadPool, WorkPoolBackpressureError
 from .circuit_breaker import CircuitBreakerOpenError
 from .extractive_answer import (
     assess_extractive_evidence,
@@ -53,7 +55,7 @@ from .retrieval_utils import (
 )
 from .reranker import BgeReranker
 from .utils import Timer, get_logger, load_config, merge_dict
-from .vector_store import ChromaStore, Hit, hybrid_kwargs
+from .vector_store import BaseVectorStore, Hit, create_vector_store, hybrid_kwargs
 from .verifier import has_hard_verification_defect
 from .cache import (
     build_shared_cache,
@@ -64,6 +66,80 @@ from .cache import (
 )
 
 logger = get_logger("rag_pipeline")
+
+_RAG_WORK_POOL: Optional[BoundedThreadPool] = None
+_RAG_WORK_POOL_LOCK = threading.Lock()
+_STREAM_PRODUCER_POOL: Optional[BoundedThreadPool] = None
+_STREAM_PRODUCER_POOL_LOCK = threading.Lock()
+
+
+def _get_rag_work_pool() -> BoundedThreadPool:
+    """Return one bounded fan-out pool shared by all RAG requests."""
+    global _RAG_WORK_POOL
+    if _RAG_WORK_POOL is None:
+        with _RAG_WORK_POOL_LOCK:
+            if _RAG_WORK_POOL is None:
+                workers = max(1, min(32, int(os.getenv("RAG_WORKERS", "4") or 4)))
+                pending = max(
+                    workers,
+                    min(256, int(os.getenv("RAG_MAX_PENDING", "64") or 64)),
+                )
+                timeout = max(
+                    0.1,
+                    float(os.getenv("RAG_QUEUE_TIMEOUT", "30") or 30),
+                )
+                _RAG_WORK_POOL = BoundedThreadPool(
+                    max_workers=workers,
+                    max_pending=pending,
+                    queue_timeout=timeout,
+                    thread_name_prefix="rag-fanout",
+                )
+    return _RAG_WORK_POOL
+
+
+def _get_stream_producer_pool() -> BoundedThreadPool:
+    """Return a bounded pool for synchronous pre-LLM stream producers."""
+    global _STREAM_PRODUCER_POOL
+    if _STREAM_PRODUCER_POOL is None:
+        with _STREAM_PRODUCER_POOL_LOCK:
+            if _STREAM_PRODUCER_POOL is None:
+                workers = max(
+                    1, min(32, int(os.getenv("RAG_STREAM_WORKERS", "4") or 4))
+                )
+                pending = max(
+                    workers,
+                    min(
+                        256,
+                        int(os.getenv("RAG_STREAM_MAX_PENDING", "64") or 64),
+                    ),
+                )
+                timeout = max(
+                    0.1,
+                    float(os.getenv("RAG_STREAM_QUEUE_TIMEOUT", "30") or 30),
+                )
+                _STREAM_PRODUCER_POOL = BoundedThreadPool(
+                    max_workers=workers,
+                    max_pending=pending,
+                    queue_timeout=timeout,
+                    thread_name_prefix="rag-stream-producer",
+                )
+    return _STREAM_PRODUCER_POOL
+
+
+def shutdown_rag_work_pool() -> None:
+    """Stop accepting shared RAG fan-out work during application shutdown."""
+    global _RAG_WORK_POOL
+    with _RAG_WORK_POOL_LOCK:
+        pool = _RAG_WORK_POOL
+        _RAG_WORK_POOL = None
+    if pool is not None:
+        pool.shutdown(wait=False)
+    global _STREAM_PRODUCER_POOL
+    with _STREAM_PRODUCER_POOL_LOCK:
+        stream_pool = _STREAM_PRODUCER_POOL
+        _STREAM_PRODUCER_POOL = None
+    if stream_pool is not None:
+        stream_pool.shutdown(wait=False)
 
 _CLIENT_TZ = timezone(timedelta(hours=8))
 _MODEL_QUERY_RE = re.compile(
@@ -94,7 +170,7 @@ def _safe_stream_error(exc: BaseException) -> Dict[str, Any]:
     if isinstance(exc, CircuitBreakerOpenError):
         code = "generation_circuit_open"
         message = "生成模型暂时不可用，请稍后重试或切换摘录模式"
-    elif isinstance(exc, LLMConcurrencyLimitError):
+    elif isinstance(exc, (LLMConcurrencyLimitError, WorkPoolBackpressureError)):
         code = "generation_capacity_exhausted"
         message = "生成服务当前繁忙，请稍后重试"
     elif isinstance(exc, LLMConcurrencyTimeoutError):
@@ -257,7 +333,7 @@ class RAGPipeline:
     Args:
         config: 已合并的配置 dict。
         embedding: EmbeddingModel 实例。
-        vector_store: ChromaStore 实例。
+        vector_store: Chroma / pgvector 向量库实例。
         llm: LocalLLM 实例。
         reranker: 可选 BgeReranker 实例。
         prompts: PromptTemplate 实例。
@@ -270,7 +346,7 @@ class RAGPipeline:
         self,
         config: Dict[str, Any],
         embedding: EmbeddingModel,
-        vector_store: ChromaStore,
+        vector_store: BaseVectorStore,
         llm: LocalLLM,
         reranker: Optional[BgeReranker] = None,
         prompts: Optional[PromptTemplate] = None,
@@ -995,25 +1071,20 @@ class RAGPipeline:
             # P0 并发：多路召回各自编码+检索，串行 for 会累加每路 embedding
             # encode 与 Chroma 查询延迟。ONNX InferenceSession 与 tokenizers
             # 的 Tokenizer 均线程安全，缓存由 _retrieval_cache_lock 串行保护。
-            from concurrent.futures import ThreadPoolExecutor
-
             queries = [
                 (self._apply_query_instruction(variant), variant)
                 for variant in variants
             ]
-            ranked_lists: List[List[Hit]] = []
-            with ThreadPoolExecutor(max_workers=max(1, min(len(queries), 4))) as pool:
-                for result in pool.map(
-                    lambda pair: self._cached_vector_query(
-                        pair[0],
-                        fetch_k,
-                        security_where,
-                        keyword_query=pair[1],
-                    ),
-                    queries,
-                ):
-                    if result:
-                        ranked_lists.append(result)
+            query_results = _get_rag_work_pool().map(
+                lambda pair: self._cached_vector_query(
+                    pair[0],
+                    fetch_k,
+                    security_where,
+                    keyword_query=pair[1],
+                ),
+                queries,
+            )
+            ranked_lists = [result for result in query_results if result]
             hits = self._rrf_fuse_variants(ranked_lists, fetch_k) if ranked_lists else []
         # 旧索引兼容：doc_status 过滤导致全空时回退一次（仅状态过滤，ACL 不回退）
         if (
@@ -1428,16 +1499,28 @@ class RAGPipeline:
         embedding = create_embedding(cfg.get("embedding", {}))
 
         # 2. Vector Store
-        vs = ChromaStore(
-            persist_directory=cfg["vector_store"]["persist_directory"],
+        vector_cfg = cfg.get("vector_store", {}) or {}
+        vs = create_vector_store(
+            backend=str(
+                os.getenv("VECTOR_STORE_BACKEND")
+                or vector_cfg.get("backend")
+                or "chroma"
+            ),
+            pgvector_dsn=str(
+                os.getenv("PGVECTOR_DSN")
+                or os.getenv("VECTOR_STORE_PGVECTOR_DSN")
+                or vector_cfg.get("pgvector_dsn")
+                or ""
+            ),
+            persist_directory=vector_cfg["persist_directory"],
             # 非 local 后端追加"后端+模型"指纹，避免换模型后与旧向量混库
             collection_name=embedding_collection_name(
-                cfg["vector_store"].get("collection_name", "chinese_rag_kb"),
+                vector_cfg.get("collection_name", "chinese_rag_kb"),
                 cfg.get("embedding", {}),
             ),
             embedding_model=embedding,
-            distance_fn=cfg["vector_store"].get("distance_fn", "cosine"),
-            **hybrid_kwargs(cfg.get("vector_store", {})),
+            distance_fn=vector_cfg.get("distance_fn", "cosine"),
+            **hybrid_kwargs(vector_cfg),
         )
 
         # 3. LLM（P1.4：共用 _build_llm_from_cfg）
@@ -1816,9 +1899,6 @@ class RAGPipeline:
         #
         # 旧的 inter_call_delay_sec（串行 sleep 防限流）随并行改造一并移除 ——
         # 它已无人读取，留着只会让人以为"调它能防限流"。
-        import concurrent.futures as _fut
-        max_workers = max(1, min(8, int(cfg.get("max_workers", 2) or 2)))
-
         def _summarize_one(args):
             idx, group = args
             piece = ""
@@ -1840,14 +1920,15 @@ class RAGPipeline:
             return "", False
 
         ordered_results: List[str] = [""] * len(groups)
-        with _fut.ThreadPoolExecutor(max_workers=max_workers) as ex:
-            for idx, (text, is_fallback) in zip(
-                range(1, len(groups) + 1), ex.map(_summarize_one, list(enumerate(groups, start=1)))
-            ):
-                if text:
-                    ordered_results[idx - 1] = text
-                    if is_fallback:
-                        fallback_groups += 1
+        summary_results = _get_rag_work_pool().map(
+            _summarize_one,
+            list(enumerate(groups, start=1)),
+        )
+        for idx, (text, is_fallback) in enumerate(summary_results, start=1):
+            if text:
+                ordered_results[idx - 1] = text
+                if is_fallback:
+                    fallback_groups += 1
         summaries = [s for s in ordered_results if s]
         if not summaries:
             return context_chunks
@@ -3132,8 +3213,11 @@ class RAGPipeline:
             finally:
                 _post(_SENTINEL)
 
-        producer = threading.Thread(target=_produce, daemon=True)
-        producer.start()
+        try:
+            producer_future = _get_stream_producer_pool().submit_nowait(_produce)
+        except WorkPoolBackpressureError:
+            cancelled.set()
+            raise
 
         try:
             while True:
@@ -3157,6 +3241,7 @@ class RAGPipeline:
             # 无论正常结束、客户端断连还是被取消，都要放行生产者：
             # 置取消标志 + 排空队列，让阻塞中的 put 立刻返回。
             cancelled.set()
+            producer_future.cancel()
             try:
                 while not queue.empty():
                     queue.get_nowait()
