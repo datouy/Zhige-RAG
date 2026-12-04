@@ -162,12 +162,21 @@ def get_model_settings(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "api_key": _mask(section.get("api_key", "")),
         }
 
+    from src.extensions import list_llm_providers
+
+    dynamic_llm_backends = sorted(
+        {*SUPPORTED_LLM_BACKENDS, *(item.name for item in list_llm_providers())}
+    )
+    llm_sections = {
+        name: _section(llm, name)
+        for name in dynamic_llm_backends
+        if name not in {"extractive", "local"}
+    }
     return {
         "llm": {
             "backend": llm.get("backend", "extractive"),
             "local": {"model": llm.get("model_name", ""), "device": llm.get("device", "auto")},
-            "ollama": _section(llm, "ollama"),
-            "openai": _section(llm, "openai"),
+            **llm_sections,
         },
         "embedding": {
             "backend": emb.get("backend", "onnx"),
@@ -186,7 +195,7 @@ def get_model_settings(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             "max_images_per_document": int(vision.get("max_images_per_document", 30) or 30),
         },
         "supports": {
-            "llm_backends": list(SUPPORTED_LLM_BACKENDS),
+            "llm_backends": dynamic_llm_backends,
             "embedding_backends": list(SUPPORTED_EMB_BACKENDS),
         },
         "overrides_active": bool(load_overrides()),
@@ -232,7 +241,10 @@ def update_model_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
     llm_backend = str(llm_in.get("backend") or "").strip().lower()
     emb_backend = str(emb_in.get("backend") or "").strip().lower()
     if llm_backend and llm_backend not in SUPPORTED_LLM_BACKENDS:
-        raise SettingsError(f"不支持的 LLM 后端：{llm_backend}")
+        from src.extensions import get_llm_provider
+
+        if get_llm_provider(llm_backend) is None:
+            raise SettingsError(f"不支持的 LLM 后端：{llm_backend}")
     if emb_backend and emb_backend not in SUPPORTED_EMB_BACKENDS:
         raise SettingsError(f"不支持的 Embedding 后端：{emb_backend}")
 

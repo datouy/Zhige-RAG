@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.db.models import User
 from src.middleware.identity import get_current_user
@@ -46,6 +46,7 @@ class BackendSection(BaseModel):
 
 class KindSettings(BaseModel):
     """一类组件（llm 或 embedding）的设置。"""
+    model_config = ConfigDict(extra="allow")
     backend: Optional[str] = Field(None, description="local | ollama | openai")
     ollama: Optional[BackendSection] = None
     openai: Optional[BackendSection] = None
@@ -86,6 +87,25 @@ async def api_get_model_settings(
         raise HTTPException(status_code=500, detail="读取模型设置失败") from exc
 
 
+@router.get("/api/v1/settings/providers", tags=["设置"])
+async def api_list_llm_providers(
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """List built-in and package-provided LLM provider factories."""
+    del current_user
+    from src.extensions import list_llm_providers
+    from src.llm_provider import SUPPORTED_BACKENDS
+
+    items = {name: "builtin" for name in SUPPORTED_BACKENDS}
+    items.update({item.name: item.source for item in list_llm_providers()})
+    return {
+        "providers": [
+            {"name": name, "source": items[name]} for name in sorted(items)
+        ],
+        "total": len(items),
+    }
+
+
 @router.put("/api/v1/settings/model", tags=["设置"])
 async def api_update_model_settings(
     body: ModelSettingsBody,
@@ -107,7 +127,7 @@ async def api_update_model_settings(
 
 
 @router.post("/api/v1/settings/model/test", tags=["设置"])
-async def api_test_model(
+def api_test_model(
     body: TestBody,
     current_user: User = Depends(require_admin_user),
 ) -> Dict[str, Any]:

@@ -25,6 +25,7 @@ from src.connectors.service import (
 )
 from src.db.database import get_db
 from src.db.models import ACLTemplate, SourceConnector, User
+from src.extensions import list_connector_types
 from src.kb_service import KBError, get_accessible_kb
 from src.middleware.identity import get_current_user
 from src.middleware.audit import AuditAction, get_audit_logger
@@ -36,7 +37,7 @@ router = APIRouter()
 
 class ConnectorCreateBody(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
-    kind: str = Field(..., pattern="^(github|s3|feishu|confluence)$")
+    kind: str = Field(..., min_length=1, max_length=64, pattern="^[A-Za-z0-9_-]+$")
     kb_id: str
     config: Dict[str, Any]
     enabled: bool = True
@@ -111,7 +112,7 @@ def list_connectors(
     )
     return {
         "connectors": [public_connector(row, include_config=True) for row in rows],
-        "supported_types": sorted(CONNECTOR_TYPES),
+        "supported_types": [item.name for item in list_connector_types()] or sorted(CONNECTOR_TYPES),
         "total": len(rows),
     }
 

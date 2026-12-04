@@ -16,6 +16,7 @@ from src.data_quality import run_data_pipeline
 from src.db.database import SessionLocal
 from src.db.models import ACLTemplate, DocumentRecord, SourceConnector
 from src.document_meta import enrich_file
+from src.extensions import get_connector_factory, register_connector
 from src.factories import TenantAwareFactory
 from src.secret_crypto import decrypt_secret, encrypt_secret
 from src.utils import ensure_dir, get_logger, resolve_path
@@ -37,9 +38,12 @@ CONNECTOR_TYPES = {
     "confluence": ConfluenceConnector,
 }
 
+for _kind, _factory in CONNECTOR_TYPES.items():
+    register_connector(_kind, _factory)
+
 
 def build_connector(kind: str, config: Dict[str, Any]):
-    connector_type = CONNECTOR_TYPES.get(str(kind or "").lower())
+    connector_type = get_connector_factory(str(kind or "").lower())
     if connector_type is None:
         raise ValueError("不支持的数据源类型")
     return connector_type(config)
