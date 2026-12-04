@@ -331,7 +331,7 @@ def delete_kb(db: Session, user_id: str, kb_id: str, cfg: Dict[str, Any]) -> Dic
         len(session_ids),
         removed_agents,
         kb.collection_name,
-        "已删除" if collection_removed else "本就不存在",
+        "已删除" if collection_removed else "删除失败（需对账重试）",
     )
     return {
         "deleted": kb.name,
@@ -343,54 +343,28 @@ def delete_kb(db: Session, user_id: str, kb_id: str, cfg: Dict[str, Any]) -> Dic
 
 
 def _drop_collection(collection_name: str, cfg: Dict[str, Any]) -> bool:
-    """删除 Chroma collection（不存在或失败返回 False，不阻塞主流程）。
+    """删除向量库 collection/table（幂等：不存在视为已删除）。
 
-    关键：**必须复用进程内已打开的 Chroma client**。Chroma 的 ``PersistentClient``
-    对同一 persist 目录在同一个进程里只允许存在一种配置实例，再建一个会直接抛
-    ``An instance of Chroma already exists ... with different settings`` ——
-    这正是"删除知识库后向量库仍在"的原因。
+    真实删除失败返回 False 并记录 error，供上层对账/重试；不再把失败误报成“本就不存在”。
+
+    工厂缓存避免为 Chroma 重复打开不同配置的 PersistentClient；pgvector
+    后端则由同一个 store 接口执行 ``DROP TABLE``。
     """
     if not collection_name:
         return False
 
     from src.factories import TenantAwareFactory
 
-    # 1) 优先取被删库自己的 store；否则退而取任意一个（它们共享同一 client）
-    client = None
     cached = TenantAwareFactory._chroma_stores.pop(collection_name, None)
-    if cached is not None:
-        client = getattr(cached, "client", None)
-    if client is None:
-        for store in list(TenantAwareFactory._chroma_stores.values()):
-            client = getattr(store, "client", None)
-            if client is not None:
-                break
-
-    # 2) 进程内确实没有打开的 client 时，才新建（配置需与 vector_store 一致）
-    if client is None:
-        try:
-            import chromadb
-            from chromadb.config import Settings
-
-            persist_dir = resolve_path(
-                (cfg.get("vector_store") or {}).get(
-                    "persist_directory", "data/chroma_db"
-                )
-            )
-            client = chromadb.PersistentClient(
-                path=str(persist_dir),
-                settings=Settings(anonymized_telemetry=False, allow_reset=False),
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("无法获取 Chroma client，跳过 collection 删除: %s", exc)
-            return False
-
     try:
-        client.delete_collection(collection_name)
-        logger.info("已删除 collection：%s", collection_name)
+        store = cached or TenantAwareFactory.get_chroma_store_by_name(
+            collection_name, cfg
+        )
+        store.drop_collection()
+        logger.info("已删除向量集合：%s", collection_name)
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("删除 collection %s 失败（可能本就不存在）: %s", collection_name, exc)
+        logger.error("删除 collection %s 失败: %s", collection_name, exc)
         return False
 
 
@@ -518,8 +492,13 @@ def append_message(
     sources: Optional[List[Any]] = None,
     verification: Optional[Dict[str, Any]] = None,
     timings: Optional[Dict[str, Any]] = None,
+    *,
+    commit: bool = True,
 ) -> ChatMessage:
-    """追加一条消息，并更新会话的统计与首条标题。"""
+    """追加一条消息，并更新会话的统计与首条标题。
+
+    ``commit=False`` 供调用方把用户与助手消息放进同一事务后统一提交。
+    """
     import json
 
     session = (
@@ -542,13 +521,25 @@ def append_message(
     )
     db.add(message)
 
-    session.message_count = (session.message_count or 0) + 1
-    session.last_message_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    # 原子更新计数与时间，避免并发“读-改-写”丢更新（SQLite/Postgres 均适用）
+    db.query(ChatSession).filter(
+        ChatSession.id == session_id, ChatSession.user_id == user_id
+    ).update(
+        {
+            ChatSession.message_count: ChatSession.message_count + 1,
+            ChatSession.last_message_at: now,
+            ChatSession.updated_at: now,
+        },
+        synchronize_session=False,
+    )
     # 首条用户消息自动成为标题（用户体验：无需手动命名）
     if role == "user" and (session.title in ("", "新会话")):
         session.title = _auto_title(content)
-    db.commit()
-    db.refresh(message)
+
+    if commit:
+        db.commit()
+        db.refresh(message)
     return message
 
 
@@ -561,17 +552,20 @@ def _auto_title(text: str) -> str:
 def list_messages(
     db: Session, user_id: str, session_id: str, limit: int = 100
 ) -> List[ChatMessage]:
-    """取会话内的消息（时间正序）。"""
+    """取会话内的消息（时间正序），按时间倒序 LIMIT 后反转，避免全量读取。"""
     get_session(db, user_id, session_id)  # 越权校验
-    rows = (
-        db.query(ChatMessage)
-        .filter(ChatMessage.session_id == session_id, ChatMessage.user_id == user_id)
-        .order_by(ChatMessage.created_at.asc())
-        .all()
+    query = db.query(ChatMessage).filter(
+        ChatMessage.session_id == session_id, ChatMessage.user_id == user_id
     )
-    if limit and len(rows) > limit:
-        rows = rows[-limit:]
-    return rows
+    if limit:
+        rows = (
+            query.order_by(ChatMessage.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+        rows.reverse()
+        return rows
+    return query.order_by(ChatMessage.created_at.asc()).all()
 
 
 __all__ = [

@@ -55,7 +55,7 @@ class LLMGenerationConfig(_StrictModel):
 class LLMConfig(_StrictModel):
     """LLM 配置模型。"""
     backend: str = Field("local", description="local / ollama / openai")
-    http_backend: str = Field("sync", description="sync / httpx（可选异步 HTTP 后端）")
+    http_backend: str = Field("httpx", description="httpx（默认） / sync（兼容后端）")
     ollama: Dict[str, Any] = Field(default_factory=dict)
     openai: Dict[str, Any] = Field(default_factory=dict)
     model_name: str = Field(..., description="模型名称或路径")
@@ -85,6 +85,7 @@ class EmbeddingConfig(_StrictModel):
     model_name: str = Field(..., description="Embedding 模型名称")
     device: str = Field("auto", description="设备类型")
     batch_size: int = Field(32, ge=1, le=256, description="批处理大小")
+    dim: int = Field(0, ge=0, description="向量维度；0 表示由本地模型元数据或首次编码探测")
     normalize_embeddings: bool = Field(True, description="是否归一化向量")
     max_seq_length: int = Field(512, ge=1, le=2048, description="最大序列长度")
     query_instruction: Optional[str] = Field(None, description="查询指令")
@@ -99,6 +100,7 @@ class VectorStoreConfig(_StrictModel):
     """向量存储配置模型。"""
     backend: str = Field("chroma", description="向量存储后端: chroma | pgvector")
     pgvector_dsn: str = Field("", description="pgvector 连接串，为空则用 chroma")
+    dim: int = Field(0, ge=0, description="pgvector 表维度；0 时读取 embedding 模型维度")
     collection_name: str = Field("chinese_rag_kb", description="集合名称")
     persist_directory: str = Field("data/chroma_db", description="持久化目录")
     distance_fn: str = Field("cosine", description="距离函数")
