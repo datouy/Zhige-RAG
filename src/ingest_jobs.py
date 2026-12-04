@@ -38,14 +38,46 @@ _EXECUTOR_LOCK = threading.Lock()
 _STATE_LOCK: Optional[FileLock] = None
 _STATE_LOCK_GUARD = threading.Lock()
 _OWNER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+_JOB_STORE = None
+_JOB_STORE_LOCK = threading.Lock()
 
 _MAX_JOBS = 200
 _MAX_PENDING = max(1, int(os.getenv("INGEST_MAX_PENDING", "100") or 100))
+_MAX_PENDING_PER_TENANT = max(
+    1, int(os.getenv("INGEST_MAX_PENDING_PER_TENANT", "25") or 25)
+)
 _STALE_SECONDS = max(60, int(os.getenv("INGEST_JOB_STALE_SECONDS", "3600") or 3600))
+_MAX_RETRIES = max(0, int(os.getenv("INGEST_MAX_RETRIES", "2") or 2))
+_RETRY_BACKOFF_SECONDS = max(
+    0.0, float(os.getenv("INGEST_RETRY_BACKOFF_SECONDS", "5") or 5)
+)
 _STATE_LOCK_TIMEOUT = max(
     1.0, float(os.getenv("INGEST_STATE_LOCK_TIMEOUT", "30") or 30)
 )
-_TERMINAL = {"done", "failed", "interrupted"}
+_TERMINAL = {"done", "failed", "interrupted", "dead_letter"}
+
+
+def job_backend() -> str:
+    """Return the configured task-state backend."""
+    value = os.getenv("INGEST_JOB_BACKEND", "json").strip().lower()
+    return "database" if value in {"database", "db", "postgres", "postgresql", "sqlite"} else "json"
+
+
+def _database_store():
+    global _JOB_STORE
+    if job_backend() != "database":
+        return None
+    with _JOB_STORE_LOCK:
+        if _JOB_STORE is None:
+            from src.ingest_job_store import DatabaseJobStore
+
+            _JOB_STORE = DatabaseJobStore(
+                max_pending=_MAX_PENDING,
+                max_pending_per_tenant=_MAX_PENDING_PER_TENANT,
+                stale_seconds=_STALE_SECONDS,
+                retry_backoff_seconds=_RETRY_BACKOFF_SECONDS,
+            )
+        return _JOB_STORE
 
 
 def execution_mode() -> str:
@@ -76,6 +108,10 @@ def _heartbeat_file() -> Path:
 
 def write_worker_heartbeat(worker_id: str) -> None:
     """Publish a lease for readiness checks of the isolated worker."""
+    store = _database_store()
+    if store is not None:
+        store.write_worker_heartbeat(worker_id)
+        return
     path = _heartbeat_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"worker_id": worker_id, "updated_at": time.time()}
@@ -89,6 +125,9 @@ def worker_health(max_age_seconds: float = 30.0) -> Dict[str, Any]:
     mode = execution_mode()
     if mode != "worker":
         return {"status": "not_required", "mode": mode}
+    store = _database_store()
+    if store is not None:
+        return {**store.worker_health(max_age_seconds), "mode": mode, "backend": "database"}
     path = _heartbeat_file()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -97,10 +136,11 @@ def worker_health(max_age_seconds: float = 30.0) -> Dict[str, Any]:
         return {
             "status": "healthy" if healthy else "stale",
             "mode": mode,
+            "backend": "json",
             "age_seconds": round(age, 1),
         }
     except Exception:
-        return {"status": "missing", "mode": mode}
+        return {"status": "missing", "mode": mode, "backend": "json"}
 
 
 def _state_lock() -> FileLock:
@@ -154,13 +194,27 @@ def _normalize_state(state: Dict[str, Dict[str, Any]]) -> bool:
     for job in state.values():
         status = str(job.get("status") or "")
         updated = float(job.get("updated_at") or 0)
-        if status not in _TERMINAL and now - updated > _STALE_SECONDS:
-            job.update(
-                status="interrupted",
-                stage="interrupted",
-                error=f"任务超过 {_STALE_SECONDS} 秒无进度更新，执行进程可能已退出",
-                updated_at=now,
-            )
+        if status == "running" and now - updated > _STALE_SECONDS:
+            retry_count = int(job.get("retry_count") or 0)
+            max_retries = int(job.get("max_retries", _MAX_RETRIES) or 0)
+            if retry_count < max_retries:
+                job.update(
+                    status="queued",
+                    stage="retrying",
+                    retry_count=retry_count + 1,
+                    owner=None,
+                    available_at=now + _RETRY_BACKOFF_SECONDS,
+                    error=f"任务超过 {_STALE_SECONDS} 秒无进度更新，已重新排队",
+                    updated_at=now,
+                )
+            else:
+                job.update(
+                    status="dead_letter",
+                    stage="dead_letter",
+                    owner=None,
+                    error=f"任务超过 {_STALE_SECONDS} 秒无进度更新，重试已耗尽",
+                    updated_at=now,
+                )
             changed = True
 
     if len(state) > _MAX_JOBS:
@@ -225,6 +279,44 @@ def _get_executor() -> ThreadPoolExecutor:
 def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> str:
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
+    meta = dict(meta or {})
+    job = {
+        "job_id": job_id,
+        "kind": kind,
+        "label": label,
+        "meta": meta,
+        "owner": _OWNER_ID,
+        "status": "queued",
+        "progress": 0.0,
+        "stage": "queued",
+        "result": None,
+        "error": None,
+        "retry_count": 0,
+        "max_retries": _MAX_RETRIES,
+        "available_at": now,
+        "created_at": now,
+        "updated_at": now,
+    }
+    store = _database_store()
+    if store is not None:
+        try:
+            store.create_job(
+                job,
+                tenant_id=str(meta.get("tenant_id") or meta.get("user_id") or "") or None,
+            )
+        except RuntimeError as exc:
+            if str(exc) == "ingest_tenant_queue_full":
+                raise IngestQueueFullError(
+                    f"当前租户入库任务已满（上限 {_MAX_PENDING_PER_TENANT}）"
+                ) from exc
+            if str(exc) == "ingest_queue_full":
+                raise IngestQueueFullError(
+                    f"入库队列已满（上限 {_MAX_PENDING}）"
+                ) from exc
+            raise
+        with _JOBS_LOCK:
+            _JOBS[job_id] = dict(job)
+        return job_id
     with _state_lock():
         state = _read_state_unlocked()
         _normalize_state(state)
@@ -247,20 +339,19 @@ def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> 
             if len(state) >= _MAX_JOBS:
                 raise IngestQueueFullError("任务数已达上限，且无可淘汰的已完成任务")
 
-        job = {
-            "job_id": job_id,
-            "kind": kind,
-            "label": label,
-            "meta": meta or {},
-            "owner": _OWNER_ID,
-            "status": "queued",
-            "progress": 0.0,
-            "stage": "queued",
-            "result": None,
-            "error": None,
-            "created_at": now,
-            "updated_at": now,
-        }
+        tenant_id = str(meta.get("tenant_id") or meta.get("user_id") or "")
+        if tenant_id:
+            tenant_pending = sum(
+                1
+                for item in state.values()
+                if item.get("status") not in _TERMINAL
+                and str((item.get("meta") or {}).get("tenant_id") or (item.get("meta") or {}).get("user_id") or "")
+                == tenant_id
+            )
+            if tenant_pending >= _MAX_PENDING_PER_TENANT:
+                raise IngestQueueFullError(
+                    f"当前租户入库任务已满（{tenant_pending}/{_MAX_PENDING_PER_TENANT}）"
+                )
         state[job_id] = job
         _write_state_unlocked(state)
     with _JOBS_LOCK:
@@ -268,20 +359,85 @@ def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> 
     return job_id
 
 
+def _public_job(job: Dict[str, Any]) -> Dict[str, Any]:
+    snapshot = dict(job)
+    checkpoint = snapshot.pop("checkpoint", None)
+    if isinstance(checkpoint, dict):
+        snapshot["checkpoint_stage"] = str(checkpoint.get("stage") or "")
+        snapshot["checkpoint_chunks"] = int(checkpoint.get("chunk_count") or 0)
+    return snapshot
+
+
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
+    store = _database_store()
+    if store is not None:
+        return store.get_job(job_id)
     state = _read_state()
     job = state.get(job_id)
     if job is not None:
-        return dict(job)
+        return _public_job(job)
     with _JOBS_LOCK:
         local = _JOBS.get(job_id)
-        return dict(local) if local else None
+        return _public_job(local) if local else None
 
 
-def update_job(job_id: str, **fields: Any) -> bool:
+def update_job(
+    job_id: str,
+    *,
+    expected_owner: Optional[str] = None,
+    **fields: Any,
+) -> bool:
     """Update a durable job; exported for the isolated worker process."""
+    store = _database_store()
+    if store is not None:
+        return store.update_job(
+            job_id,
+            expected_owner=expected_owner,
+            **fields,
+        )
+    if expected_owner is not None:
+        with _state_lock():
+            state = _read_state_unlocked()
+            job = state.get(job_id)
+            if (
+                job is None
+                or job.get("status") in _TERMINAL
+                or str(job.get("owner") or "") != str(expected_owner)
+            ):
+                return False
+            job.update(fields)
+            job["updated_at"] = time.time()
+            snapshot = dict(job)
+            _write_state_unlocked(state)
+        with _JOBS_LOCK:
+            _JOBS[job_id] = snapshot
+        return True
     _update(job_id, **fields)
     return get_job(job_id) is not None
+
+
+def touch_job(job_id: str, owner: str) -> bool:
+    """Renew the current worker lease for a long-running job."""
+    store = _database_store()
+    if store is not None:
+        return store.touch_job(job_id, owner)
+    now = time.time()
+    with _state_lock():
+        state = _read_state_unlocked()
+        job = state.get(job_id)
+        if (
+            job is None
+            or job.get("status") != "running"
+            or str(job.get("owner") or "") != str(owner)
+        ):
+            return False
+        job["updated_at"] = now
+        _write_state_unlocked(state)
+    with _JOBS_LOCK:
+        local = _JOBS.get(job_id)
+        if local is not None:
+            local["updated_at"] = now
+    return True
 
 
 def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
@@ -290,6 +446,9 @@ def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
     The file lock spans read, status transition and atomic replace, so two
     independently started worker processes cannot execute the same job.
     """
+    store = _database_store()
+    if store is not None:
+        return store.claim_next(worker_id, _RETRY_BACKOFF_SECONDS)
     now = time.time()
     with _state_lock():
         state = _read_state_unlocked()
@@ -299,6 +458,8 @@ def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
                 (job_id, job)
                 for job_id, job in state.items()
                 if str(job.get("status") or "") == "queued"
+                and float(job.get("available_at") or job.get("created_at") or 0)
+                <= now
             ),
             key=lambda item: float(item[1].get("created_at") or 0),
         )
@@ -321,14 +482,31 @@ def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
     return claimed
 
 
-def list_jobs(limit: int = 50, status: Optional[str] = None) -> List[Dict[str, Any]]:
-    """返回所有 worker 的最近任务快照，时间倒序。"""
+def list_jobs(
+    limit: int = 50,
+    status: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """返回所有 worker 的最近任务快照，时间倒序。
+
+    指定 ``user_id`` 时仅返回该用户的任务（按 ``meta.user_id`` 隔离），
+    无归属的旧任务不会出现在普通用户的列表中。
+    """
+    store = _database_store()
+    if store is not None:
+        return store.list_jobs(limit=limit, status=status, user_id=user_id)
     capped = max(1, min(int(limit), 200))
     state = _read_state()
     jobs = [
         (index, job_id, job)
         for index, (job_id, job) in enumerate(state.items())
     ]
+    if user_id is not None:
+        jobs = [
+            item
+            for item in jobs
+            if (item[2].get("meta") or {}).get("user_id") == user_id
+        ]
     if status:
         jobs = [item for item in jobs if item[2].get("status") == status]
     jobs.sort(
@@ -339,7 +517,7 @@ def list_jobs(limit: int = 50, status: Optional[str] = None) -> List[Dict[str, A
         ),
         reverse=True,
     )
-    return [dict(job) for _, _, job in jobs[:capped]]
+    return [_public_job(job) for _, _, job in jobs[:capped]]
 
 
 def _update(job_id: str, **fields: Any) -> None:
@@ -363,6 +541,63 @@ def _update(job_id: str, **fields: Any) -> None:
         if local is not None:
             local.update(fields)
             local["updated_at"] = now
+
+
+def fail_job(
+    job_id: str,
+    error: str,
+    *,
+    retryable: bool = True,
+    expected_owner: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Record a failed attempt and requeue or dead-letter it."""
+    store = _database_store()
+    if store is not None:
+        return store.fail_job(
+            job_id,
+            error,
+            retryable=retryable,
+            retry_backoff_seconds=_RETRY_BACKOFF_SECONDS,
+            expected_owner=expected_owner,
+        )
+    with _state_lock():
+        state = _read_state_unlocked()
+        job = state.get(job_id)
+        if job is None:
+            return {
+                "status": "missing" if expected_owner is None else "lease_lost",
+                "retry_count": 0,
+            }
+        if expected_owner is not None and (
+            job.get("status") != "running"
+            or str(job.get("owner") or "") != str(expected_owner)
+        ):
+            return {"status": "lease_lost", "retry_count": int(job.get("retry_count") or 0)}
+        retry_count = int(job.get("retry_count") or 0)
+        can_retry = retryable and retry_count < int(job.get("max_retries", _MAX_RETRIES) or 0)
+        now = time.time()
+        if can_retry:
+            job.update(
+                status="queued",
+                stage="retrying",
+                retry_count=retry_count + 1,
+                owner=None,
+                available_at=now + _RETRY_BACKOFF_SECONDS,
+            )
+        else:
+            job.update(
+                status="dead_letter" if retryable else "failed",
+                stage="dead_letter" if retryable else "failed",
+                owner=None,
+                available_at=now,
+            )
+        job["error"] = str(error)[:2000]
+        job["updated_at"] = now
+        snapshot = dict(job)
+        _write_state_unlocked(state)
+    with _JOBS_LOCK:
+        _JOBS[job_id] = dict(snapshot)
+    return snapshot
 
 
 def submit(
@@ -397,12 +632,7 @@ def submit(
             logger.info("入库任务完成 %s: %s", job_id, result)
         except Exception as exc:  # noqa: BLE001
             logger.error("入库任务失败 %s: %s", job_id, exc)
-            _update(
-                job_id,
-                status="failed",
-                stage="failed",
-                error=str(exc)[:2000],
-            )
+            fail_job(job_id, str(exc), retryable=True)
         finally:
             with _JOBS_LOCK:
                 _FUTURES.pop(job_id, None)
@@ -475,8 +705,20 @@ def shutdown(wait: bool = False) -> None:
             logger.warning("入库线程池关闭失败: %s", exc)
 
 
-def stats() -> Dict[str, Any]:
+def stats(user_id: Optional[str] = None) -> Dict[str, Any]:
+    store = _database_store()
+    if store is not None:
+        result = store.stats(user_id)
+        if user_id is None:
+            _publish_ingest_metrics(result["by_status"])
+        return result
     state = _read_state()
+    if user_id is not None:
+        state = {
+            job_id: job
+            for job_id, job in state.items()
+            if (job.get("meta") or {}).get("user_id") == user_id
+        }
     statuses: Dict[str, int] = {}
     for job in state.values():
         key = str(job.get("status") or "unknown")
@@ -486,17 +728,24 @@ def stats() -> Dict[str, Any]:
         "pending": _pending_count(state),
         "by_status": statuses,
     }
+    if user_id is None:
+        _publish_ingest_metrics(statuses)
+    return result
+
+
+def _publish_ingest_metrics(statuses: Dict[str, int]) -> None:
     try:
         from src.monitoring.metrics import metrics_collector
 
         metrics_collector.update_ingest_queue(statuses)
     except Exception:
         pass
-    return result
 
 
 def _recover() -> None:
     """启动时读取共享任务表；只中断超过租约时限的遗留任务。"""
+    if job_backend() == "database":
+        return
     try:
         state = _read_state()
         with _JOBS_LOCK:
@@ -516,11 +765,14 @@ __all__ = [
     "create_job",
     "dispatch",
     "execution_mode",
+    "fail_job",
     "get_job",
+    "job_backend",
     "list_jobs",
     "shutdown",
     "stats",
     "submit",
+    "touch_job",
     "update_job",
     "worker_health",
     "write_worker_heartbeat",

@@ -101,16 +101,26 @@ def _split_into_sentences(text: str) -> List[str]:
     if not text:
         return []
     
-    # 找所有句子
-    sentences = []
-    pattern = rf'([^{re.escape(_ALL_SENTENCE_END)}]*[{re.escape(_ALL_SENTENCE_END)}])'
-    parts = re.findall(pattern, text)
-    
-    consumed = sum(len(p) for p in parts)
-    tail = text[consumed:].strip()
+    # Linear scan avoids catastrophic backtracking for large tabular text with
+    # thousands of newline-separated cells and few sentence-ending marks.
+    endings = set(_ALL_SENTENCE_END)
+    parts: List[str] = []
+    start = 0
+    index = 0
+    while index < len(text):
+        if text[index] not in endings:
+            index += 1
+            continue
+        index += 1
+        while index < len(text) and text[index] in endings:
+            index += 1
+        parts.append(text[start:index])
+        start = index
+    tail = text[start:].strip()
     if tail:
         parts.append(tail)
     
+    sentences: List[str] = []
     for p in parts:
         s = p.replace(_DECIMAL_DOT_TOKEN, ".").strip()
         if s:

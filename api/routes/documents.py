@@ -16,18 +16,25 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
 
 from api.deps import get_runtime_config, get_runtime_pipeline, get_splitter
 from src.data_quality import run_data_pipeline
 from src.db.database import get_db
 from src.db.models import DocumentRecord, GovernanceReminder, User
-from src.document_files import DocumentFileError, find_original_document
 from src.document_loader import load_document
 from src.document_meta import enrich_file
 from src.factories import TenantAwareFactory
 from src.middleware.audit import AuditAction, get_audit_logger
 from src.middleware.identity import get_current_user
 from src.pdf_layout import parse_bbox, render_pdf_page_png
+from src.raw_storage import (
+    MaterializedRawFile,
+    RawObjectMissing,
+    RawStorageError,
+    build_raw_storage,
+    parse_raw_storage_history,
+)
 from src.team_auth import has_role, require_editor
 from src.utils import get_logger, resolve_path
 
@@ -40,6 +47,64 @@ from .chat import (
 
 logger = get_logger("api.routes.documents")
 router = APIRouter()
+
+
+def _legacy_raw_file(cfg: Dict[str, Any], user_id: str, source: str) -> Optional[Path]:
+    """Return only the exact pre-object-storage path for backward compatibility."""
+    source = str(source or "").strip()
+    if not source or "://" in source:
+        return None
+    name = Path(source).name
+    if not name or name != source or name in {".", ".."}:
+        raise HTTPException(status_code=400, detail="原始文件路径不合法")
+    raw_base = (
+        resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
+        / user_id[:8]
+    ).resolve()
+    candidate = (raw_base / name).resolve()
+    if not candidate.is_relative_to(raw_base):
+        raise HTTPException(status_code=400, detail="原始文件路径不合法")
+    return candidate if candidate.is_file() else None
+
+
+def _materialize_raw_document(
+    cfg: Dict[str, Any],
+    record: DocumentRecord,
+    *,
+    kb_id: str,
+) -> tuple[Any, MaterializedRawFile, str]:
+    """Resolve a document's raw object, falling back to the legacy local layout."""
+    storage = build_raw_storage(cfg)
+    key = str(record.raw_storage_key or "").strip()
+    if not key:
+        try:
+            key = storage.key_for(record.user_id, kb_id, record.source)
+        except RawStorageError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        return storage, storage.materialize(key), key
+    except RawObjectMissing:
+        legacy = _legacy_raw_file(cfg, record.user_id, record.source)
+        if legacy is not None:
+            return storage, MaterializedRawFile(path=legacy, temporary=False), ""
+        raise HTTPException(status_code=404, detail="原始文件不可用") from None
+    except RawStorageError as exc:
+        raise HTTPException(status_code=500, detail="读取原始文件失败") from exc
+
+
+def _raw_storage_keys_for_purge(record: DocumentRecord, fallback_key: str) -> list[str]:
+    """Return every object key owned by this document's upload history."""
+    return list(
+        dict.fromkeys(
+            key
+            for key in [
+                str(record.raw_storage_key or "").strip(),
+                fallback_key,
+                *parse_raw_storage_history(record.superseded_raw_storage_keys_json),
+            ]
+            if key
+        )
+    )
 
 
 # =========================== Documents ===========================
@@ -180,7 +245,7 @@ async def get_document_chunks(
         kb = _resolve_kb(user, cfg, kb_id)
         store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
 
-        def _fetch() -> Dict[str, Any]:
+        def _fetch() -> list[Any]:
             from src.vector_store import build_security_where
 
             security_where = build_security_where(
@@ -188,26 +253,17 @@ async def get_document_chunks(
                 status_filter=not has_role(user, "editor"),
                 acl_groups=_allowed_groups(user),
             )
-            return store.collection.get(
+            return store.get_source_chunks(
+                doc_id,
                 where=security_where,
-                include=["documents", "metadatas"],
                 limit=limit,
             )
 
         result = await run_in_threadpool(_fetch)
-        chunks: List[Dict[str, Any]] = []
-        for i, (doc, meta) in enumerate(
-            zip(result.get("documents", []), result.get("metadatas", []))
-        ):
-            chunks.append(
-                {
-                    "id": result["ids"][i]
-                    if "ids" in result and i < len(result["ids"])
-                    else f"chunk_{i}",
-                    "text": doc,
-                    "metadata": meta,
-                }
-            )
+        chunks = [
+            {"id": hit.id, "text": hit.text, "metadata": hit.metadata}
+            for hit in result
+        ]
         return {"doc_id": doc_id, "chunks": chunks, "total": len(chunks)}
     except HTTPException:
         raise
@@ -239,10 +295,13 @@ async def get_document_file(
         )
         if record is None:
             raise HTTPException(status_code=404, detail="文档不存在")
-        raw_root = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
-        path = find_original_document(raw_root, kb["owner_id"], doc_id)
-        if path is None:
-            raise HTTPException(status_code=404, detail="原始文件不可用")
+        storage, materialized, _ = await run_in_threadpool(
+            _materialize_raw_document,
+            cfg,
+            record,
+            kb_id=kb["id"],
+        )
+        path = materialized.path
         media_type = {
             ".pdf": "application/pdf",
             ".txt": "text/plain; charset=utf-8",
@@ -265,11 +324,14 @@ async def get_document_file(
                 "Cache-Control": "private, no-store",
                 "X-Content-Type-Options": "nosniff",
             },
+            background=(
+                BackgroundTask(storage.cleanup, materialized)
+                if materialized.temporary
+                else None
+            ),
         )
     except HTTPException:
         raise
-    except DocumentFileError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("读取原始文件失败: %s", exc)
         raise HTTPException(status_code=500, detail="读取原始文件失败") from exc
@@ -300,15 +362,24 @@ async def get_document_page_image(
         )
         if record is None:
             raise HTTPException(status_code=404, detail="文档不存在")
-        raw_root = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
-        path = find_original_document(raw_root, kb["owner_id"], doc_id)
-        if path is None or path.suffix.lower() != ".pdf":
+        storage, materialized, _ = await run_in_threadpool(
+            _materialize_raw_document,
+            cfg,
+            record,
+            kb_id=kb["id"],
+        )
+        path = materialized.path
+        if path.suffix.lower() != ".pdf":
+            storage.cleanup(materialized)
             raise HTTPException(status_code=409, detail="该引用不是可预览的 PDF")
 
         def _render() -> bytes:
             return render_pdf_page_png(path, page, parse_bbox(bbox))
 
-        image = await run_in_threadpool(_render)
+        try:
+            image = await run_in_threadpool(_render)
+        finally:
+            storage.cleanup(materialized)
         return Response(
             content=image,
             media_type="image/png",
@@ -330,6 +401,122 @@ class ChunkUpdateBody(BaseModel):
     """P1-1 分块编辑：更新分块文本并重嵌。"""
 
     text: str = Field(..., min_length=1, description="新的分块文本")
+
+
+class BulkChunkItem(BaseModel):
+    id: Optional[str] = None
+    source_id: Optional[str] = None
+    text: str = Field(..., min_length=1, max_length=200000)
+
+
+class BulkChunkBody(BaseModel):
+    chunks: List[BulkChunkItem] = Field(..., min_length=1, max_length=5000)
+
+
+@router.put("/api/v1/documents/{record_id}/chunks", tags=["文档"])
+async def replace_document_chunks(
+    record_id: str,
+    body: BulkChunkBody,
+    current_user: User = Depends(require_editor),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Replace one document's chunk list atomically.
+
+    New items without ``id`` inherit metadata from ``source_id``; that makes
+    splitting and merging explicit while preserving source/ACL/page fields.
+    """
+    from src.text_splitter import Chunk
+
+    record, kb = _editable_document(db, current_user, record_id)
+    cfg = get_runtime_config()
+    store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
+    current = await run_in_threadpool(
+        store.get_source_chunks,
+        record.source,
+        limit=5001,
+    )
+    if len(current) > 5000:
+        raise HTTPException(status_code=409, detail="单文档超过 5000 个分块，请使用重新索引")
+    by_id = {hit.id: hit for hit in current}
+    submitted_ids = [item.id for item in body.chunks if item.id]
+    submitted_source_ids = [item.source_id for item in body.chunks if item.source_id]
+    if len(submitted_ids) != len(set(submitted_ids)):
+        raise HTTPException(status_code=422, detail="分块 id 不能重复")
+    unknown = sorted((set(submitted_ids) | set(submitted_source_ids)) - set(by_id))
+    if unknown:
+        raise HTTPException(status_code=409, detail=f"分块不存在或不属于该文档: {unknown[0]}")
+
+    fallback = dict((current[0].metadata if current else {}) or {})
+    fallback.update(
+        {
+            "source": record.source,
+            "kb_id": kb["id"],
+            "doc_status": record.doc_status or "active",
+            "acl": record.acl or "",
+        }
+    )
+    chunks: List[Any] = []
+    for index, item in enumerate(body.chunks):
+        text = item.text.strip()
+        if not text:
+            raise HTTPException(status_code=422, detail=f"第 {index + 1} 个分块内容为空")
+        base = by_id.get(item.id or "") or by_id.get(item.source_id or "")
+        metadata = dict(base.metadata or {}) if base is not None else dict(fallback)
+        metadata.update(
+            {
+                "source": record.source,
+                "kb_id": kb["id"],
+                "chunk_index": index,
+                "chunk_count": len(body.chunks),
+            }
+        )
+        chunks.append(Chunk(text=text, index=index, metadata=metadata))
+
+    report = {
+        "docs": 1,
+        "snapshot_version": True,
+        "actor_id": current_user.id,
+        "change_note": "分块编辑器批量更新",
+    }
+    try:
+        inserted = await run_in_threadpool(
+            store.replace_chunks_for_sources,
+            chunks,
+            [record.source],
+            lambda: _commit_ingestion_metadata(
+                record.user_id, chunks, report, kb["id"]
+            ),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("批量替换分块失败: %s", exc)
+        raise HTTPException(status_code=500, detail="批量替换分块失败") from exc
+    db.expire_all()
+    refreshed = db.query(DocumentRecord).filter(DocumentRecord.id == record_id).first()
+    _invalidate_document_runtime(kb)
+    try:
+        get_audit_logger().log(
+            AuditAction.DOCUMENT_REINDEX,
+            user_id=current_user.id,
+            resource=record_id,
+            details={
+                "source": record.source,
+                "before_chunks": len(current),
+                "after_chunks": len(chunks),
+                "operation": "chunk_bulk_replace",
+            },
+            db=db,
+        )
+    except Exception:
+        logger.debug("批量分块审计写入失败", exc_info=True)
+    return {
+        "id": record_id,
+        "source": record.source,
+        "chunks": len(chunks),
+        "inserted": int(inserted),
+        "chunk_count": int(refreshed.chunk_count or 0) if refreshed else len(chunks),
+    }
 
 
 @router.patch("/api/v1/documents/chunks/{chunk_id}", tags=["文档"])
@@ -357,20 +544,13 @@ async def update_document_chunk(
                 status_filter=False,
                 acl_groups=_allowed_groups(user),
             )
-            got = store.collection.get(
-                ids=[chunk_id],
-                where=security_where,
-                include=["documents", "metadatas", "embeddings"],
-            )
-            ids = got.get("ids") or []
-            if not ids:
+            current = store.get_chunk(chunk_id, where=security_where)
+            if current is None:
                 raise HTTPException(status_code=404, detail=f"分块不存在: {chunk_id}")
-            meta = (got.get("metadatas") or [{}])[0] or {}
+            meta = dict(current.metadata or {})
             new_text = body.text.strip()
-            vec = store.embedding_model.encode([new_text], batch_size=1).tolist()[0]
-            store.collection.upsert(ids=[chunk_id], documents=[new_text], embeddings=[vec], metadatas=[meta])
-            if store._bm25 is not None:
-                store._bm25.upsert_documents([chunk_id], [new_text], [meta])
+            if not store.update_chunk(chunk_id, new_text, meta):
+                raise HTTPException(status_code=404, detail=f"分块不存在: {chunk_id}")
             return {"id": chunk_id, "text": new_text, "metadata": meta}
 
         return await run_in_threadpool(_patch)
@@ -470,30 +650,56 @@ async def delete_document(
 
     record, kb = _editable_document(db, current_user, record_id)
     cfg = get_runtime_config()
-    store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
-    deleted_chunks = await run_in_threadpool(
-        store.delete_by_metadata, {"source": record.source}
-    )
     source_name = record.source
     owner_id = record.user_id
-    removed_raw = False
+
+    # 先完成存储配置与 key 校验，但真正的删除延迟到数据库事务成功之后，
+    # 避免“原文件已删、台账仍在”的不可逆不一致。
+    storage = None
+    raw_keys: list[str] = []
+    legacy_raw_candidate = None
     if purge_raw and not source_name.startswith(("http://", "https://")):
-        raw_base = (
-            resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
-            / owner_id[:8]
-        ).resolve()
-        candidate = (raw_base / Path(source_name)).resolve()
         try:
-            candidate.relative_to(raw_base)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="原始文件路径不合法") from None
-        if candidate.is_file():
-            candidate.unlink()
-            removed_raw = True
+            storage = build_raw_storage(cfg)
+            fallback_key = str(record.raw_storage_key or "").strip()
+            if not fallback_key:
+                fallback_key = storage.key_for(owner_id, kb["id"], source_name)
+            raw_keys = _raw_storage_keys_for_purge(record, fallback_key)
+        except RawStorageError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        legacy_raw_candidate = _legacy_raw_file(cfg, owner_id, source_name)
+
+    store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
+    deleted_chunks = await run_in_threadpool(
+        store.delete_by_metadata, {"source": source_name}
+    )
+
     db.delete(record)
     db.commit()
     refresh_kb_stats(db, owner_id, kb["id"])
     _invalidate_document_runtime(kb)
+
+    removed_raw = False
+    if storage is not None:
+        for raw_key in raw_keys:
+            try:
+                removed_raw = bool(
+                    await run_in_threadpool(storage.delete, raw_key)
+                ) or removed_raw
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "原始文件延迟清理失败 %s key=%s: %s",
+                    source_name,
+                    raw_key,
+                    exc,
+                )
+    if legacy_raw_candidate is not None and legacy_raw_candidate.is_file():
+        try:
+            await run_in_threadpool(legacy_raw_candidate.unlink)
+            removed_raw = True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("历史原始文件延迟清理失败 %s: %s", source_name, exc)
+
     try:
         get_audit_logger().log(
             AuditAction.DOCUMENT_DELETE,
@@ -530,25 +736,22 @@ async def reindex_document(
     cfg = get_runtime_config()
     if record.source.startswith(("http://", "https://")) or str(record.file_ext).lower() == ".url":
         raise HTTPException(status_code=409, detail="网页资料没有本地原文，请重新导入网址")
-    raw_base = (
-        resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
-        / record.user_id[:8]
-    ).resolve()
-    raw_path = (raw_base / Path(record.source)).resolve()
-    try:
-        raw_path.relative_to(raw_base)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="原始文件路径不合法") from None
-    if not raw_path.is_file():
-        raise HTTPException(status_code=409, detail="原始文件已不存在，请重新上传后再索引")
+    storage, materialized, raw_storage_key = await run_in_threadpool(
+        _materialize_raw_document,
+        cfg,
+        record,
+        kb_id=kb["id"],
+    )
+    raw_path = materialized.path
 
-    record.index_status = "reindexing"
-    record.last_index_error = None
-    db.commit()
     try:
+        record.index_status = "reindexing"
+        record.last_index_error = None
+        db.commit()
         docs = await run_in_threadpool(
             enrich_file,
             raw_path,
+            fallback_title=Path(record.source).stem,
             default_acl=cfg.get("data_quality", {}).get("default_acl", "*"),
             ocr_cfg=cfg.get("document_loader", {}).get("ocr") or {},
             xiaomi_cfg=cfg.get("document_loader", {}).get("xiaomi") or {},
@@ -565,7 +768,10 @@ async def reindex_document(
                 vision_cfg=cfg.get("document_loader", {}).get("vision") or {},
             )
         for doc in docs:
+            doc.metadata = dict(doc.metadata or {})
             doc.metadata["source"] = record.source
+            if raw_storage_key:
+                doc.metadata["filepath"] = f"raw://{raw_storage_key}"
             doc.metadata["title"] = record.title or doc.metadata.get("title") or record.source
             # 数据准入门只接受 active。重索引草稿/失效资料时先以 active 通过
             # 解析与切分，生成分块后再恢复台账中的真实业务状态，避免状态
@@ -629,3 +835,5 @@ async def reindex_document(
             db.commit()
         logger.error("重新索引文档失败: %s", exc)
         raise HTTPException(status_code=500, detail=f"重新索引失败：{exc}") from exc
+    finally:
+        storage.cleanup(materialized)

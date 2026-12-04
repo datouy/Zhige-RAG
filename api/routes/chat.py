@@ -46,6 +46,7 @@ from api.deps import (
 )
 from src.data_quality import run_data_pipeline
 from src.acl import apply_acl_template
+from src.bounded_executor import WorkPoolBackpressureError
 from src.db.database import SessionLocal, get_db
 from src.db.models import (
     DocumentAsset,
@@ -69,8 +70,13 @@ from src.middleware.identity import get_current_user
 from src.monitoring.metrics import metrics_collector
 from src.rag_pipeline import RAGPipeline
 from src.rate_limit import limiter
+from src.raw_storage import (
+    build_raw_storage,
+    merge_raw_storage_history,
+    stream_to_path,
+)
 from src.team_auth import require_editor
-from src.utils import SUPPORTED_EXTENSIONS, ensure_dir, get_logger, resolve_path
+from src.utils import SUPPORTED_EXTENSIONS, get_logger, resolve_path
 
 logger = get_logger("api.routes.chat")
 
@@ -83,6 +89,7 @@ _GENERATION_UNAVAILABLE_ERRORS = (
     CircuitBreakerOpenError,
     LLMConcurrencyLimitError,
     LLMConcurrencyTimeoutError,
+    WorkPoolBackpressureError,
 )
 
 
@@ -90,7 +97,7 @@ def _generation_failure_code(exc: BaseException) -> str:
     """Return a stable, non-sensitive code for audit and UI troubleshooting."""
     if isinstance(exc, CircuitBreakerOpenError):
         return "generation_circuit_open"
-    if isinstance(exc, LLMConcurrencyLimitError):
+    if isinstance(exc, (LLMConcurrencyLimitError, WorkPoolBackpressureError)):
         return "generation_capacity_exhausted"
     if isinstance(exc, LLMConcurrencyTimeoutError):
         return "generation_queue_timeout"
@@ -108,7 +115,7 @@ def _generation_failure_http(exc: BaseException) -> Optional[HTTPException]:
 
     code = _generation_failure_code(exc)
     retry_after = "10"
-    if isinstance(exc, LLMConcurrencyLimitError):
+    if isinstance(exc, (LLMConcurrencyLimitError, WorkPoolBackpressureError)):
         retry_after = "5"
     elif isinstance(exc, CircuitBreakerOpenError):
         retry_after = str(max(1, min(60, int(exc.remaining_timeout) + 1)))
@@ -116,7 +123,7 @@ def _generation_failure_http(exc: BaseException) -> Optional[HTTPException]:
         retry_after = "15"
 
     messages = {
-        "generation_capacity_exhausted": "生成服务当前繁忙，请稍后重试",
+        "generation_capacity_exhausted": "检索或生成服务当前繁忙，请稍后重试",
         "generation_queue_timeout": "等待生成服务超时，请稍后重试",
         "generation_timeout": "生成请求超时，请稍后重试",
         "generation_circuit_open": (
@@ -132,6 +139,22 @@ def _generation_failure_http(exc: BaseException) -> Optional[HTTPException]:
         headers={
             "Retry-After": retry_after,
             "X-Zhige-Error-Code": code,
+        },
+    )
+
+
+def _ingest_queue_failure_http(exc: BaseException) -> Optional[HTTPException]:
+    """Map durable-queue saturation to a retryable HTTP response."""
+    from src.ingest_jobs import IngestQueueFullError
+
+    if not isinstance(exc, IngestQueueFullError):
+        return None
+    return HTTPException(
+        status_code=429,
+        detail=str(exc),
+        headers={
+            "Retry-After": "5",
+            "X-Zhige-Error-Code": "ingest_capacity_exhausted",
         },
     )
 
@@ -344,27 +367,17 @@ def _save_upload_stream(file: UploadFile, dest: Path, max_bytes: int) -> int:
     P5 审计修复：之前 ``await file.read()`` 把整个上传一次性读进内存且无
     大小上限，一个 2GB 的 POST 即可打爆进程内存。
     """
-    size = 0
-    try:
-        with open(dest, "wb") as out:
-            while True:
-                chunk = file.file.read(_UPLOAD_CHUNK_SIZE)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > max_bytes:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"文件超过大小上限（{max_bytes // (1024 * 1024)} MB）",
-                    )
-                out.write(chunk)
-    except HTTPException:
-        dest.unlink(missing_ok=True)
-        raise
-    except Exception:
-        dest.unlink(missing_ok=True)
-        raise
-    return size
+    return stream_to_path(file, dest, max_bytes)
+
+
+def _apply_storage_source(
+    docs: List[Any], source_name: str, storage_key: str
+) -> None:
+    """Keep the user-visible source stable while parsing from a staging path."""
+    for doc in docs:
+        doc.metadata = dict(doc.metadata or {})
+        doc.metadata["source"] = source_name
+        doc.metadata["filepath"] = f"raw://{storage_key}"
 
 
 def _check_extension(filename: str) -> str:
@@ -422,6 +435,12 @@ def _register_documents(
     records: Dict[str, DocumentRecord] = {}
     for index, ((source, kb_id), source_chunks) in enumerate(grouped.items()):
         metadata = dict(source_chunks[0].metadata or {})
+        filepath = str(metadata.get("filepath") or "")
+        raw_storage_key = (
+            filepath.removeprefix("raw://")
+            if filepath.startswith("raw://") and len(filepath) > len("raw://")
+            else None
+        )
         content = "\n".join(str(chunk.text or "") for chunk in source_chunks)
         content_hash = (
             hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -436,6 +455,7 @@ def _register_documents(
             "department": str(metadata.get("department") or "") or None,
             "chunk_count": len(source_chunks),
             "file_ext": metadata.get("ext"),
+            "raw_storage_key": raw_storage_key,
             "content_hash": content_hash,
             "updated_at_source": _parse_datetime_safe(metadata.get("updated_at")),
             "index_status": "indexed",
@@ -477,11 +497,17 @@ def _register_documents(
             record = DocumentRecord(
                 user_id=user_id,
                 source=source,
+                superseded_raw_storage_keys_json="[]",
                 **values,
                 **governance_values,
             )
             db.add(record)
         else:
+            values["superseded_raw_storage_keys_json"] = merge_raw_storage_history(
+                record.superseded_raw_storage_keys_json,
+                record.raw_storage_key,
+                raw_storage_key,
+            )
             for key, value in {**values, **governance_values}.items():
                 setattr(record, key, value)
         records[source] = record
@@ -876,6 +902,12 @@ def _replace_changed_sources(
         user_id, kb_id, chunks
     )
     report["incremental"] = summary
+    _refresh_unchanged_raw_storage_keys(
+        user_id,
+        kb_id,
+        chunks,
+        changed_sources=set(changed_sources),
+    )
     if not changed_sources:
         return 0, summary
     _preserve_existing_governance(
@@ -892,6 +924,65 @@ def _replace_changed_sources(
         ),
     )
     return inserted, summary
+
+
+def _refresh_unchanged_raw_storage_keys(
+    user_id: str,
+    kb_id: str,
+    chunks: List[Any],
+    *,
+    changed_sources: set[str],
+) -> None:
+    """Point an unchanged document at the newest immutable upload object.
+
+    Content-identical re-uploads do not create a new vector version, but they
+    do create a new object key. Without this pointer update that upload would
+    become an unreferenced orphan immediately.
+    """
+    candidates: Dict[str, str] = {}
+    for chunk in chunks:
+        metadata = dict(getattr(chunk, "metadata", {}) or {})
+        source = str(metadata.get("source") or metadata.get("filepath") or "unknown")
+        filepath = str(metadata.get("filepath") or "")
+        if source in changed_sources or not filepath.startswith("raw://"):
+            continue
+        key = filepath.removeprefix("raw://").strip()
+        if key:
+            candidates[source] = key
+    if not candidates:
+        return
+
+    db = SessionLocal()
+    try:
+        records = {
+            row.source: row
+            for row in db.query(DocumentRecord)
+            .filter(
+                DocumentRecord.user_id == user_id,
+                DocumentRecord.kb_id == kb_id,
+                DocumentRecord.source.in_(candidates),
+            )
+            .all()
+        }
+        changed = False
+        for source, key in candidates.items():
+            record = records.get(source)
+            if record is None or str(record.raw_storage_key or "") == key:
+                continue
+            record.superseded_raw_storage_keys_json = merge_raw_storage_history(
+                record.superseded_raw_storage_keys_json,
+                record.raw_storage_key,
+                key,
+            )
+            record.raw_storage_key = key
+            changed = True
+        if changed:
+            db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 # =========================== Search ===========================
@@ -1192,7 +1283,7 @@ def chat_sync(
             try:
                 from src.kb_service import KBError, append_message
 
-                append_message(db, user.id, session_id, "user", body.query)
+                append_message(db, user.id, session_id, "user", body.query, commit=False)
                 append_message(
                     db,
                     user.id,
@@ -1202,11 +1293,14 @@ def chat_sync(
                     result.sources,
                     verification=result.verification,
                     timings=result.timings,
+                    commit=False,
                 )
+                db.commit()
             except KBError:
-                pass
+                db.rollback()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("会话消息落库失败（已忽略）: %s", exc)
+                db.rollback()
+                logger.warning("会话消息落库失败（已回滚）: %s", exc)
 
         verification = result.verification or {}
         if isinstance(verification, dict) and verification.get("refused"):
@@ -1434,37 +1528,37 @@ async def ingest_file(
     通过 ``GET /api/v1/ingest/jobs/{job_id}`` 轮询进度（50MB文件不再超时）。
     """
     user: User = current_user
+    storage = None
+    materialized = None
+    storage_key: Optional[str] = None
     try:
         cfg = get_runtime_config()
-
-        # 保存上传文件到用户隔离目录（文件名清洗，防路径遍历）
-        raw_dir = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
-        user_raw_dir = raw_dir / user.id[:8]
-        ensure_dir(user_raw_dir)
         safe_name = _safe_filename(file.filename)
         _check_extension(safe_name)
-        temp_path = user_raw_dir / safe_name
-
+        kb = _resolve_kb(
+            user,
+            cfg,
+            kb_id,
+            required_role="editor",
+            quota_scope="ingest",
+        )
+        storage = build_raw_storage(cfg)
+        storage_key = storage.key_for(
+            kb["owner_id"], kb["id"], safe_name, unique=True
+        )
         max_bytes = _get_upload_limit_mb(cfg) * 1024 * 1024
-        await run_in_threadpool(_save_upload_stream, file, temp_path, max_bytes)
+        await run_in_threadpool(storage.save_upload, file, storage_key, max_bytes)
 
         # P1 异步入库：background=true 时落盘后即返，后台线程做重活
         if background:
             from src.ingest_jobs import create_job, dispatch as _dispatch_job
 
-            _kb_early = _resolve_kb(
-                user,
-                cfg,
-                kb_id,
-                required_role="editor",
-                quota_scope="ingest",
-            )
+            _kb_early = kb
             _acl_policy = _resolve_ingest_acl_template(
                 user, _kb_early["id"], acl_template_id
             )
             _uid, _kbid, _cfg_snapshot = _kb_early["owner_id"], _kb_early["id"], dict(cfg)
             _orig_name = file.filename
-            _tmp = str(temp_path)
             job_id = create_job(
                 "file",
                 _orig_name or safe_name,
@@ -1473,7 +1567,8 @@ async def ingest_file(
                     "kb_name": _kb_early.get("name", ""),
                     "collection_name": _kb_early["collection_name"],
                     "owner_id": _uid,
-                    "path": _tmp,
+                    "storage_key": storage_key,
+                    "source_name": safe_name,
                     "user_id": user.id,
                     "actor_id": user.id,
                     "change_note": change_note,
@@ -1483,15 +1578,15 @@ async def ingest_file(
                 },
             )
 
-            def _bg_file(reporter) -> Dict[str, Any]:
-                from pathlib import Path as _P
+            def _run_bg_upload(reporter, parse_path: Path) -> Dict[str, Any]:
                 reporter(0.1, "parse")
                 _split = get_splitter(_cfg_snapshot)
                 ocr_c = (_cfg_snapshot.get("document_loader", {}).get("ocr")) or {}
                 xiaomi_c = (_cfg_snapshot.get("document_loader", {}).get("xiaomi")) or {}
                 vision_c = (_cfg_snapshot.get("document_loader", {}).get("vision")) or {}
                 docs = enrich_file(
-                    _P(_tmp),
+                    parse_path,
+                    fallback_title=Path(safe_name).stem,
                     default_acl=(
                         _acl_policy["acl"]
                         if _acl_policy
@@ -1503,13 +1598,14 @@ async def ingest_file(
                 )
                 if not docs:
                     docs = load_document(
-                        _P(_tmp),
+                        parse_path,
                         pdf_engine=_cfg_snapshot["document_loader"].get("pdf_engine", "pdfplumber"),
                         encoding=_cfg_snapshot["document_loader"].get("encoding", "utf-8"),
                         ocr_cfg=ocr_c,
                         xiaomi_cfg=xiaomi_c,
                         vision_cfg=vision_c,
                     )
+                _apply_storage_source(docs, safe_name, storage_key)
                 if _acl_policy:
                     apply_acl_template(docs, _acl_policy)
                 chunks, rep = run_data_pipeline(
@@ -1573,20 +1669,22 @@ async def ingest_file(
                         "unchanged": incremental["unchanged"],
                         "kb_id": _kbid, "data_quality": rep}
 
+            def _bg_file(reporter) -> Dict[str, Any]:
+                uploaded = storage.materialize(storage_key)
+                try:
+                    return _run_bg_upload(reporter, uploaded.path)
+                finally:
+                    storage.cleanup(uploaded)
+
             _dispatch_job(_bg_file, job_id)
             return {"job_id": job_id, "status": "queued",
                     "filename": file.filename, "kb_id": _kb_early["id"],
                     "poll": f"/api/v1/ingest/jobs/{job_id}"}
 
         splitter = get_splitter(cfg)
-        kb = _resolve_kb(
-            user,
-            cfg,
-            kb_id,
-            required_role="editor",
-            quota_scope="ingest",
-        )
         acl_policy = _resolve_ingest_acl_template(user, kb["id"], acl_template_id)
+        materialized = await run_in_threadpool(storage.materialize, storage_key)
+        upload_path = materialized.path
 
         def _parse_and_chunk() -> tuple:
             """数据层统一管线：元数据增强 → 深度清洗 → 去重 → 准入门 → 分块。
@@ -1598,7 +1696,8 @@ async def ingest_file(
             xiaomi_cfg = cfg.get("document_loader", {}).get("xiaomi") or {}
             vision_cfg = cfg.get("document_loader", {}).get("vision") or {}
             docs = enrich_file(
-                temp_path,
+                upload_path,
+                fallback_title=Path(safe_name).stem,
                 default_acl=(
                     acl_policy["acl"]
                     if acl_policy
@@ -1610,13 +1709,14 @@ async def ingest_file(
             )
             if not docs:
                 docs = load_document(
-                    temp_path,
+                    upload_path,
                     pdf_engine=cfg["document_loader"].get("pdf_engine", "pdfplumber"),
                     encoding=cfg["document_loader"].get("encoding", "utf-8"),
                     ocr_cfg=ocr_cfg,
                     xiaomi_cfg=xiaomi_cfg,
                     vision_cfg=vision_cfg,
                 )
+            _apply_storage_source(docs, safe_name, storage_key)
             if acl_policy:
                 apply_acl_template(docs, acl_policy)
             chunks, report = run_data_pipeline(
@@ -1629,7 +1729,6 @@ async def ingest_file(
 
         docs_count, all_chunks, report = await run_in_threadpool(_parse_and_chunk)
         if not all_chunks:
-            temp_path.unlink(missing_ok=True)
             gate = report.get("gate", {})
             if gate.get("rejected"):
                 raise HTTPException(
@@ -1702,26 +1801,46 @@ async def ingest_file(
     except HTTPException:
         raise
     except Exception as exc:
+        queue_error = _ingest_queue_failure_http(exc)
+        if queue_error is not None:
+            # No durable job references this immutable upload when creation
+            # fails, so remove it instead of leaking an orphan object.
+            if storage is not None and storage_key:
+                try:
+                    await run_in_threadpool(storage.delete, storage_key)
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    logger.warning(
+                        "入库队满后清理未引用原文失败 key=%s: %s",
+                        storage_key,
+                        cleanup_exc,
+                    )
+            raise queue_error from exc
         logger.error("文件入库失败: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        if storage is not None and materialized is not None:
+            storage.cleanup(materialized)
 
 
 @router.get("/api/v1/ingest/jobs", tags=["文档"])
 def ingest_job_list(
     limit: int = Query(50, ge=1, le=200),
-    status: Optional[str] = Query(None, pattern="^(queued|running|done|failed|interrupted)$"),
+    status: Optional[str] = Query(
+        None,
+        pattern="^(queued|running|retrying|done|failed|interrupted|dead_letter)$",
+    ),
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """最近入库任务；客户端任务中心和 AX 共用这一份稳定快照。"""
+    """最近入库任务；普通用户只看自己的任务，管理员可看全局。"""
     from src.ingest_jobs import list_jobs, stats
+    from src.team_auth import has_role
 
-    jobs = [
-        job
-        for job in list_jobs(limit=limit, status=status)
-        if not job.get("meta", {}).get("user_id")
-        or job["meta"]["user_id"] == current_user.id
-    ]
-    return {"jobs": jobs, "total": len(jobs), **stats()}
+    is_admin = has_role(current_user, "admin")
+    scope = stats(user_id=None if is_admin else current_user.id)
+    jobs = list_jobs(
+        limit=limit, status=status, user_id=None if is_admin else current_user.id
+    )
+    return {"jobs": jobs, **scope}
 
 
 @router.get("/api/v1/ingest/jobs/{job_id}", tags=["文档"])
@@ -1735,12 +1854,15 @@ def ingest_job_status(
     前端轮询本接口拿进度，done 后 result 即同步入库同款返回体。
     """
     from src.ingest_jobs import get_job
+    from src.team_auth import has_role
 
     job = get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"任务不存在: {job_id}")
     owner_id = job.get("meta", {}).get("user_id")
-    if owner_id and owner_id != current_user.id:
+    if not has_role(current_user, "admin") and (
+        not owner_id or owner_id != current_user.id
+    ):
         raise HTTPException(status_code=404, detail=f"任务不存在: {job_id}")
     return job
 
@@ -1997,6 +2119,9 @@ async def ingest_url(
     except HTTPException:
         raise
     except Exception as exc:
+        queue_error = _ingest_queue_failure_http(exc)
+        if queue_error is not None:
+            raise queue_error from exc
         logger.error("网页入库失败: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -2251,6 +2376,9 @@ async def ingest_directory(
     except HTTPException:
         raise
     except Exception as exc:
+        queue_error = _ingest_queue_failure_http(exc)
+        if queue_error is not None:
+            raise queue_error from exc
         logger.error("目录入库失败: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -2486,7 +2614,9 @@ async def websocket_chat(websocket: WebSocket):
                     try:
                         from src.kb_service import KBError, append_message
 
-                        append_message(db, user_id, session_id, "user", query)
+                        append_message(
+                            db, user_id, session_id, "user", query, commit=False
+                        )
                         append_message(
                             db,
                             user_id,
@@ -2496,11 +2626,14 @@ async def websocket_chat(websocket: WebSocket):
                             metadata_buf["sources"],
                             verification=metadata_buf["verification"],
                             timings=metadata_buf["timings"],
+                            commit=False,
                         )
+                        db.commit()
                     except KBError:
-                        pass
+                        db.rollback()
                     except Exception as exc:  # noqa: BLE001
-                        logger.warning("WS 会话消息落库失败（已忽略）: %s", exc)
+                        db.rollback()
+                        logger.warning("WS 会话消息落库失败（已回滚）: %s", exc)
                 verification = metadata_buf.get("verification") or {}
                 if isinstance(verification, dict) and verification.get("refused"):
                     _record_knowledge_gap(
