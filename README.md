@@ -1,730 +1,445 @@
-<div align="center">
-
 # 知阁 · Zhige
 
-**开箱即用的本地中文知识库 RAG 平台**
+> 开箱即用的本地中文知识库 RAG 平台。
 
-上传文档 → 自然语言提问 → 得到**带原文引用**的答案。
+**把制度、产品手册、合同、报告、表格和网页资料放进知识库，用自然语言提问，并回到原文核对答案。**
 
-[GitHub](https://github.com/datouy/Zhige-RAG) · [Gitee](https://gitee.com/tokyi/Zhige-RAG) · [架构](#架构) · [快速开始](#快速开始) · [质量与可观测性](#质量与可观测性)
-
-面向 **个人开发者** 与 **中小企业**。没有 GPU 也能跑。
-
-`Python 3.10+` · `FastAPI` · `ChromaDB` · `BM25 + 向量 + RRF 混合检索` · `多模型后端`
-
-</div>
+[GitHub](https://github.com/datouy/Zhige-RAG) · [Gitee](https://gitee.com/tokyi/Zhige-RAG) · [快速开始](#快速开始) · [功能说明](#功能说明) · [部署](#部署)
 
 <p align="center">
   <a href="docs/assets/zhige-demo-30s.mp4">
-    <img src="docs/assets/zhige-demo-preview.gif" alt="知阁 30 秒演示：载入资料、带引用回答、点回原文与无依据拒答" width="100%">
+    <img src="docs/assets/zhige-demo-preview.gif" alt="知阁演示：导入资料、提问、查看原文引用" width="100%">
   </a>
 </p>
 
 <p align="center">
-  <strong>30 秒看完：</strong>载入示例资料 → 带引用回答 → 点回原始段落 → 资料不足时明确拒答
-  ·
-  <a href="docs/assets/zhige-demo-30s.mp4">观看完整 MP4</a>
+  导入资料 → 直接提问 → 查看答案与原文引用 → 资料不足时明确拒答
 </p>
 
-> **轻量部署预设**：默认 `extractive + ONNX` 不需要生成式 LLM，也不依赖
-> PyTorch、CUDA 或重排权重。文档、向量和检索结果留在本机；只有显式切换到
-> `openai` 等远程后端时，选中的文本才会发送到对应服务。
+---
+
+## 知阁适合做什么
+
+知阁把分散在工作目录、网盘和业务系统里的资料整理成可检索的知识库，适合下面几类场景：
+
+- **个人资料库**：把论文、笔记、合同、产品说明集中起来，按问题查资料。
+- **团队知识库**：沉淀 SOP、研发文档、客服资料和项目记录，减少重复询问。
+- **企业文档问答**：在内部制度和业务资料中查找答案，并定位到原始段落或 PDF 页面。
+- **资料整理与追溯**：管理文档版本、审核状态、责任人、权限和过期提醒。
+- **网页资料归集**：搜索公开网页，选择有用内容批量导入当前知识库。
+- **文档型 Agent**：为 Agent 配置知识库、提示词和可用工具，完成带资料依据的多步问答。
 
 ---
 
-## 为什么做知阁
+## 功能说明
 
-搭一套能用的本地 RAG，通常卡在这三件事上：
+### 1. 中文文档问答
 
-1. **必须先搞定模型** —— 大部分开源方案默认要你预先下载 GB 级权重，没下完就跑不起来；
-2. **没有 GPU 就废了** —— 本地小模型效果有限，而接云端 API 又要改一堆代码；
-3. **文档进不来** —— 上传了 PDF，结果解析失败，或者检索出来答非所问。
+上传文档后，可以直接用中文提问。
 
-知阁把这三件事作为**默认路径**解决：
+知阁会先检索相关资料，再组织答案，并在答案中标注来源编号。点击引用可以查看对应原文片段；对于 PDF，还可以显示页码、版面位置和页面预览。
 
-- **默认无 LLM**：原文摘录 + 引用校验；需要生成式回答时再选本地权重 / Ollama / OpenAI 兼容 API；
-- **Embedding 同样可走 Ollama 或 API** —— 这意味着**完全不装 torch（省 2~3 GB）、不需要显卡**也能跑完整链路；
-- **检索用混合策略**（BM25 关键词 + 向量语义 + RRF 融合 + 可选重排），比单一向量检索稳得多；
-- 上手前先跑 `scripts/doctor.py`，它会直接告诉你缺什么、模型通不通、该怎么修。
+支持的文档格式包括：
 
----
+| 类型 | 格式 |
+| --- | --- |
+| 办公文档 | PDF、DOCX、PPTX、XLSX |
+| 文本资料 | Markdown、TXT、CSV、HTML |
+| 图片与扫描件 | JPG、JPEG、PNG、BMP、TIF、TIFF、WEBP |
 
-## 核心能力
+扫描件会使用 OCR 提取文字；混合型 PDF 可以逐页补齐扫描内容。
 
-| 能力 | 说明 |
-|------|------|
-| **混合检索** | BM25 关键词 + 稠密向量召回，RRF（K=60）倒数排名融合 |
-| **重排序** | 可选 bge 交叉编码重排，或 **d1 决策重排**（`score` 原语，毫秒级）；带最低相关度过滤（抑制"带引用的编造"） |
-| **d1 决策层** | 可选：用决策原语（`noul`/`choice`/`score`）增强**重排 / 意图路由 / Agent 工具调度 / 答案校验 / 检索充分性 / 差评分流 / 入库质检**七处；支持原生 d1-3B 或用现有本地模型模拟 |
-| **扫描件 OCR** | 图片型 PDF（扫描件 / 拍照件 / 传真件）自动补 OCR，**混合型 PDF 逐页补齐** |
-| **全网搜索与网页导入** | OpenSERP 聚合多搜索引擎；勾选候选后批量入库，也支持直接粘贴 URL；内置 SSRF 防护与浏览器渲染回退 |
-| **增量数据源** | GitHub / S3 兼容存储 / 飞书 Wiki / Confluence，加密保存凭据、按游标增量同步，并支持 Webhook 触发 |
-| **多知识库** | 按主题分库（人事制度 / 产品手册 / 客户合同），各自独立向量库，互不串数据 |
-| **会话管理** | 会话列表 / 自动标题 / 历史回看 / 重命名 / 删除，问答持久化 |
-| **知识图谱** | 可选 GraphRAG，支持 SQLite / Neo4j 双后端，含 Cypher 注入防护 |
-| **引文可验证** | 答案标注来源片段，并校验引用覆盖率；PDF 引用展示页码、版面坐标和高亮页面预览 |
-| **证据卡** | 每次回答展示可信状态、句子引用率、来源数、检索 / 首字 / 总耗时；拒答可直接补资料 |
-| **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话；提供 SCIM 2.0 用户同步 |
-| **质量闭环** | 差评分类与纠错、自动知识缺口、处理指派、审计和评估回归入口 |
-| **MCP 治理** | 非管理员新增连接进入审批队列；可选容器沙箱、无网络、只读挂载和远程 Docker 主机执行 |
-| **文档 ACL 模板** | 在知识库内复用文档可见分组与责任部门，入库时覆盖文档默认权限 |
-| **安全备份** | 一键备份数据库、向量库、原文、评估集和知识图谱；环境与模型密钥不打包，恢复需二次确认并重启应用 |
-| **多轮记忆** | 会话内短期记忆 + 跨会话长期记忆（支持显式"记住…"） |
-| **Agent** | 内置 ReAct 多步推理与工具调用 |
-| **多模型后端** | `local` / `ollama` / `openai`，LLM 与 Embedding 各自独立配置 |
-| **双界面** | Web 前端（`ui/web`）+ Streamlit 控制台（`ui/`），共用同一套 REST API |
-| **单节点生产配套** | 限流、审计日志、Prometheus 指标、健康/就绪探针与 k8s 清单 |
+### 2. 准确的资料检索
 
----
+知阁默认使用中文混合检索：
 
-## 架构
+- BM25 负责关键词召回；
+- 向量检索负责语义召回；
+- RRF 将两路结果融合；
+- 可按需启用交叉编码器重排；
+- 比较题和多条件问题会拆成多个子问题分别检索；
+- 命中结果会向相邻片段扩展，保留上下文。
 
-```
-                    ┌──────────────────────────────────────────┐
-                    │  入口：Web 前端 (/)  ·  Streamlit (:8501)  │
-                    │        REST API (:8000)  ·  WebSocket     │
-                    └───────────────────┬──────────────────────┘
-                                        │
-                    ┌───────────────────▼──────────────────────┐
-                    │  FastAPI（api/）                          │
-                    │  限流 · 审计 · 身份（本地 / 可选团队）      │
-                    └───────────────────┬──────────────────────┘
-                                        │
-        ┌───────────────────────────────▼───────────────────────────────┐
-        │  RAG Pipeline（src/rag_pipeline.py）                          │
-        │                                                               │
-        │   查询 → 检索 ─┬─ 向量召回（ChromaDB）                        │
-        │               └─ 关键词召回（BM25）                            │
-        │                  ↓ RRF 融合 → 可选 Rerank                     │
-        │               → 上下文组装（含图谱增强）→ 生成 → 引文校验      │
-        └───────┬─────────────────────┬─────────────────────┬──────────┘
-                │                     │                     │
-        ┌───────▼────────┐   ┌────────▼────────┐   ┌────────▼─────────┐
-        │ LLM 后端        │   │ Embedding 后端   │   │ 存储             │
-        │ local/ollama/   │   │ local/ollama/    │   │ Chroma · SQLite  │
-        │ openai          │   │ openai           │   │ Neo4j · Redis    │
-        └─────────────────┘   └──────────────────┘   └──────────────────┘
-                    ↑                     ↑
-              src/llm_provider.py   src/embeddings_provider.py
-              （零第三方依赖，标准库 HTTP + SSE）
-```
+这样可以同时处理“原文里明确写了什么”和“意思相近但用词不同”的问题。
+
+### 3. 答案带来源，也能明确拒答
+
+每一条回答都可以查看：
+
+- 使用了哪些原始资料；
+- 每个来源的相似度与片段内容；
+- PDF 来源的页码和页面预览；
+- 本次回答的句子引用率、来源数量和耗时；
+- 资料不足时的拒答结果。
+
+找不到足够依据时，知阁会返回“知识库中未找到相关信息”，避免强行拼出答案。
+
+### 4. 多知识库与会话管理
+
+可以将不同主题的资料分开管理，例如：
+
+- 人事制度；
+- 产品手册；
+- 客户合同；
+- 项目交付资料；
+- 学习笔记。
+
+每个知识库拥有独立的文档和向量集合。会话支持自动标题、历史回看、重命名、删除和 Markdown 导出。
+
+### 5. 网页搜索与批量导入
+
+开启 OpenSERP 后，可以在知阁中：
+
+- 聚合百度、Bing、DuckDuckGo、Google 等搜索结果；
+- 预览网页标题、摘要和链接；
+- 勾选多个网页批量写入知识库；
+- 直接粘贴 URL 导入单篇资料；
+- 在静态抓取失败时回退到浏览器渲染提取正文。
+
+网页抓取会校验重定向后的目标地址，默认阻止访问内网地址。
+
+### 6. 外部资料增量同步
+
+知阁支持从以下数据源增量同步资料：
+
+- GitHub；
+- S3 兼容对象存储；
+- 飞书 Wiki；
+- Confluence。
+
+连接器会保存同步游标，只处理新增或变更内容，并可通过 Webhook 或定时任务触发同步。
+
+### 7. 文档治理与版本管理
+
+知识库不只是“上传后就不能动”的文件列表。知阁提供：
+
+- 文档状态管理；
+- 自动版本记录；
+- 分块差异对比；
+- 审核、发布、拒绝与恢复；
+- 文档责任部门和责任人；
+- 过期日期与复核提醒；
+- 文档 ACL 权限模板；
+- Excel、CSV 结构化表格查询。
+
+### 8. 团队协作与权限
+
+默认使用本地单用户模式。启用团队模式后，可以管理：
+
+- `viewer`、`editor`、`admin` 三类角色；
+- 知识库成员与共享权限；
+- 文档级 ACL；
+- 团队登录会话；
+- 操作审计；
+- SCIM 2.0 用户同步；
+- MCP 服务审批与工具权限。
+
+### 9. Agent 与工具调用
+
+知阁内置知识库问答、资料列表、读取文档片段、数学计算、时间和文本统计等工具。
+
+你可以创建自己的 Agent，为它选择：
+
+- 目标知识库；
+- 角色提示词；
+- 可用工具；
+- 对话与检索参数。
+
+Agent 会按多步推理流程选择工具并组织回答，执行过程可以通过 WebSocket 实时显示。
+
+### 10. 质量治理
+
+每次回答后都可以提交反馈。
+
+系统会记录差评原因、期望答案和缺失资料，并支持：
+
+- 自动识别知识缺口；
+- 将问题分配给处理人；
+- 查看处理状态；
+- 把反馈导出为回归评估数据；
+- 运行检索与回答评估。
+
+### 11. 模型自由选择
+
+回答模型和向量模型可以分别配置。
+
+| 回答方式 | 特点 |
+| --- | --- |
+| `extractive` | 默认模式，直接摘录命中的原文并附引用，不需要生成式 LLM |
+| `ollama` | 连接本机或内网 Ollama |
+| `openai` | 接入 DeepSeek、通义千问、智谱、硅基流动、vLLM 等 OpenAI 兼容服务 |
+| `local` | 在本机加载 Hugging Face 模型 |
+
+向量模型支持 `onnx`、`ollama`、`openai` 和 `local`。
+
+默认组合为 `extractive + onnx`，不需要显卡、PyTorch 或 CUDA。切换回答模型时，本地资料仍然存放在自己的工作区中。
+
+### 12. 可选增强能力
+
+需要时再开启以下能力：
+
+- 知识图谱与 GraphRAG；
+- d1 决策原语；
+- 在线或本地重排；
+- 图片视觉理解；
+- 长期记忆；
+- 容器化 MCP 工具；
+- Redis 共享缓存和限流；
+- Prometheus 指标；
+- 工作区备份与恢复。
 
 ---
 
 ## 快速开始
 
-### 首次打开：先看它能做什么
+### 环境要求
 
-首屏直接展示适用场景和可执行问题，不需要先阅读教程：
+- Python 3.10 或更高版本；
+- 建议预留 2 GB 以上磁盘空间；
+- 默认模式需要 CPU，不需要独立显卡。
 
-- 点击“看一次真实问答”，系统载入四篇制度、合同与产品资料并立即回答；
-- 答案下方展示证据卡，来源可点回原始段落核对上下文；
-- 选择“没有资料时明确拒答”示例，可直接确认系统不会编造答案；
-- 点击“没帮助”填写正确结论或缺失资料，差评会进入管理员质量治理队列。
-
-示例库可以重复打开，资料会进入正常文档台账，因此也能体验状态切换、重索引和删除。
-
-### 0. 准备环境
+### 1. 获取代码
 
 ```bash
-# 二选一：GitHub 或 Gitee，代码内容保持同步
 git clone https://github.com/datouy/Zhige-RAG.git
-# git clone https://gitee.com/tokyi/Zhige-RAG.git
 cd Zhige-RAG
+```
 
+Gitee 用户可以使用：
+
+```bash
+git clone https://gitee.com/tokyi/Zhige-RAG.git
+cd Zhige-RAG
+```
+
+### 2. 安装依赖
+
+```bash
 python -m venv .venv
-# Windows
-.venv\Scripts\activate
-# macOS / Linux
-source .venv/bin/activate
+```
 
-# 一次装齐：服务 + 文档解析（PDF/Word/Excel/PPT/MD/TXT）+ 扫描件 OCR，不含 torch
+Windows：
+
+```powershell
+.venv\Scripts\activate
 pip install -r requirements.lock.txt
 ```
 
-> 不确定缺什么就跑 python scripts/doctor.py，它会逐项告诉你。
-> 本地生成式大模型、GPU 量化、重排、d1 决策等可选能力见文末「可选能力安装」。
-
-### 1. 当前默认：无 LLM 本地模式
-
-本项目当前的默认配置为 `llm.backend: extractive` + `embedding.backend: onnx`：
-
-- 文档和向量全部留在本机；
-- 中文 BM25 + 本地 BGE 向量 + RRF 混合检索；
-- 回答直接从命中段落抽取原文，并给每一句加上来源编号；
-- 不安装、不加载 Ollama、Qwen、PyTorch、Transformers 或 CUDA 模型运行时；
-- 向量模型约 24 MB，在 CPU 上运行。
+macOS / Linux：
 
 ```bash
-# 首次准备本地向量模型（约 24 MB）
+source .venv/bin/activate
+pip install -r requirements.lock.txt
+```
+
+### 3. 准备本地向量模型
+
+第一次运行时下载约 24 MB 的 CPU 向量模型：
+
+```bash
 python scripts/setup_onnx_embedding.py
-
-# 验证无 LLM 链路
-python scripts/doctor.py
 ```
 
-> 文章总结、改写和自由生成不属于无 LLM 模式。它返回可核验的知识库原文；
-> 对制度查询、产品手册、合同与报告摘录等场景更直接，也不会产生模型编造。
-
-#### 可选路线 A —— 云端 API
-
-在 `.env` 中填密钥：
-
-```bash
-OPENAI_API_KEY=sk-your-key-here
-```
-
-```yaml
-# config/config.yaml
-llm:
-  backend: "openai"
-  openai:
-    model: "deepseek-chat"
-    base_url: "https://api.deepseek.com/v1"
-embedding:
-  backend: "openai"          # 注意：Embedding 与 LLM 可分别设置
-  openai:
-    model: "text-embedding-3-small"
-    base_url: "https://api.openai.com/v1"
-```
-
-其他常用的 OpenAI 兼容服务：
-
-| 服务 | base_url | 对话模型示例 | 向量模型示例 |
-|------|----------|--------------|--------------|
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` | — |
-| 通义千问 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` | `text-embedding-v3` |
-| 智谱清言 | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` | `embedding-3` |
-| 硅基流动 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-7B-Instruct` | `BAAI/bge-m3` |
-| 本地 vLLM | `http://localhost:8000/v1` | 你部署的模型 | 你部署的模型 |
-
-#### 可选路线 B —— 生成式本地模型
-
-```bash
-pip install "torch>=2.0,<2.5" "transformers>=4.40,<4.46" sentence-transformers   # 本地生成式大模型，约 2~3 GB
-pip install bitsandbytes                                                         # 仅 NVIDIA GPU 4bit 量化
-```
-
-```yaml
-# config/config.yaml
-llm:
-  backend: "local"
-  local_files_only: false        # 首次设为 false 让它自动下载权重
-embedding:
-  backend: "local"
-  local_files_only: false
-```
-
-> 需要文章级总结或改写时再启用。GTX 1650 4 GB 更适合 0.5B~1.5B 的量化模型，
-> 7B 以上模型会明显变慢，且可能溢出到系统内存。
-
-### 2. 环境自检
-
-```bash
-python scripts/doctor.py
-```
-
-逐项检查 Python 版本、依赖、模型是否真的可用（Ollama 通不通 / API Key 配没配 / 本地权重在不在）、
-端口占用、代理影响，并对每个 ❌ 给出**可直接执行**的处理建议。
-
-### 3. 启动
-
-一条命令搞定（检查 → 缺依赖提示 → 起服务）：
+### 4. 启动知阁
 
 ```bash
 python scripts/quickstart.py
 ```
 
-或者分步来：
+Windows 也可以双击 `start.bat`。
 
-```bash
-python scripts/start_all.py      # Windows 也可双击 start.bat
-```
-
-启动后：
+启动后打开：
 
 | 入口 | 地址 |
-|------|------|
-| Web 前端 | http://localhost:8000 |
+| --- | --- |
+| Web 界面 | http://localhost:8000 |
+| REST API 文档 | http://localhost:8000/docs |
+| 健康检查 | http://localhost:8000/api/health |
 | Streamlit 控制台（可选） | http://localhost:8501 |
-| API 文档（Swagger） | http://localhost:8000/docs |
 
-日志：`logs/backend.log`、`logs/frontend.log`
+### 5. 开始使用
 
-### 4. 全网搜索与批量导入
+1. 新建知识库，或直接使用默认知识库。
+2. 上传 PDF、Word、Excel、PPT、Markdown、TXT 或图片。
+3. 等待文档解析和索引入库完成。
+4. 在输入框中用自然语言提问。
+5. 打开答案下方的来源，确认原文和页码。
+6. 答案不满意时提交反馈，或补充缺失资料。
 
-知阁通过自托管的 [OpenSERP](https://github.com/karust/openserp)
-（MIT License）聚合 Google、Bing、百度、DuckDuckGo、Yandex 和 Ecosia。
-搜索结果会返回结构化候选，勾选后每篇网页作为独立后台任务抓取正文、分块并写入当前知识库。
-
-Windows 本地模式会自动安装并启动固定版本 OpenSERP；也可以手动管理：
-
-```powershell
-pwsh -File scripts/openserp.ps1 install
-pwsh -File scripts/openserp.ps1 start
-pwsh -File scripts/openserp.ps1 status
-pwsh -File scripts/openserp.ps1 stop
-```
-
-`start.bat` 和 `python scripts/start_all.py` 在 `WEB_SEARCH_ENABLED=true` 时会自动启动
-OpenSERP。原生二进制与日志存放在 `.openserp/`，该目录不会进入 Git。
-
-Docker Compose 会基于 OpenSERP `0.8.22` 官方发布包校验 SHA256 后构建本地轻量镜像，
-并提供 `http://openserp:7000` 供 API 与 worker 使用：
-
-```bash
-docker compose up -d openserp
-```
-
-界面操作：点击左侧“导入网页” → 输入关键词并选择多引擎聚合或单个引擎 → 搜索 →
-勾选结果 → “导入所选”。也可以在弹窗底部直接粘贴网址。单次最多提交 20 个网页。
-
-相关 API：
-
-| 方法 | 路径 | 作用 |
-|------|------|------|
-| GET | `/api/v1/web/search/status` | 检查 OpenSERP 与各引擎状态 |
-| POST | `/api/v1/web/search` | 搜索公开网页并标记当前知识库已有来源 |
-| POST | `/api/v1/ingest/urls` | 最多提交 20 个候选，分别创建后台入库任务 |
-| GET | `/api/v1/ingest/jobs/{job_id}` | 查询单篇网页的抓取、分块与写入进度 |
-
-网页入库优先使用内置 SSRF 防护抓取器；页面没有可用正文、内容过短或静态抓取失败时，
-再使用 OpenSERP 的 HTTP / 浏览器渲染提取。重定向到内网或保留地址仍会被拒绝。
+如果第一次打开时不知道上传什么，可以使用首页的演示资料，直接体验一次带引用的问答。
 
 ---
 
-## 界面
+## 更换模型后端
 
-默认仍是**本地模式，无需登录**。团队模式只通过环境变量显式开启，不会改变单机用法。
+### 使用 Ollama
 
-- **地址**：http://localhost:8000
-- **能力**：多知识库切换 · 会话列表与历史回看 · 文件上传 · 全网搜索与批量网页导入 ·
-  **界面上切换模型** · 流式问答 · 证据卡 · 引用溯源 · Agent 模板 · 管理后台
-- 数据默认归属一个固定的「本地用户」，并给予不限额度 —— 这是你自己的机器。
-
-### 可选团队模式
-
-需要多人协作时，在 `.env` 中设置：
+先在 Ollama 中准备一个模型：
 
 ```bash
-ZHIGE_AUTH_MODE=team
-# 生产环境建议再设置一次性初始化令牌
-# ZHIGE_BOOTSTRAP_TOKEN=change-me
+ollama pull qwen3:4b-instruct-2507-q4_K_M
 ```
 
-重启后首次访问会进入管理员初始化页。系统会接管已有本地知识库，之后可创建
-`viewer`、`editor`、`admin` 三类成员，并逐个知识库设置只读或可编辑共享。
-密码使用 PBKDF2 哈希，数据库只保存会话令牌摘要；Cookie 为 HttpOnly，Bearer
-令牌仍可用于 API 客户端。停用账号或修改密码会吊销该账号现有会话。
-
-> 本地模式继续兼容不携带 Token 的 REST / WebSocket 请求，也不会注册旧版
-> `/api/v1/auth/*` 接口；团队入口统一在 `/api/v1/team/*`。
-
-### 在界面上换模型
-
-左下角 **模型设置** → 选后端 → 填地址 → **测试连接** → 保存，**立即生效，不用重启**。
-
-对话模型与向量模型可以分别设置：
-
-| 后端 | 适用 | 需要什么 |
-|------|------|----------|
-| `extractive` | **当前默认**，稳定、可核验 | 无（直接返回知识库原文） |
-| `onnx` | **当前默认向量后端**，CPU 推理 | 约 24 MB BGE 模型，无 torch |
-| `local` | 完全离线、数据不出内网 | 装 torch / transformers、下载权重 |
-| `ollama` | 需要生成式回答且接受 Ollama | 安装 Ollama + 拉取模型（可选） |
-| `openai` | 用云端 API（DeepSeek / 通义 / 智谱 / vLLM…） | 一个 API Key |
-
-界面的改动写在 `config/local_overrides.yaml`，**不会动 `config/config.yaml`**，
-所以那份带注释的配置始终干净；删掉 overrides 文件即可恢复。
-
-> 优先级：**环境变量 > 界面设置 > config.yaml**。
-> 若某项已被环境变量指定，保存时界面会明确提醒你（避免"点了保存却没生效"的困惑）。
-
-### 增量数据源
-
-左下角 **模型设置 → 增量数据源** 可以配置 GitHub、S3/MinIO、飞书 Wiki 和
-Confluence。连接器会保存上一次扫描状态，只重新解析和嵌入发生变化或新增的文档；
-远程删除的资料也会同步删除对应分块。凭据整体使用 Fernet 加密保存，接口仅返回
-脱敏后的 `***`。
-
-常用配置示例：
-
-```json
-{"repo":"owner/repository","branch":"main","path":"docs","max_files":50}
-```
-
-```json
-{"bucket":"knowledge","prefix":"policies/","endpoint_url":"https://minio.example.com","region":"us-east-1","max_files":100}
-```
-
-```json
-{"app_id":"cli_xxx","app_secret":"...","space_id":"wikcn_xxx","max_documents":100}
-```
-
-```json
-{"base_url":"https://example.atlassian.net/wiki","space":"DOCS","username":"me@example.com","api_token":"...","max_pages":100}
-```
-
-自动同步可交给任意调度器调用：
-
-```bash
-python scripts/sync_connectors.py --all
-python scripts/sync_connectors.py --id <connector-id> --force
-```
-
-Kubernetes 提供 `k8s/connector-sync-cronjob.yaml`，默认每小时执行一次。
-
----
-
-## d1 决策层（可选加速与增强）
-
-参考 **Liquid AI d1 决策模型**：不做逐 token 生成，而是**单次前向**直接输出决策
-（毫秒级、0 输出 token、无格式崩塌）。知阁把它的三种原语接到七个环节：
-
-| 环节 | 原语 | 作用 |
-|------|------|------|
-| 检索重排 | `score` | 给每个候选分级打分，替代/补充 bge 交叉编码器 |
-| 意图路由 | `choice` | 在正则规则之上做语义意图判定 |
-| Agent 工具调度 | `choice` | 预选该调哪个工具，替代脆弱的 `Action:` 文本解析 |
-| 答案校验 | `noul` + `score` | 语义接地判定 + 质量分级，补齐规则抓不到的"换说法编造" |
-| 检索充分性 | `noul` | 片段明显答不了就直接拒答，**省下一次生成**、避免硬编 |
-| 差评自动分流 | `choice` | 差评自动归因到处理组（对应"工单分流到业务组"） |
-| 入库质检/合规 | `score` + `noul` | 语义质量分级 + 涉黄涉暴/违规判定 |
-
-**默认全关**，开启后逐环节独立生效。两种后端：
-
-- `backend: "llm"`（默认）—— 用你现有的 LLM（本地 Qwen / Ollama / 云端）模拟，
-  **不装 torch、不下载新权重**；
-- `backend: "d1"` —— 原生加载 `LiquidAI/d1-3B`（需按「可选能力安装」装 d1 依赖），
-  真正的单次前向，最快最稳。
+然后修改 `config/config.yaml`：
 
 ```yaml
-decision:
-  enabled: true
-  backend: "llm"        # llm | d1 | auto | none
-  query_route: { enabled: true }
-  tool_select: { enabled: true }
-  verify:      { enabled: true }
-  retrieval_sufficiency: { enabled: true }   # 检索不足 → 跳过生成直接拒答
-  feedback_route:        { enabled: true }   # 差评自动归因
-reranker:
-  enabled: true
-  backend: "d1"         # bge | d1 | auto
-data_quality:
-  ingest_guard:
-    enabled: true       # 入库语义质检 + 合规判定
-    action: "flag"      # flag=只打标；drop=拦截低质/可疑块
+llm:
+  backend: "ollama"
+  ollama:
+    model: "qwen3:4b-instruct-2507-q4_K_M"
+    base_url: "http://localhost:11434/v1"
 ```
 
-> 详细设计、取舍与授权提醒见 `config/config.yaml` 的 `decision` 段。
-
-> **开启前值得知道的一点**：`backend: llm` 是用生成式模型**模拟**决策，它本身仍是
-> 一次自回归调用 —— 加一处决策就多一次生成的等待。所以默认全关是有意为之。
-> 想真正拿到 d1 的毫秒级收益，要么用 `backend: d1`（需自备权重），要么只开那些
-> **能省掉一次生成**的环节（`retrieval_sufficiency`、`query_route`）—— 这两处是
-> 「多花一次短决策、少花一次长生成」，净赚。
-
-## 可选能力安装
-
-默认 `requirements.lock.txt` 已覆盖开箱即用能力（服务、文档解析、扫描件 OCR）。以下能力默认不装，需要时再单独安装：
-
-- 本地生成式大模型（llm.backend: local，完全离线）：pip install "torch>=2.0,<2.5" "transformers>=4.40,<4.46" sentence-transformers；NVIDIA 4bit 量化再加 pip install bitsandbytes。
-- 重排模型（reranker.backend: bge）：pip install FlagEmbedding。
-- d1 决策模型（decision.backend: d1）：pip install "torch>=2.0" "transformers>=5.14" accelerate safetensors（约 6 GB 权重，注意 Liquid AI 授权）。
-- Streamlit 调试控制台：pip install "streamlit>=1.32,<1.40"。
-
-## 关键配置
-
-`config/config.yaml` 中改动最频繁的项：
-
-| 配置项 | 作用 | 建议 |
-|--------|------|------|
-| `llm.backend` | 回答方式：`extractive` / `local` / `ollama` / `openai` | 当前为 `extractive` |
-| `embedding.backend` | 向量模型来源：`onnx` / `local` / `ollama` / `openai` | 当前为 `onnx` |
-| `retrieval.top_k` | 召回片段数 | 默认 4；资料多可调至 6~10 |
-| `reranker.enabled` | 交叉编码重排 | 当前关闭，避免 3.2 GB 模型常驻 |
-| `knowledge_graph.enabled` | 知识图谱增强 | 需要实体关系推理时开启 |
-| `text_splitter.chunk_size` | 分块大小 | 中文 300~500 较合适 |
-| `memory.enabled` | 多轮对话记忆 | 默认开启 |
-| `ZHIGE_AUTH_MODE` | `local` / `team` | 默认 `local`，团队协作时改为 `team` |
-| `ZHIGE_COOKIE_SECURE` | 团队 Cookie 是否仅走 HTTPS | HTTPS 部署设为 `1` |
-| `ZHIGE_SESSION_DAYS` | 团队会话有效天数 | 默认 7 |
-| `ZHIGE_BACKUP_MAX_MB` | 备份包大小上限 | 默认 2048 MB |
-| `ZHIGE_RESTORE_MAX_MB` | 恢复包解压后大小上限 | 默认 4096 MB |
-| `WEB_SEARCH_ENABLED` | `true` / `false` | 是否启用 OpenSERP 全网搜索 |
-| `OPENSERP_BASE_URL` | OpenSERP 服务地址 | 本机默认 `http://127.0.0.1:7000` |
-| `OPENSERP_TIMEOUT` | OpenSERP 请求超时秒数 | 默认 30 |
-
-**用环境变量覆盖（容器化推荐，不必改配置文件）：**
+### 使用 OpenAI 兼容接口
 
 ```bash
-LLM_BACKEND=extractive             # 无生成式 LLM
-EMBEDDING_BACKEND=onnx             # 本地 CPU 向量
-# 需要云端后端时再启用：
-# OPENAI_BASE_URL=https://api.deepseek.com/v1
+OPENAI_API_KEY=你的密钥
 ```
 
-> 切换 Embedding 模型会改变向量维度。非 `local` 后端会自动为 collection 追加
-> "后端+模型"指纹，避免与旧向量混库。
+```yaml
+llm:
+  backend: "openai"
+  openai:
+    model: "deepseek-chat"
+    base_url: "https://api.deepseek.com/v1"
 
-### 稳定性 / 性能相关环境变量
+embedding:
+  backend: "openai"
+  openai:
+    model: "text-embedding-3-small"
+    base_url: "https://api.openai.com/v1"
+```
 
-除上面的功能开关外，以下开关用于在高并发或资源受限时稳住服务。它们都有保守默认值，
-本地单机一般无需修改；单节点容器化部署可结合 worker 数按需调整。
+切换向量模型后需要重新入库文档，因为不同模型的向量维度可能不同。
 
-| 变量 | 默认 | 作用 |
-|------|------|------|
-| LLM_MAX_CONCURRENT | 5 | 同时进行生成式 LLM 调用的上限（背压，防并发击穿） |
-| LLM_MAX_QUEUE | 64 | LLM 调用排队上限；超出即拒绝 |
-| LLM_QUEUE_TIMEOUT | 120 | LLM 调用排队等待超时（秒） |
-| RATE_LIMIT_STORAGE_URL | 空=内存 | 限流计数存储；同一节点多 worker 部署指向 redis://... |
-| REDIS_URL | 空 | Redis 地址（RATE_LIMIT_STORAGE_URL 未设时作为回退） |
-| CACHE_STORAGE_URL | 空=进程内 | 检索/答案共享缓存存储；多 worker 部署指向 redis://...（回退 REDIS_URL） |
-| HEALTH_CACHE_TTL | 5 | 健康检查结果缓存秒数，避免探针穿透下游 |
-| READY_TIMEOUT_SECONDS | 10 | 就绪探针（/api/ready）硬超时，防止依赖卡死 |
-| INGEST_MAX_PENDING | 100 | 异步入库排队上限；超出拒绝新任务（背压） |
-| RAG_CHROMA_CACHE_MAX | 32 | 进程内缓存的 Chroma 实例上限（LRU，防多知识库涨内存） |
+### 查看当前配置
 
-健康探针分工：
+```bash
+python scripts/doctor.py
+```
 
-- GET /api/health/live：轻量存活探针，只证明进程/事件循环存活，不碰 DB/Redis/Chroma/磁盘，适合 livenessProbe 或外部高频监控。
-- GET /api/health：全量体检（DB / Chroma / LLM 配置 / 磁盘 / 内存 / Redis / 存储），带 TTL 缓存。
-- GET /api/ready：就绪探针，只查 DB + Chroma，带 READY_TIMEOUT_SECONDS 硬超时。
-- GET /api/v1/system/capabilities：机器可读的回答能力、数据边界、外部依赖、企业功能和部署拓扑。
+该命令会检查 Python、依赖、模型服务、API 配置、端口和代理设置，并给出处理建议。
 
 ---
 
-## 质量与可观测性
+## 部署
 
-### 健康与就绪检查
-
-```bash
-curl http://127.0.0.1:8000/api/health/live   # 进程存活
-curl http://127.0.0.1:8000/api/health        # 完整依赖体检
-curl http://127.0.0.1:8000/api/ready         # DB + Chroma 就绪
-```
-
-`/api/health` 会根据实际后端展示 LLM 模型与地址，API Key 只返回是否配置；
-磁盘检查跟随工作区所在磁盘。存储层会单独报告孤儿 collection，清理前可先用
-`dry_run=true` 预览。
-
-### 检索与回答评估
-
-当前 CI 运行 102 项 Python 回归测试，覆盖率下限为 36%，并另跑 3 个 Chromium
-浏览器 E2E；任何一项失败都会阻断发布。
-
-固定评估流程会先在隔离工作区创建专用评测库。来源文件缺失、集合选错或数据
-与评估集漂移时直接失败，不再产生“0 指标但流水线通过”的结果：
-
-```bash
-# 创建固定语料库
-python scripts/seed_eval_corpus.py
-
-# 检索指标：Recall、HitRate、NDCG、MRR、证据覆盖率
-python scripts/evaluate.py \
-  --dataset data/eval/enterprise_readiness_v1.jsonl \
-  --retrieval-only \
-  --kb-name "可信问答示例（评测）" \
-  --min-source-coverage 1 \
-  --fail-on-source-mismatch \
-  --no-archive
-
-# 完整链路：同时调用当前回答后端并校验拒答与引用
-python scripts/evaluate.py \
-  --dataset data/eval/enterprise_readiness_v1.jsonl \
-  --kb-name "可信问答示例（评测）" \
-  --fail-on-source-mismatch \
-  --no-archive
-```
-
-门禁会检查可回答样本数、hard 样本数、拒答样本数、检索覆盖率、可验证率和
-应答题误拒率。CI 会用 42 条 `enterprise_readiness_v1` 做快速回归，再用独立的
-16 条 `enterprise_holding_out_v1` 做留出集门禁。仓库还包含 150 条公开企业开发集和
-50 条公开企业留出集；它们需要先导入对应 GitLab Handbook 语料后再运行。
-`data/eval/manifest.json` 记录每个集合的来源、样本数和适用范围。
-
-这些固定集合只能证明已知场景没有回归，不能代表客户全部私有语料。上线前必须用
-客户自己的文档和真实问法重新标注，并至少保留一份未参与调参的留出集。
-
-### 真实 HTTP 压测
-
-```bash
-python scripts/load_test.py --base-url http://localhost:8000 --requests 150
-```
-
-脚本输出状态码分布、P50/P95/P99、错误率与吞吐。搜索接口有 `60/minute`
-限流；提高请求量时，`429` 会单独计入 `rate_limited_rate`，不计入服务故障率。
-
----
-
-## Docker 部署
-
-提供两个镜像：
-
-| 镜像 | 依赖 | 体积 | 适用 |
-|------|------|------|------|
-| `Dockerfile.lite` | 不含 torch | ~1 GB | **默认推荐**：extractive + ONNX，也可切换 Ollama / 云端 API |
-| `Dockerfile` | 含 torch | ~10 GB | 需要在容器内做本地推理 |
+### Docker Compose
 
 ```bash
 cp .env.example .env
-# 必填一项：
-#   POSTGRES_PASSWORD=<强口令>
+```
 
+在 `.env` 中设置数据库密码：
+
+```dotenv
+POSTGRES_PASSWORD=请替换为强密码
+```
+
+然后启动：
+
+```bash
 docker compose up -d
 ```
 
-compose 默认配置为 `LLM_BACKEND=extractive` + `EMBEDDING_BACKEND=onnx`，
-不需要宿主机上的 Ollama，也不需要 GPU。
+默认镜像使用 `extractive + onnx`，不需要宿主机安装 Ollama，也不需要 GPU。
 
-Compose 同时启动固定版本 OpenSERP。API 与入库 worker 通过容器网络访问
-`http://openserp:7000`；宿主机只映射 `127.0.0.1:7000`，不会对公网直接暴露搜索服务。
+项目提供两种镜像：
 
-数据库口令通过 `POSTGRES_PASSWORD` 注入：未设置时 compose 会直接报错退出，
-而不是静默用弱口令启动。
+| 镜像 | 用途 |
+| --- | --- |
+| `Dockerfile.lite` | 默认推荐，不包含 PyTorch |
+| `Dockerfile` | 需要在容器内加载本地生成式模型时使用 |
 
-Kubernetes 清单见 `k8s/`。
+### Kubernetes
 
-### 生产边界
+Kubernetes 清单位于 `k8s/`。
 
-当前正式支持的是**单节点生产**。Chroma 向量库、知识图谱和部分运行状态仍是
-本地单写存储，因此 Kubernetes 使用 `Recreate` 更新策略并固定单副本；发布时会
-有短暂中断，不支持多副本滚动升级或横向扩容。`/api/health` 会明确返回
-`deployment.ha_supported=false`，避免监控系统误判为高可用部署。
+默认清单面向单节点部署，使用 ChromaDB、SQLite 图谱和单副本 `Recreate` 更新。代码已提供 pgvector、租户隔离 Neo4j、数据库入库任务状态，以及共享文件卷或 S3 兼容对象存储两种原始文件后端。当这些共享存储、Redis 和一种共享原始文件后端全部就绪后，可使用 `k8s/ha.yaml` 的多副本滚动升级拓扑；`ha.yaml` 示例仍采用 RWX 卷，使用 S3 时需按 `.env.example` 配置对象存储并移除对 RWX 原文卷的依赖。默认清单保持 fail-safe，不要在未满足前置条件时直接把它扩到多副本。
 
-代码保留了 pgvector 适配层，但集中式图谱、跨节点任务锁和 pgvector 端到端回归
-尚未形成正式发布路径，不能仅切换一个配置项就宣称可多副本运行。
+### 可选依赖
 
-`/api/v1/system/capabilities` 会把当前拓扑、单写存储原因、恢复方式和各外部依赖
-边界一并返回。若显式设置 `ZHIGE_DEPLOYMENT_MODE=ha`，而本地单写状态尚未迁移，
-服务会拒绝启动，避免监控和发布流程误报高可用。
+以下能力默认不安装：
+
+```bash
+# 本地生成式模型
+pip install "torch>=2.0,<2.5" "transformers>=4.40,<4.46" sentence-transformers
+
+# 本地重排
+pip install FlagEmbedding
+
+# Streamlit 控制台
+pip install "streamlit>=1.32,<1.40"
+```
+
+可选能力的详细配置见 `config/config.yaml` 中的对应段落。
 
 ---
 
-## 项目结构
+## 架构
 
+```mermaid
+flowchart LR
+    UI[Web / Streamlit / API] --> API[FastAPI]
+    API --> KB[知识库与会话]
+    API --> RAG[RAG Pipeline]
+    RAG --> BM25[BM25 关键词检索]
+    RAG --> VEC[向量检索]
+    BM25 --> RRF[RRF 融合]
+    VEC --> RRF
+    RRF --> RERANK[可选重排]
+    RERANK --> CTX[上下文组装]
+    CTX --> LLM[摘录 / Ollama / API / 本地模型]
+    LLM --> VERIFY[引用与可验证性检查]
+    VERIFY --> UI
 ```
-Zhige-RAG/
-├── api/                     FastAPI 服务
-│   ├── main.py              应用装配（中间件 / 路由 / 生命周期）
-│   ├── deps.py              单例与共享依赖（模型、向量库、Pipeline）
-│   └── routes/              各业务路由（含 web.py 全网搜索）
-├── src/                     领域层
-│   ├── rag_pipeline.py      检索 → 重排 → 组装上下文 → 生成 → 校验
-│   ├── decision_provider.py d1 决策原语（noul/choice/score）抽象与后端
-│   ├── connectors/           GitHub / S3 / Feishu / Confluence 增量同步
-│   ├── reranker.py          重排（bge 交叉编码 / d1 决策打分）
-│   ├── feedback_router.py   差评自动分流（choice 原语 → 处理环节）
-│   ├── ingest_guard.py      入库质检 / 合规门禁（score + noul 原语）
-│   ├── llm_provider.py      LLM 后端抽象（local / ollama / openai）
-│   ├── embeddings_provider.py  Embedding 后端抽象
-│   ├── http_client.py       标准库实现的零依赖 HTTP / SSE 客户端
-│   ├── vector_store.py      Chroma + BM25 + RRF 混合检索
-│   ├── document_loader.py   多格式解析（含扫描件 OCR 兜底）
-│   ├── web_loader.py        网页抓取与正文提取（含 SSRF 防护）
-│   ├── web_search.py        OpenSERP 搜索、状态与正文渲染提取
-│   ├── kb_service.py        知识库与会话的业务逻辑
-│   ├── kg/                  知识图谱（抽取 / 存储 / 检索 / GraphRAG）
-│   ├── agent/               ReAct Agent 与工具注册表
-│   └── memory.py            短期 / 长期记忆
-├── scripts/                 离线工具（不被运行时导入）
-│   ├── quickstart.py        一键启动
-│   ├── doctor.py            环境自检 ← 出问题先跑这个
-│   ├── openserp.ps1         Windows 安装 / 启动 / 停止 OpenSERP
-│   ├── ingest.py            文档入库
-│   ├── evaluate.py          效果评估
-│   ├── seed_eval_corpus.py  固定评测语料
-│   ├── sync_connectors.py   外部增量数据源同步
-│   └── preload_llm.py       模型预下载
-├── ui/                      界面
-│   ├── web/                 Web 前端（由 FastAPI 挂载在 /）
-│   └── app.py               Streamlit 控制台
-├── config/config.yaml       主配置
-├── data/                    知识库、向量库、上传文件
-├── requirements.txt         直接依赖声明
-├── requirements.lock.txt    锁定的运行依赖（含哈希）
-├── requirements-dev.txt     CI 与开发工具依赖
-└── tests/                   测试
+
+主要目录：
+
+```text
+api/                    FastAPI 路由与鉴权
+src/                    RAG、文档解析、检索、模型和 Agent
+src/connectors/         GitHub、S3、飞书、Confluence 同步
+src/kg/                 知识图谱与 GraphRAG
+ui/web/                 Web 界面
+ui/app.py               Streamlit 控制台
+scripts/                启动、自检、入库、评估和运维脚本
+config/config.yaml      主配置
+data/                   文档、向量库、知识图谱和评估数据
+tests/                  自动化测试
 ```
 
 ---
 
-## 常见问题
+## 常用命令
 
-**Q：启动报错找不到模型，或卡在加载**
-先跑 `python scripts/doctor.py`。绝大多数情况是 `local_files_only: true` 但权重没下载，
-或本来就该用 `backend: ollama`。
+| 命令 | 作用 |
+| --- | --- |
+| `python scripts/quickstart.py` | 检查环境并启动服务 |
+| `python scripts/doctor.py` | 诊断启动与模型配置 |
+| `python scripts/setup_onnx_embedding.py` | 下载本地向量模型 |
+| `python scripts/ingest.py` | 命令行导入文档 |
+| `python scripts/evaluate.py` | 运行检索与回答评估 |
+| `python scripts/sync_connectors.py` | 同步外部数据源 |
+| `python scripts/backup_scheduler.py` | 启动备份调度器 |
+| `npm run test:e2e` | 运行浏览器端到端测试 |
 
-**Q：Ollama 明明启动了，程序却连不上**
-如果本机配置了 `HTTP_PROXY` / `HTTPS_PROXY`，请把本地地址加入 `NO_PROXY`。
-知阁对 `localhost` / 内网地址已自动绕过代理，但企业网关仍可能拦截请求。
-（这也是本项目的实测发现：错误提示若显示 HTTP 502 而非"连接被拒绝"，基本都是代理导致的。）
-
-**Q：Docker 里连不上宿主机的 Ollama**
-容器内的 `localhost` 指向容器自己。用 `http://host.docker.internal:11434/v1`
-（compose 已配好 `extra_hosts`；Linux 手动 `docker run` 时需加
-`--add-host=host.docker.internal:host-gateway`）。
-
-**Q：没有 GPU，本地模型能跑吗**
-能，但 1.5B 级模型效果有限。**推荐用 Ollama 跑 7B 模型** —— 消费级 CPU 即可响应，
-效果显著优于小参数量本地推理。
-
-**Q：上传 PDF 没反应**
-上传 PDF / Word / Excel / PPT 的解析、扫描件 OCR 都已包含在锁定依赖里。
-若 PDF 仍是扫描件提取不出文本，说明依赖没装全，pip install -r requirements.lock.txt
-后重新入库（OCR 只在入库时补文本，不会回头处理已入库的旧文件）。
-
-**Q：切换了 Embedding 模型后检索结果不对**
-向量维度变了。非 `local` 后端会自动使用带指纹的 collection 名（如
-`chinese_rag_kb__openai_text_embedding_3_small`），旧数据不会混入；
-但需要**重新入库**文档才能被检索到。
+环境变量、连接器、团队模式、备份恢复、监控和性能限制等配置说明，直接查看 `config/config.yaml`、`.env.example` 和 `k8s/README.md`。
 
 ---
 
 ## 已知限制
 
-- **扫描件依赖 OCR**：图片型 PDF 的文本提取需要 OCR（已包含在锁定依赖中）。
-- **公网搜索受上游影响**：搜索引擎可能触发限流、验证码或单引擎失败；多引擎聚合会返回
-  可用结果并提示失败引擎，可稍后重试或切换指定引擎。
-- **网页提取受页面形态影响**：登录页、付费墙、反爬页面或极重的交互式站点仍可能无法提取正文。
-- **连接器支持推送与轮询兜底**：每个连接器会生成只显示一次的共享密钥；支持
-  `X-Zhige-Webhook-Secret` 和 GitHub `X-Hub-Signature-256`。若上游原生签名格式
-  不同，可由网关验签后转发。Webhook 丢失时仍由 CronJob 或手动同步兜底。
-- **连接器凭据不随备份导出**：恢复工作区时需要保持同一个 `ZHIGE_SECRETS_KEY`
-  或密钥文件，否则需重新填写外部数据源凭据。
-- **正式支持的向量后端是 ChromaDB**：适合单节点 / 中小规模。代码包含 pgvector
-  适配层，但尚未纳入正式高可用发布路径；多副本部署需要同时迁移向量库、图谱、
-  任务锁与共享缓存。
-- **工作区恢复仍以重启为安全边界**：恢复包先校验并隔离暂存，下一次启动、数据库
-  初始化前才应用；应用前会自动再生成当前数据备份。Docker/K8s/gunicorn 部署可
-  在恢复请求中传 `auto_restart=true`，响应后自动重启；本地前台进程仍需手工拉起。
-- **MCP 隔离取决于部署配置**：默认 `process` 模式仍运行在本机；设置
-  `MCP_SANDBOX_MODE=container` 后使用无网络、只读根文件系统、capability 丢弃和资源
-  上限。配置 `MCP_SANDBOX_DOCKER_HOST` 可转到另一台 Docker 主机。它不等同于经过
-  租户级 VM 强隔离审计的云沙箱。
-- **SCIM 当前只同步用户**：支持用户创建、更新、停用与角色/部门字段；组到知识库
-  的自动映射和单点登录仍需企业身份平台另行配置。
-
-## 规划
-
-- 图片理解（VLM 生成图片描述，让图文混排的文档也能被检索到）
-- SCIM 组织组与知识库 ACL 的自动映射
-- 恢复后的原地重载（当前使用暂存 + 受监管重启）
+- 扫描件依赖 OCR，复杂排版可能需要更高的解析配置。
+- 公网网页提取可能受到登录、付费墙、验证码或反爬机制影响。
+- 多数搜索引擎接口会限流，失败时应更换引擎或稍后重试。
+- 默认部署仍是单节点；多副本需要外部 PostgreSQL/pgvector、Neo4j、Redis，以及共享原文卷或 S3 兼容对象存储，并应使用独立的 `k8s/ha.yaml`。
+- 原始上传文件支持本地、RWX 共享文件和 S3 兼容对象存储；真实 S3/MinIO 权限、生命周期和跨区一致性仍需在目标环境验证。
+- 工作区恢复会在服务重启前完成校验，本地前台进程需要手动重新启动。
+- 外部连接器凭据不进入普通数据备份，恢复工作区后可能需要重新填写。
+- 模型回答和 OCR 的质量取决于所选模型、原始文档清晰度和知识库资料覆盖范围。
 
 ---
-
-## 最近更新
-
-- 2026-12-01：发布 0.4.0。新增文档 ACL 模板、SCIM 用户同步、连接器 Webhook、
-  可选 MCP 容器沙箱与远程 Docker 主机；CI 覆盖率门槛提高到 36%，新增 Playwright
-  浏览器 E2E 和 16 条留出集门禁；内部标识、镜像和 Kubernetes 资源统一为 `Zhige`。
-- 2026-11-29：评测语料固定并加入来源缺失硬门禁；依赖锁和覆盖率门禁上线；
-  PDF 表格/版面坐标与原文预览；复杂问题规则拆解；接入 GitHub、S3、飞书和
-  Confluence 增量数据源；核心路由与检索策略完成模块拆分。
-- 2026-11-25：健康检查按真实后端展示；评估门禁加入无答案题与数据集审计；
-  对比题保留第二来源，拒答结果隐藏来源；入库任务稳定排序；压测区分限流与故障。
-- 2026-11-23：新增首次体验示例库、证据卡、质量治理、团队角色、MCP 审批、
-  Agent 模板、文档生命周期与安全备份恢复。
 
 ## 开发
 
@@ -732,25 +447,22 @@ Zhige-RAG/
 pip install -r requirements-dev.lock.txt
 npm ci
 
-ruff check src/ api/ scripts/ ui/                # 代码检查
-python -m compileall -q src api scripts ui       # 语法闸门
-python scripts/audit_eval_datasets.py             # 评测集结构与留出集审计
-npm run test:e2e                                  # Chromium 浏览器 E2E
+ruff check src/ api/ scripts/ ui/
+python -m compileall -q src api scripts ui
+python scripts/audit_eval_datasets.py
+npm run test:e2e
 ```
 
-提交前请确保以上三条通过。CI 配置见 `.github/workflows/ci.yml`。
-
-双远程同步：
+双远程仓库：
 
 ```bash
-git remote add origin https://gitee.com/tokyi/Zhige-RAG.git
-git remote add github ssh://git@ssh.github.com:443/datouy/Zhige-RAG.git
+git remote -v
+git push gitee main
 git push origin main
-git push github main
 ```
 
 ---
 
-## 许可
+## 许可证
 
-详见 [LICENSE](LICENSE)。
+本项目使用 [LICENSE](LICENSE) 中的许可证。
