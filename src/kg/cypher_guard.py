@@ -188,8 +188,66 @@ def validate_readonly_cypher(cypher: str, max_limit: int = 200) -> ValidatedCyph
     return ValidatedCypher(original=text, sanitized=sanitized, max_limit=max_limit)
 
 
+_NODE_PATTERN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])\(\s*([A-Za-z_][A-Za-z0-9_]*)?\s*"
+    r"((?::\s*[A-Za-z_][A-Za-z0-9_]*\s*)*)"
+    r"(?:\{[^{}]*\}\s*)?\)",
+    re.DOTALL,
+)
+_RELATIONSHIP_PATTERN_RE = re.compile(r"\[([^\[\]]*)\]", re.DOTALL)
+_MATCH_SECTION_RE = re.compile(
+    r"^\s*MATCH\b(.*?)(?=\b(?:WHERE|WITH|RETURN)\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+_LABEL_RE = re.compile(r":\s*([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def validate_tenant_scoped_cypher(
+    cypher: str,
+    *,
+    entity_label: str,
+    relation_label: str,
+) -> str:
+    """Require every graph pattern to use this tenant's opaque labels.
+
+    Neo4j cannot parameterize labels. A permissive ``MATCH (n) RETURN n`` could
+    enumerate other tenants on a shared Community Edition instance. This helper
+    deliberately accepts a conservative MATCH subset and fails closed for
+    alternative labels, unlabeled nodes, and relationship types.
+    """
+    text = _strip_noise(str(cypher or "")).strip()
+    match = _MATCH_SECTION_RE.search(text)
+    if match is None:
+        raise CypherValidationError("tenant-scoped query must start with one MATCH clause")
+    match_clause = text[match.start() : match.end()]
+
+    nodes = list(_NODE_PATTERN_RE.finditer(match_clause))
+    if not nodes:
+        raise CypherValidationError("tenant-scoped query must include an explicit node pattern")
+    for node in nodes:
+        labels = _LABEL_RE.findall(node.group(0).split("{", 1)[0])
+        if labels != [entity_label]:
+            raise CypherValidationError(
+                "node labels must be exactly the current tenant entity label"
+            )
+
+    for relationship in _RELATIONSHIP_PATTERN_RE.findall(match_clause):
+        labels = _LABEL_RE.findall(relationship.split("{", 1)[0])
+        if labels != [relation_label]:
+            raise CypherValidationError(
+                "relationship types must be exactly the current tenant relation label"
+            )
+
+    residual = _NODE_PATTERN_RE.sub("", match_clause)
+    residual = re.sub(r"\[[^\[\]]*\]", "", residual)
+    if re.search(r"[()\[\]]", residual):
+        raise CypherValidationError("unsupported or unlabeled graph pattern")
+    return text
+
+
 __all__ = [
     "CypherValidationError",
     "ValidatedCypher",
     "validate_readonly_cypher",
+    "validate_tenant_scoped_cypher",
 ]

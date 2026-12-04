@@ -27,8 +27,12 @@ data:
   KG_ENABLED: "true"
   KG_BACKEND: "sqlite"
 
-  # Task state is persisted as a locked JSON file on the shared data volume.
-  INGEST_JOB_BACKEND: "json"
+  # Job state and worker leases are stored in PostgreSQL so API replicas and
+  # workers cannot claim the same task or diverge on progress.
+  INGEST_JOB_BACKEND: "database"
+  RAG_WORKERS: "4"
+  RAG_MAX_PENDING: "64"
+  RAG_QUEUE_TIMEOUT: "30"
 
   # LLM-free answer and local CPU embedding
   LLM_BACKEND: "extractive"
@@ -60,6 +64,10 @@ data:
   INGEST_EXECUTION_MODE: "worker"
   INGEST_WORKERS: "1"
   INGEST_MAX_PENDING: "100"
+  INGEST_MAX_PENDING_PER_TENANT: "25"
+  INGEST_MAX_RETRIES: "2"
+  INGEST_RETRY_BACKOFF_SECONDS: "5"
+  INGEST_JOB_LEASE_HEARTBEAT_SECONDS: "30"
 
   # Optional MCP isolation. Set mode=container and provide a trusted image,
   # plus MCP_SANDBOX_DOCKER_HOST to run on a separate Docker host.

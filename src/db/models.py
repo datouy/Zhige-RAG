@@ -13,6 +13,8 @@
 - Audit/UsageLog       ：操作与用量审计
 - MCPServer            ：本机 MCP 工具连接及审批状态
 - SourceConnector      ：外部知识源增量游标与加密配置
+- IngestJob            ：可跨 API / worker 进程共享的异步入库任务
+- IngestWorkerLease    ：隔离入库 worker 心跳
 """
 from __future__ import annotations
 import uuid
@@ -93,6 +95,13 @@ class DocumentRecord(Base):
     content_hash = Column(String(64), nullable=True, index=True)
     chunk_count = Column(Integer, default=0)
     file_ext = Column(String(16), nullable=True)
+    # 原始文件在共享文件存储或 S3 兼容对象存储中的稳定 key。
+    # 旧台账没有该字段时，文件接口仍按历史本地目录做兼容查找。
+    raw_storage_key = Column(String(1024), nullable=True)
+    # 新上传使用不可变 key 以避免排队任务读到后来覆盖的内容。每次替换
+    # 当前原文时保留旧 key，最终 purge_raw 可清理全部对象；版本快照本身
+    # 保存分块正文，不依赖这些对象继续可读。
+    superseded_raw_storage_keys_json = Column(Text, default="[]", nullable=False)
     updated_at_source = Column(DateTime, nullable=True)  # 源文件的最后修改时间
     # indexed / reindexing / failed；与业务状态 doc_status 分离，故障重试
     # 不应把一篇 active 文档伪装成 draft。
@@ -434,6 +443,45 @@ class SavedAgent(Base):
     )
 
 
+class AgentWorkflow(Base):
+    """Visual, versioned DAG stored independently from a saved Agent profile."""
+
+    __tablename__ = "agent_workflows"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    description = Column(String(500), default="", nullable=False)
+    definition_json = Column(Text, nullable=False, default="{}")
+    version = Column(Integer, nullable=False, default=1)
+    enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_agent_workflow_user_name"),
+    )
+
+
+class KnowledgeBaseShare(Base):
+    """Revocable public share grant; only a token hash is persisted."""
+
+    __tablename__ = "knowledge_base_shares"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    name = Column(String(80), nullable=False, default="")
+    token_hash = Column(String(64), nullable=False, unique=True, index=True)
+    token_prefix = Column(String(12), nullable=False, default="")
+    expires_at = Column(DateTime, nullable=True, index=True)
+    revoked_at = Column(DateTime, nullable=True, index=True)
+    allowed_origins_json = Column(Text, nullable=False, default="[]")
+    welcome_text = Column(String(500), nullable=False, default="")
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
 # ======================== MCP stdio 连接 ========================
 
 class MCPServer(Base):
@@ -522,3 +570,51 @@ class KnowledgeGap(Base):
     __table_args__ = (
         Index("ix_gap_status_updated", "status", "updated_at"),
     )
+
+
+# ======================== 异步入库任务 ========================
+
+class IngestJob(Base):
+    """跨进程共享的入库任务快照。
+
+    PostgreSQL 使用行锁与 ``SKIP LOCKED`` 保证同一任务只会被一个 worker
+    认领；SQLite 仅用于本地开发和单机验证。嵌套字段统一存 JSON 文本，
+    避免任务字段变化时反复迁移表结构。
+    """
+
+    __tablename__ = "ingest_jobs"
+
+    job_id = Column(String(36), primary_key=True)
+    kind = Column(String(32), nullable=False, index=True)
+    label = Column(String(512), nullable=False, default="")
+    status = Column(String(24), nullable=False, index=True)
+    stage = Column(String(64), nullable=False, default="queued")
+    progress = Column(Integer, nullable=False, default=0)  # 万分比，避免浮点精度
+    owner = Column(String(160), nullable=True, index=True)
+    tenant_id = Column(String(64), nullable=True, index=True)
+    meta_json = Column(Text, nullable=False, default="{}")
+    result_json = Column(Text, nullable=True)
+    # Versioned and compressed phase checkpoint. It stores parsed chunks and
+    # the data-quality report so a retry can resume after parse/chunk without
+    # repeating OCR or embedding completed work.
+    checkpoint_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    retry_count = Column(Integer, nullable=False, default=0)
+    max_retries = Column(Integer, nullable=False, default=2)
+    available_at = Column(DateTime, nullable=False, index=True)
+    created_at = Column(DateTime, nullable=False, index=True)
+    updated_at = Column(DateTime, nullable=False, index=True)
+
+    __table_args__ = (
+        Index("ix_ingest_jobs_status_created", "status", "created_at"),
+        Index("ix_ingest_jobs_tenant_status", "tenant_id", "status"),
+    )
+
+
+class IngestWorkerLease(Base):
+    """隔离 worker 心跳；数据库后端可用它检查任意节点上的 worker。"""
+
+    __tablename__ = "ingest_worker_leases"
+
+    worker_id = Column(String(160), primary_key=True)
+    updated_at = Column(DateTime, nullable=False, index=True)

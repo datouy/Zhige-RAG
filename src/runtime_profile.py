@@ -12,6 +12,16 @@ def _backend(value: Any, default: str) -> str:
     return str(value or default).strip().lower()
 
 
+def _is_shared_postgres_url(value: Any) -> bool:
+    url = str(value or "").strip().lower()
+    return url.startswith(("postgresql://", "postgresql+", "postgres://", "postgres+"))
+
+
+def _is_shared_redis_url(value: Any) -> bool:
+    url = str(value or "").strip().lower()
+    return url.startswith(("redis://", "rediss://")) and not url.startswith("memory://")
+
+
 def _local_endpoint(value: Any) -> bool:
     host = (urlparse(str(value or "")).hostname or "").lower()
     if not host:
@@ -79,29 +89,88 @@ def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "sqlite",
     )
     task_backend = _backend(os.getenv("INGEST_JOB_BACKEND"), "json")
-    local_vector = vector_backend in {"chroma", "local"}
-    local_graph = graph_backend in {"sqlite", "local"}
-    local_tasks = task_backend in {"json", "local", "file"}
-    locally_bound = local_vector or local_graph or local_tasks
+    database_url = os.getenv("DATABASE_URL", "").strip()
+    raw_storage_mode = _backend(os.getenv("RAW_STORAGE_MODE"), "local")
+    object_storage_mode = raw_storage_mode in {
+        "s3",
+        "minio",
+        "object",
+        "object-storage",
+        "object_storage",
+    }
+    object_storage_bucket = os.getenv("RAW_STORAGE_S3_BUCKET", "").strip()
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    rate_limit_url = os.getenv("RATE_LIMIT_STORAGE_URL", "").strip() or redis_url
+    cache_url = os.getenv("CACHE_STORAGE_URL", "").strip() or redis_url
+
+    # A backend name alone is not a deployment guarantee: SQLite and JSON are
+    # still local, even when selected through the generic ``database`` mode.
+    # Require the storage technologies used by the implementation today. A
+    # future backend must be added deliberately rather than inheriting HA by
+    # falling outside a local-backend denylist.
+    shared_vector = vector_backend == "pgvector"
+    shared_graph = graph_backend == "neo4j"
+    shared_tasks = (
+        task_backend in {"database", "db", "postgres", "postgresql"}
+        and _is_shared_postgres_url(database_url)
+    )
+    shared_file_volume = raw_storage_mode in {"shared-filesystem", "shared_fs", "rwx"}
+    shared_object_storage = object_storage_mode and bool(object_storage_bucket)
+    shared_raw_files = shared_file_volume or shared_object_storage
+    shared_rate_limit = _is_shared_redis_url(rate_limit_url)
+    shared_cache = _is_shared_redis_url(cache_url)
+    shared_redis = shared_rate_limit and shared_cache
+    all_shared = all(
+        (
+            shared_vector,
+            shared_graph,
+            shared_tasks,
+            shared_raw_files,
+            shared_redis,
+        )
+    )
     declared_mode = _backend(os.getenv("ZHIGE_DEPLOYMENT_MODE"), "single-node")
-    reasons = []
-    if local_vector:
-        reasons.append("本地 Chroma 单写向量库")
-    if local_graph:
-        reasons.append("本地 SQLite 知识图谱")
-    if local_tasks:
-        reasons.append("本地文件入库任务状态")
+    reasons: list[str] = []
+    unmet: list[str] = []
+    if not shared_vector:
+        reasons.append(f"向量库 {vector_backend or 'unknown'} 不是共享 pgvector")
+        unmet.append("vector_store=pgvector")
+    if not shared_graph:
+        reasons.append(f"图谱 {graph_backend or 'unknown'} 不是共享 Neo4j")
+        unmet.append("knowledge_graph=neo4j")
+    if not shared_tasks:
+        reasons.append("入库任务状态不是共享 PostgreSQL")
+        unmet.append("ingest_jobs=database+PostgreSQL")
+    if not shared_raw_files:
+        if object_storage_mode:
+            reasons.append("对象存储模式未配置 RAW_STORAGE_S3_BUCKET")
+        else:
+            reasons.append("上传原文未使用共享文件卷或对象存储")
+        unmet.append("RAW_STORAGE_MODE=shared-filesystem|s3")
+    if not shared_redis:
+        reasons.append("限流与缓存未同时配置共享 Redis")
+        unmet.append("REDIS_URL/RATE_LIMIT_STORAGE_URL/CACHE_STORAGE_URL")
     return {
         "declared_mode": declared_mode,
-        "topology": "single-node",
-        "ha_supported": False,
-        "horizontal_scaling_supported": False,
-        "rolling_upgrade_supported": False,
-        "upgrade_downtime": "brief" if locally_bound else "unverified",
+        "topology": "shared-storage" if all_shared else "single-node",
+        "ha_supported": all_shared,
+        "horizontal_scaling_supported": all_shared,
+        "rolling_upgrade_supported": all_shared,
+        "upgrade_downtime": "none" if all_shared else "brief",
         "vector_backend": vector_backend,
         "graph_backend": graph_backend,
         "task_state_backend": task_backend,
-        "local_single_writer_storage": locally_bound,
+        "task_database_shared": shared_tasks,
+        "raw_storage_mode": raw_storage_mode,
+        "raw_storage_shared": shared_raw_files,
+        "raw_storage_shared_filesystem": shared_file_volume,
+        "raw_storage_object_storage": shared_object_storage,
+        "rate_limit_shared": shared_rate_limit,
+        "cache_shared": shared_cache,
+        "redis_shared": shared_redis,
+        "object_storage_supported": True,
+        "local_single_writer_storage": not all_shared,
+        "unmet_ha_requirements": unmet,
         "reasons": reasons,
         "restore_mode": "restart_required",
     }
@@ -177,8 +246,9 @@ def validate_runtime_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
     profile = deployment_profile(cfg)
     declared = profile["declared_mode"]
     if declared in {"ha", "multi-node", "multi-node-ha"} and not profile["ha_supported"]:
+        missing = "、".join(profile["unmet_ha_requirements"]) or "共享存储前置条件"
         raise RuntimeError(
-            "ZHIGE_DEPLOYMENT_MODE 请求高可用，但向量库、图谱或任务状态仍使用本地单写存储"
+            f"ZHIGE_DEPLOYMENT_MODE 请求高可用，但以下前置条件未满足：{missing}"
         )
     return profile
 

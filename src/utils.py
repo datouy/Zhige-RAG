@@ -376,7 +376,9 @@ def apply_env_overrides(cfg: dict) -> dict:
         "STREAMLIT_SERVER_PORT": ("ui", "server_port"),
         # ---- 后端切换（local / ollama / openai）----
         "LLM_BACKEND": ("llm", "backend"),
+        "LLM_HTTP_BACKEND": ("llm", "http_backend"),
         "EMBEDDING_BACKEND": ("embedding", "backend"),
+        "EMBEDDING_DIM": ("embedding", "dim"),
         # ---- Ollama ----
         "OLLAMA_BASE_URL": ("llm", "ollama", "base_url"),
         "OLLAMA_MODEL": ("llm", "ollama", "model"),
@@ -388,8 +390,20 @@ def apply_env_overrides(cfg: dict) -> dict:
         "EMBEDDING_OPENAI_BASE_URL": ("embedding", "openai", "base_url"),
         "EMBEDDING_OPENAI_MODEL": ("embedding", "openai", "model"),
         # ---- 存储路径（容器 / 测试环境隔离）----
+        "VECTOR_STORE_BACKEND": ("vector_store", "backend"),
+        "VECTOR_STORE_PGVECTOR_DSN": ("vector_store", "pgvector_dsn"),
+        "PGVECTOR_DIM": ("vector_store", "dim"),
         "VECTOR_STORE_PERSIST_DIR": ("vector_store", "persist_directory"),
         "RAW_DOCS_DIR": ("paths", "raw_docs"),
+        "KG_BACKEND": ("knowledge_graph", "backend"),
+        "KG_ENABLED": ("knowledge_graph", "enabled"),
+        "KG_AUTO_BUILD_ON_INGEST": (
+            "knowledge_graph",
+            "auto_build_on_ingest",
+        ),
+        "NEO4J_URI": ("knowledge_graph", "neo4j", "uri"),
+        "NEO4J_USER": ("knowledge_graph", "neo4j", "user"),
+        "NEO4J_DATABASE": ("knowledge_graph", "neo4j", "database"),
           # ---- 全网搜索 / 网页提取 ----
           "WEB_SEARCH_ENABLED": ("web_search", "enabled"),
           "OPENSERP_BASE_URL": ("web_search", "base_url"),
@@ -409,6 +423,14 @@ def apply_env_overrides(cfg: dict) -> dict:
             cur[key] = v_lower == "true"
         else:
             cur[key] = val
+
+    # Support the shorter conventional spelling without introducing a second
+    # source of truth in the YAML. NEO4J_PASSWORD is already interpolated by
+    # load_config(), so it is intentionally absent from this generic mapping.
+    if os.getenv("PGVECTOR_DSN"):
+        cfg.setdefault("vector_store", {})["pgvector_dsn"] = os.getenv(
+            "PGVECTOR_DSN", ""
+        )
 
     # ``RAG_DATA_DIR`` 是工作区级隔离根目录。除显式覆盖的具体路径外，
     # 原始资料、向量库、评估集和审计日志都应与数据库、备份处于同一根目录，

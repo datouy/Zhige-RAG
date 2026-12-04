@@ -42,7 +42,7 @@ from src.llm import LocalLLM
 from src.rag_pipeline import RAGPipeline
 from src.text_splitter import ChineseTextSplitter, RecursiveTextSplitter
 from src.utils import apply_env_overrides, get_logger, load_config
-from src.vector_store import ChromaStore, hybrid_kwargs
+from src.vector_store import BaseVectorStore
 
 logger = get_logger("api.deps")
 
@@ -158,7 +158,7 @@ def reset_llm_gate() -> None:
 # =====================================================================
 _pipeline: Optional[RAGPipeline] = None
 _embedding: Optional[EmbeddingModel] = None
-_vector_store: Optional[ChromaStore] = None
+_vector_store: Optional[BaseVectorStore] = None
 _singletons_lock = Lock()
 
 
@@ -181,7 +181,7 @@ def get_embedding() -> Any:
     return _embedding
 
 
-def get_vector_store() -> ChromaStore:
+def get_vector_store() -> BaseVectorStore:
     """获取或创建全局 VectorStore 实例。"""
     global _vector_store
     if _vector_store is None:
@@ -190,6 +190,7 @@ def get_vector_store() -> ChromaStore:
         embed = get_embedding()
         cfg = get_runtime_config()
         from src.embeddings_provider import embedding_collection_name
+        from src.factories import TenantAwareFactory
 
         # 非 local 后端会自动带上后端与模型指纹：换 Embedding 模型会改变向量
         # 维度，复用旧 collection 会直接报错，也会让检索结果不可信。
@@ -199,12 +200,10 @@ def get_vector_store() -> ChromaStore:
         )
         with _singletons_lock:
             if _vector_store is None:
-                _vector_store = ChromaStore(
-                    persist_directory=cfg["vector_store"]["persist_directory"],
-                    collection_name=collection,
-                    embedding_model=embed,
-                    distance_fn=cfg["vector_store"].get("distance_fn", "cosine"),
-            **hybrid_kwargs(cfg.get("vector_store", {})),
+                _vector_store = TenantAwareFactory._build_vector_store(
+                    collection,
+                    embed,
+                    cfg,
                 )
     return _vector_store
 

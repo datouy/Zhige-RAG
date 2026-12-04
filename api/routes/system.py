@@ -486,6 +486,10 @@ async def readiness_check():
         db_status = "unknown"
         chroma_status = "unknown"
         chroma_detail: Dict[str, Any] = {}
+        graph_status = "unknown"
+        graph_detail: Dict[str, Any] = {}
+        raw_storage_status = "unknown"
+        raw_storage_detail: Dict[str, Any] = {}
 
         def _check_db() -> bool:
             from src.db.database import engine
@@ -516,6 +520,39 @@ async def readiness_check():
             chroma_status = "error"
             chroma_detail = {"error": "vector store probe failed"}
 
+        try:
+            def _probe_graph_store():
+                from src.factories import TenantAwareFactory
+                from src.middleware.identity import LOCAL_USER_ID
+
+                cfg = get_runtime_config()
+                return TenantAwareFactory.get_kg_store(LOCAL_USER_ID, cfg).health_check()
+
+            graph_report = await run_in_threadpool(_probe_graph_store)
+            graph_status = str(graph_report.get("status") or "connected")
+            graph_detail = {
+                "entities": int(graph_report.get("entities", 0) or 0),
+                "relations": int(graph_report.get("relations", 0) or 0),
+            }
+        except Exception as e:
+            logger.error("知识图谱就绪探测失败: %s", e)
+            graph_status = "error"
+            graph_detail = {"error": "graph store probe failed"}
+
+        try:
+            def _probe_raw_storage():
+                from src.raw_storage import build_raw_storage
+
+                return build_raw_storage(get_runtime_config()).health_check()
+
+            raw_report = await run_in_threadpool(_probe_raw_storage)
+            raw_storage_status = str(raw_report.get("status") or "connected")
+            raw_storage_detail = {"backend": str(raw_report.get("backend") or "unknown")}
+        except Exception as e:
+            logger.error("原文存储就绪探测失败: %s", e)
+            raw_storage_status = "error"
+            raw_storage_detail = {"error": "raw storage probe failed"}
+
         llm_status = "available"
         try:
             cfg = get_runtime_config()
@@ -533,6 +570,13 @@ async def readiness_check():
 
         ingest_worker_status = worker_health()
         quota_status = quota_health()
+        try:
+            deployment = deployment_profile(get_runtime_config())
+        except Exception:
+            deployment = {
+                "declared_mode": "single-node",
+                "ha_supported": False,
+            }
         auth_status: Dict[str, Any] = {"status": "not_required"}
         try:
             from src.team_auth import team_mode
@@ -566,6 +610,12 @@ async def readiness_check():
                 "vector_store", chroma_status in ("connected", "not_initialized")
             )
             metrics_collector.update_dependency(
+                "knowledge_graph", graph_status == "connected"
+            )
+            metrics_collector.update_dependency(
+                "raw_storage", raw_storage_status == "connected"
+            )
+            metrics_collector.update_dependency(
                 "rate_limit", limiter_status["status"] == "connected"
             )
             metrics_collector.update_dependency(
@@ -581,23 +631,47 @@ async def readiness_check():
         except Exception:
             pass
 
+        ha_mode = deployment.get("declared_mode") in {
+            "ha",
+            "multi-node",
+            "multi-node-ha",
+        }
+        shared_dependencies_ready = (
+            not ha_mode
+            or (
+                limiter_status.get("status") == "connected"
+                and not bool(quota_status.get("fallback"))
+                and bool(deployment.get("ha_supported"))
+                and graph_status == "connected"
+                and raw_storage_status == "connected"
+            )
+        )
         is_ready = db_status == "connected" and chroma_status in (
             "connected",
             "not_initialized",
-        ) and limiter_status["status"] in ("connected", "degraded") and (
+        ) and graph_status == "connected" and raw_storage_status == "connected" and (
+            limiter_status["status"] == "connected" or not ha_mode
+        ) and (
             ingest_worker_status["status"] in ("not_required", "healthy")
-        ) and auth_status["status"] in ("ready", "not_required")
+        ) and auth_status["status"] in ("ready", "not_required") and shared_dependencies_ready
         return {
             "is_ready": is_ready,
             "checks": {
                 "database": db_status,
                 "chroma": chroma_status,
                 "chroma_detail": chroma_detail,
+                "vector_store": chroma_status,
+                "vector_store_detail": chroma_detail,
+                "knowledge_graph": graph_status,
+                "knowledge_graph_detail": graph_detail,
+                "raw_storage": raw_storage_status,
+                "raw_storage_detail": raw_storage_detail,
                 "llm": llm_status,
                 "rate_limit": limiter_status,
                 "ingest_worker": ingest_worker_status,
                 "tenant_quota": quota_status,
                 "team_auth": auth_status,
+                "deployment": deployment,
             },
         }
 

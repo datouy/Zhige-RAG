@@ -173,6 +173,10 @@ def create_vector_store(
                 f"pgvector 后端不可用：{exc}（需 pip install psycopg[binary] pgvector）"
             ) from exc
         return PgVectorStore(dsn=pgvector_dsn, **kwargs)
+    # ``dim`` is a pgvector construction requirement. Chroma infers its
+    # dimensionality from the embedding model, so passing the shared factory
+    # dimension to Chroma made the default startup warmup fail at construction.
+    kwargs.pop("dim", None)
     return ChromaStore(**kwargs)
 
 
@@ -869,7 +873,11 @@ def build_security_where(
     if status_filter:
         clauses.append({"doc_status": "active"})
     if acl_groups:
-        clauses.append({"acl": {"$in": [str(g) for g in acl_groups]}})
+        # ACL metadata is stored as a comma-separated set (e.g. "hr,legal").
+        # Chroma's $in compares whole scalar values and would therefore hide
+        # every document shared with more than one group. The dedicated
+        # operator is interpreted as set intersection by both backends.
+        clauses.append({"acl": {"$contains_any": [str(g) for g in acl_groups]}})
     if extra_where:
         clauses.append(extra_where)
     if not clauses:
@@ -923,9 +931,24 @@ def _metadata_matches(metadata: Dict[str, Any], where: Optional[Dict[str, Any]])
             elif op == "$ne":
                 ok = value != operand
             elif op == "$in":
-                ok = seq is not None and value in seq
+                if key == "acl":
+                    entries = _acl_entries(value)
+                    ok = seq is not None and ("*" in entries or any(item in seq for item in entries))
+                else:
+                    ok = seq is not None and value in seq
             elif op == "$nin":
-                ok = seq is not None and value not in seq
+                if key == "acl":
+                    entries = _acl_entries(value)
+                    ok = seq is not None and "*" not in entries and not any(
+                        item in seq for item in entries
+                    )
+                else:
+                    ok = seq is not None and value not in seq
+            elif op == "$contains_any":
+                if key != "acl":
+                    return False
+                entries = _acl_entries(value)
+                ok = seq is not None and ("*" in entries or any(item in seq for item in entries))
             else:
                 return False
             if not ok:
@@ -934,6 +957,61 @@ def _metadata_matches(metadata: Dict[str, Any], where: Optional[Dict[str, Any]])
         if value != cond:
             return False
     return True
+
+
+def _acl_entries(value: Any) -> Set[str]:
+    """Parse the persisted comma-separated ACL set without loosening it."""
+    if value is None:
+        return set()
+    if isinstance(value, (list, tuple, set)):
+        return {str(item).strip() for item in value if str(item).strip()}
+    return {item.strip() for item in str(value).split(",") if item.strip()}
+
+
+def _where_requires_postfilter(where: Optional[Dict[str, Any]]) -> bool:
+    if not where:
+        return False
+    if not isinstance(where, dict):
+        return True
+    for key, condition in where.items():
+        if key in {"$and", "$or"}:
+            if any(_where_requires_postfilter(item) for item in (condition or [])):
+                return True
+            continue
+        if isinstance(condition, dict) and "$contains_any" in condition:
+            return True
+    return False
+
+
+def _backend_where(where: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Remove set-intersection ACL clauses that Chroma cannot express.
+
+    Returned rows are always checked again with :func:`_metadata_matches`.
+    Under ``$or`` the clause cannot be removed safely, so no backend filter is
+    sent and the full post-filter remains the security boundary.
+    """
+    if not where:
+        return None
+    if not isinstance(where, dict):
+        raise ValueError("where 必须是字典")
+    if "$and" in where and len(where) == 1:
+        parts = [_backend_where(item) for item in (where.get("$and") or [])]
+        kept = [item for item in parts if item]
+        if not kept:
+            return None
+        return kept[0] if len(kept) == 1 else {"$and": kept}
+    if "$or" in where and len(where) == 1:
+        if _where_requires_postfilter(where):
+            return None
+        return where
+    backend: Dict[str, Any] = {}
+    for key, condition in where.items():
+        if key.startswith("$"):
+            raise ValueError(f"不支持的顶层过滤算子: {key}")
+        if isinstance(condition, dict) and "$contains_any" in condition:
+            continue
+        backend[key] = condition
+    return backend or None
 
 
 class ChromaStore(BaseVectorStore):
@@ -1377,15 +1455,26 @@ class ChromaStore(BaseVectorStore):
                 if new_only:
                     self.collection.delete(ids=new_only)
                 if old_ids:
-                    self.collection.upsert(
-                        ids=old_ids,
-                        documents=old.get("documents") or [],
-                        metadatas=old.get("metadatas") or [],
-                        embeddings=[
-                            list(map(float, vector))
-                            for vector in (old.get("embeddings") or [])
-                        ],
-                    )
+                    # Chroma 1.5 no longer returns embeddings from get() even
+                    # when requested. Rebuild the old vectors from the saved
+                    # text instead of trusting a silently empty embeddings list.
+                    old_documents = old.get("documents") or []
+                    old_metadatas = old.get("metadatas") or []
+                    from .text_splitter import Chunk
+
+                    old_chunks = [
+                        Chunk(
+                            text=str(old_documents[index] or ""),
+                            index=int((old_metadatas[index] or {}).get("chunk_index", index) or 0),
+                            metadata=dict(old_metadatas[index] or {}),
+                        )
+                        for index in range(min(len(old_documents), len(old_metadatas)))
+                    ]
+                    if old_chunks:
+                        self._add_chunks_unlocked(
+                            old_chunks,
+                            publish_revision=False,
+                        )
                 self._invalidate_count_cache()
                 self._bump_mutation()
 
@@ -1434,13 +1523,17 @@ class ChromaStore(BaseVectorStore):
         if where:
             filters.append(where)
         combined = filters[0] if len(filters) == 1 else {"$and": filters}
-        data = self.collection.get(where=combined, include=["documents", "metadatas"])
+        data = self.collection.get(
+            where=_backend_where(combined), include=["documents", "metadatas"]
+        )
         ids = data.get("ids") or []
         docs = data.get("documents") or []
         metas = data.get("metadatas") or []
         grouped: Dict[str, List[Hit]] = {}
         for i in range(len(ids)):
             meta = metas[i] if i < len(metas) else {}
+            if not _metadata_matches(meta or {}, combined):
+                continue
             src = str((meta or {}).get("source") or "")
             hit = Hit(id=ids[i], text=docs[i] or "", score=1.0, metadata=meta)
             grouped.setdefault(src, []).append(hit)
@@ -1471,7 +1564,9 @@ class ChromaStore(BaseVectorStore):
         if where:
             filters.append(where)
         combined = filters[0] if len(filters) == 1 else {"$and": filters}
-        data = self.collection.get(where=combined, include=["documents", "metadatas"])
+        data = self.collection.get(
+            where=_backend_where(combined), include=["documents", "metadatas"]
+        )
         ids = data.get("ids") or []
         docs = data.get("documents") or []
         metas = data.get("metadatas") or []
@@ -1479,6 +1574,7 @@ class ChromaStore(BaseVectorStore):
             Hit(id=ids[i], text=docs[i] or "", score=1.0,
                 metadata=metas[i] if i < len(metas) else {})
             for i in range(len(ids))
+            if _metadata_matches(metas[i] if i < len(metas) else {}, combined)
         ]
         if len(hits) <= 1:
             return hits
@@ -1537,12 +1633,27 @@ class ChromaStore(BaseVectorStore):
         with Timer(f"embedding encode x{len(query_texts)}"):
             q_vecs = self.embedding_model.encode(query_texts, batch_size=len(query_texts)).tolist()
 
+        postfilter = _where_requires_postfilter(where)
+        backend_where = _backend_where(where)
+        requested = max(1, int(top_k))
+        if postfilter:
+            ceiling = max(
+                requested,
+                int(os.getenv("VECTOR_FILTER_FETCH_MAX", "2000") or 2000),
+            )
+            requested = min(
+                ceiling,
+                max(
+                    requested * 20,
+                    int(self.hybrid_fetch_k) if self.hybrid_enabled else 0,
+                ),
+            )
         kwargs: Dict[str, Any] = {
             "query_embeddings": q_vecs,
-            "n_results": max(1, int(top_k)),
+            "n_results": requested,
         }
-        if where:
-            kwargs["where"] = where
+        if backend_where:
+            kwargs["where"] = backend_where
 
         with Timer(f"chroma batch query x{len(query_texts)}"):
             res = _query_chroma_with_retry(
@@ -1570,12 +1681,15 @@ class ChromaStore(BaseVectorStore):
                 
                 if score < score_threshold:
                     continue
+                metadata = metas[i] if i < len(metas) else {}
+                if where and not _metadata_matches(metadata, where):
+                    continue
                 hits.append(
                     Hit(
                         id=_id,
                         text=docs[i] if i < len(docs) else "",
                         score=score,
-                        metadata=metas[i] if i < len(metas) else {},
+                        metadata=metadata,
                     )
                 )
             
@@ -1586,7 +1700,7 @@ class ChromaStore(BaseVectorStore):
                     else query_text
                 )
                 hits = self._fuse_hybrid(lexical_query, hits, top_k, where=where)
-            results.append(hits)
+            results.append(hits[: max(1, int(top_k))])
         
         return results
 
@@ -1675,10 +1789,15 @@ class ChromaStore(BaseVectorStore):
         if self.count() == 0:
             return []
         kwargs: Dict[str, Any] = {"include": ["metadatas"]}
-        if where:
-            kwargs["where"] = where
+        backend_where = _backend_where(where)
+        if backend_where:
+            kwargs["where"] = backend_where
         data = self.collection.get(**kwargs)
-        metas = data.get("metadatas") or []
+        metas = [
+            metadata
+            for metadata in (data.get("metadatas") or [])
+            if _metadata_matches(metadata or {}, where)
+        ]
         agg: Dict[str, Dict[str, Any]] = {}
         for m in metas:
             src = str(m.get("source") or m.get("filepath") or "unknown")
@@ -1701,6 +1820,101 @@ class ChromaStore(BaseVectorStore):
             include=[],
         )
         return bool(probe.get("ids"))
+
+    def get_source_chunks(
+        self,
+        source: str,
+        *,
+        where: Optional[Dict[str, Any]] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> List[Hit]:
+        conditions = [{"source": source}]
+        if where:
+            conditions.append(where)
+        combined = conditions[0] if len(conditions) == 1 else {"$and": conditions}
+        postfilter = _where_requires_postfilter(combined)
+        kwargs: Dict[str, Any] = {
+            "where": _backend_where(combined),
+            "include": ["documents", "metadatas"],
+        }
+        if not postfilter:
+            kwargs.update(limit=max(1, int(limit)), offset=max(0, int(offset)))
+        data = self.collection.get(**kwargs)
+        ids = data.get("ids") or []
+        docs = data.get("documents") or []
+        metas = data.get("metadatas") or []
+        hits = [
+            Hit(
+                id=ids[i],
+                text=docs[i] or "",
+                score=1.0,
+                metadata=metas[i] if i < len(metas) else {},
+            )
+            for i in range(len(ids))
+            if _metadata_matches(metas[i] if i < len(metas) else {}, combined)
+        ]
+        return hits[max(0, int(offset)) : max(0, int(offset)) + max(1, int(limit))]
+
+    def get_chunk(
+        self,
+        chunk_id: str,
+        where: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Hit]:
+        kwargs: Dict[str, Any] = {
+            "ids": [chunk_id],
+            "include": ["documents", "metadatas"],
+        }
+        backend_where = _backend_where(where)
+        if backend_where:
+            kwargs["where"] = backend_where
+        data = self.collection.get(**kwargs)
+        ids = data.get("ids") or []
+        if not ids:
+            return None
+        docs = data.get("documents") or []
+        metas = data.get("metadatas") or []
+        metadata = metas[0] if metas else {}
+        if where and not _metadata_matches(metadata, where):
+            return None
+        return Hit(
+            id=chunk_id,
+            text=docs[0] if docs else "",
+            score=1.0,
+            metadata=metadata,
+        )
+
+    def update_chunk(
+        self,
+        chunk_id: str,
+        text: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        if self.embedding_model is None:
+            raise RuntimeError("当前未配置 embedding 模型，无法更新分块")
+        current = self.get_chunk(chunk_id)
+        if current is None:
+            return False
+        merged = {**dict(current.metadata or {}), **dict(metadata or {})}
+        vector = self.embedding_model.encode([text], batch_size=1).tolist()[0]
+        self.collection.upsert(
+            ids=[chunk_id],
+            documents=[text],
+            embeddings=[vector],
+            metadatas=[merged],
+        )
+        if self._bm25 is not None:
+            self._bm25.upsert_documents([chunk_id], [text], [merged])
+        self._bump_mutation()
+        return True
+
+    def drop_collection(self) -> None:
+        try:
+            self.client.delete_collection(self.collection_name)
+        except Exception as exc:  # noqa: BLE001 - already absent is success
+            if "does not exist" not in str(exc).lower() and "not found" not in str(exc).lower():
+                raise
+        self._invalidate_bm25(discard_disk=True)
 
     def count(self) -> int:
         """返回分块总数（带缓存）。"""

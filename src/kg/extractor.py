@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 import threading
-from typing import Dict, List, Tuple
+import time
+from typing import Dict, List, Optional, Tuple
 
 from src.llm import LocalLLM
 from src.kg.schema import Entity, Relation, Triple
@@ -41,12 +42,21 @@ class KGExtractor:
         max_entities_per_chunk: int = 20,
         max_relations_per_chunk: int = 30,
         extract_timeout: float = 60.0,
+        max_workers: int = 4,
+        max_chunks: Optional[int] = None,
+        total_timeout: float = 0.0,
     ) -> None:
         self.llm = llm
         self.max_entities = max_entities_per_chunk
         self.max_relations = max_relations_per_chunk
         # 单次抽取超时（秒）。本地 1.5B 模型 10 秒经常跑不完，默认放宽到 60。
         self.extract_timeout = extract_timeout
+        self.max_workers = max(1, int(max_workers))
+        self.max_chunks = max_chunks
+        self.total_timeout = max(0.0, float(total_timeout))
+        # 有界并发：超时后底层 LLM 调用仍在运行，用信号量限制同时在飞的任务数，
+        # 避免批量建图时无限累积 daemon 线程并持续消耗模型并发。
+        self._semaphore = threading.BoundedSemaphore(self.max_workers)
 
     def extract(self, text: str, source_doc: str = "") -> Tuple[List[Entity], List[Relation]]:
         """Extract entities and relations from a single text."""
@@ -58,9 +68,12 @@ class KGExtractor:
             text = text[:6000]
         # EXTRACT_PROMPT 内含 JSON 大括号，不能走 str.format，用替换注入
         prompt = self.EXTRACT_PROMPT.replace("{text}", text)
-        # 用 daemon 线程跑 LLM 调用并 join(timeout)：超时后主流程立即返回。
-        # 之前的 ThreadPoolExecutor 写法在 with 块退出时 shutdown(wait=True)
-        # 仍会阻塞到生成结束，超时形同虚设。
+
+        # 有界并发：达到上限时直接放弃本块，避免超时任务无限累积继续消耗模型并发。
+        if not self._semaphore.acquire(blocking=False):
+            logger.warning("KG 抽取并发已达上限（%d），放弃本块", self.max_workers)
+            return [], []
+
         holder: Dict[str, object] = {}
 
         def _run() -> None:
@@ -70,6 +83,8 @@ class KGExtractor:
                 )
             except Exception as exc:  # noqa: BLE001
                 holder["err"] = exc
+            finally:
+                self._semaphore.release()
 
         worker = threading.Thread(target=_run, daemon=True)
         worker.start()
@@ -89,7 +104,13 @@ class KGExtractor:
         entities: List[Entity] = []
         relations: List[Relation] = []
         triples: List[Triple] = []
+        if self.max_chunks is not None:
+            chunks = chunks[: max(0, int(self.max_chunks))]
+        deadline = time.monotonic() + self.total_timeout if self.total_timeout > 0 else None
         for chunk in chunks:
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning("KG 抽取达到总时长上限，提前结束")
+                break
             text = chunk.get("text") or chunk.get("content") or ""
             source_doc = chunk.get("source_doc") or chunk.get("metadata", {}).get("source", "")
             chunk_id = chunk.get("chunk_id") or chunk.get("id")

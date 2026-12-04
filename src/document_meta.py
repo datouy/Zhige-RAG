@@ -393,6 +393,7 @@ def enrich_file(
     ocr_cfg: Optional[Dict] = None,
     xiaomi_cfg: Optional[Dict] = None,
     vision_cfg: Optional[Dict] = None,
+    fallback_title: Optional[str] = None,
 ) -> List[Document]:
     """解析单个文件并产出带完整元数据的小节 Document 列表。
 
@@ -413,7 +414,7 @@ def enrich_file(
         logger.warning("文件不存在: %s", p)
         return []
     ext = p.suffix.lower()
-    fallback_title = p.stem
+    fallback_title = str(fallback_title or "").strip() or p.stem
     now = datetime.now()
 
     # 1. 读取原始文本 + frontmatter（仅 MD）

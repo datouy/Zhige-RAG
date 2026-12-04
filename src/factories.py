@@ -18,9 +18,9 @@ from collections import OrderedDict
 from threading import Lock
 
 from src.utils import get_logger
-from src.vector_store import ChromaStore, hybrid_kwargs
+from src.vector_store import BaseVectorStore, create_vector_store, hybrid_kwargs
 from src.embeddings import EmbeddingModel
-from src.kg.store import SQLiteGraphStore
+from src.kg.store import KGStore, SQLiteGraphStore, create_kg_store
 
 logger = get_logger("factories")
 
@@ -49,11 +49,11 @@ def _sanitize_user_id(user_id: str) -> str:
 class TenantAwareFactory:
     """多租户组件工厂，按 user_id 隔离资源。"""
     _lock = Lock()
-    _chroma_stores: OrderedDict[str, ChromaStore] = OrderedDict()
+    _chroma_stores: OrderedDict[str, BaseVectorStore] = OrderedDict()
     # user_id -> 其名下的 collection 全名集合（用于 cleanup 反查，
     # 因为 chroma_stores 的 key 是脱敏后的名字，无法从 user_id 直接匹配）
     _user_collections: Dict[str, Set[str]] = {}
-    _kg_stores: Dict[str, SQLiteGraphStore] = {}
+    _kg_stores: Dict[str, KGStore] = {}
     _embedding: Optional[EmbeddingModel] = None
     _CHROMA_CACHE_MAX = int(os.getenv("RAG_CHROMA_CACHE_MAX", "32") or 32)
 
@@ -77,7 +77,7 @@ class TenantAwareFactory:
         return cls._embedding
 
     @classmethod
-    def get_chroma_store(cls, user_id: str, config: dict) -> ChromaStore:
+    def get_chroma_store(cls, user_id: str, config: dict) -> BaseVectorStore:
         """获取用户专属的 ChromaStore。
 
         collection_name 格式：{sanitized_user_id}_{base_collection_name}
@@ -101,13 +101,8 @@ class TenantAwareFactory:
         embed = cls.get_embedding(config)
         with cls._lock:
             if collection_name not in cls._chroma_stores:
-                persist_dir = config["vector_store"]["persist_directory"]
-                cls._chroma_stores[collection_name] = ChromaStore(
-                    persist_directory=persist_dir,
-                    collection_name=collection_name,
-                    embedding_model=embed,
-                    distance_fn=config["vector_store"].get("distance_fn", "cosine"),
-                    **hybrid_kwargs(config.get("vector_store", {})),
+                cls._chroma_stores[collection_name] = cls._build_vector_store(
+                    collection_name, embed, config
                 )
                 cls._user_collections.setdefault(user_id, set()).add(collection_name)
             cls._chroma_stores.move_to_end(collection_name)
@@ -116,7 +111,9 @@ class TenantAwareFactory:
             return cls._chroma_stores[collection_name]
 
     @classmethod
-    def get_chroma_store_by_name(cls, collection_name: str, config: dict) -> ChromaStore:
+    def get_chroma_store_by_name(
+        cls, collection_name: str, config: dict
+    ) -> BaseVectorStore:
         """通过完整 collection_name 获取 ChromaStore（不隔离用户）。"""
         with cls._lock:
             if collection_name in cls._chroma_stores:
@@ -126,32 +123,75 @@ class TenantAwareFactory:
         embed = cls.get_embedding(config)
         with cls._lock:
             if collection_name not in cls._chroma_stores:
-                persist_dir = config["vector_store"]["persist_directory"]
-                cls._chroma_stores[collection_name] = ChromaStore(
-                    persist_directory=persist_dir,
-                    collection_name=collection_name,
-                    embedding_model=embed,
-                    distance_fn=config["vector_store"].get("distance_fn", "cosine"),
-                    **hybrid_kwargs(config.get("vector_store", {})),
+                cls._chroma_stores[collection_name] = cls._build_vector_store(
+                    collection_name, embed, config
                 )
             cls._chroma_stores.move_to_end(collection_name)
             while len(cls._chroma_stores) > cls._CHROMA_CACHE_MAX:
                 cls._chroma_stores.popitem(last=False)
             return cls._chroma_stores[collection_name]
 
-    @classmethod
-    def get_kg_store(cls, user_id: str, config: dict) -> SQLiteGraphStore:
-        """获取用户专属的 KG SQLite Store。
+    @staticmethod
+    def _build_vector_store(
+        collection_name: str,
+        embedding: Any,
+        config: dict,
+    ) -> BaseVectorStore:
+        vector_cfg = config.get("vector_store", {}) or {}
+        embedding_cfg = config.get("embedding", {}) or {}
+        dimension = (
+            os.getenv("PGVECTOR_DIM")
+            or vector_cfg.get("dim")
+            or os.getenv("EMBEDDING_DIM")
+            or embedding_cfg.get("dim")
+            or getattr(embedding, "dimension", 0)
+            or getattr(embedding, "dim", 0)
+        )
+        return create_vector_store(
+            backend=str(
+                os.getenv("VECTOR_STORE_BACKEND")
+                or vector_cfg.get("backend")
+                or "chroma"
+            ),
+            pgvector_dsn=str(
+                os.getenv("PGVECTOR_DSN")
+                or os.getenv("VECTOR_STORE_PGVECTOR_DSN")
+                or vector_cfg.get("pgvector_dsn")
+                or ""
+            ),
+            persist_directory=vector_cfg.get("persist_directory", "data/chroma_db"),
+            collection_name=collection_name,
+            embedding_model=embedding,
+            distance_fn=vector_cfg.get("distance_fn", "cosine"),
+            dim=dimension,
+            **hybrid_kwargs(vector_cfg),
+        )
 
-        db_path 格式：{项目根}/data/kg_{user_id}.db
+    @classmethod
+    def get_kg_store(cls, user_id: str, config: dict) -> KGStore:
+        """获取用户专属的知识图谱 Store。
+
+        SQLite 使用 ``data/kg_{user_id}.db``；Neo4j 使用 ``tenant_id``
+        约束节点与关系的可见范围。
         """
         if user_id not in cls._kg_stores:
             with cls._lock:
                 if user_id not in cls._kg_stores:
-                    # 锚定项目根目录，避免受进程工作目录影响
-                    db_path = _runtime_data_dir() / f"kg_{user_id}.db"
-                    db_path.parent.mkdir(parents=True, exist_ok=True)
-                    cls._kg_stores[user_id] = SQLiteGraphStore(db_path=str(db_path))
+                    kg_cfg = dict(config.get("knowledge_graph") or {})
+                    backend = str(
+                        os.getenv("KG_BACKEND") or kg_cfg.get("backend") or "sqlite"
+                    ).lower()
+                    if backend == "neo4j":
+                        kg_cfg["backend"] = "neo4j"
+                        cls._kg_stores[user_id] = create_kg_store(
+                            kg_cfg, tenant_id=user_id
+                        )
+                    else:
+                        db_path = _runtime_data_dir() / f"kg_{user_id}.db"
+                        db_path.parent.mkdir(parents=True, exist_ok=True)
+                        cls._kg_stores[user_id] = SQLiteGraphStore(
+                            db_path=str(db_path)
+                        )
         return cls._kg_stores[user_id]
 
     @classmethod
@@ -177,20 +217,22 @@ class TenantAwareFactory:
         # 慢操作放在锁外：删除 collection 与关闭 KG 连接都是 IO
         for store in stores:
             try:
-                store.client.delete_collection(store.collection_name)
+                store.drop_collection()
                 logger.info("已删除用户 %s 的 collection %s", user_id, store.collection_name)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("删除 collection %s 失败: %s", store.collection_name, exc)
 
         if kg_store is not None:
             try:
-                kg_store.close()
+                close = getattr(kg_store, "close", None)
+                if callable(close):
+                    close()
             except Exception:  # noqa: BLE001
                 pass
 
         # 删除 KG SQLite 文件（路径与 get_kg_store 一致）
         kg_db = _runtime_data_dir() / f"kg_{user_id}.db"
-        if kg_db.exists():
+        if kg_db.exists() and not isinstance(kg_store, type(None)) and hasattr(kg_store, "db_path"):
             kg_db.unlink()
 
     @classmethod

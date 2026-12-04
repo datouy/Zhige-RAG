@@ -1,0 +1,284 @@
+# Optional shared-storage topology. Do not use this file until all of the
+# following are provisioned and reachable:
+# - PostgreSQL with pgvector
+# - Neo4j
+# - Redis
+# - a ReadWriteMany volume for raw source files (or an external file gateway)
+# - secrets: DATABASE_URL, PGVECTOR_DSN, NEO4J_PASSWORD, REDIS_URL
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: zhige-raw-rwx
+  namespace: zhige
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: replace-with-rwx-storage-class
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zhige-api-ha
+  namespace: zhige
+  labels:
+    app: zhige
+    component: api-ha
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: zhige
+      component: api-ha
+  template:
+    metadata:
+      labels:
+        app: zhige
+        component: api-ha
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/api/metrics"
+    spec:
+      serviceAccountName: zhige-api
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: api
+          image: zhige/api:0.4.0
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: zhige-config
+          env:
+            - name: ZHIGE_DEPLOYMENT_MODE
+              value: ha
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+            - name: RATE_LIMIT_STORAGE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+            - name: CACHE_STORAGE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+            - name: VECTOR_STORE_BACKEND
+              value: pgvector
+            - name: VECTOR_STORE_PGVECTOR_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: PGVECTOR_DSN
+            - name: PGVECTOR_DIM
+              value: "512"
+            - name: KG_BACKEND
+              value: neo4j
+            - name: NEO4J_URI
+              value: bolt://neo4j:7687
+            - name: NEO4J_USER
+              value: neo4j
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: NEO4J_PASSWORD
+            - name: INGEST_JOB_BACKEND
+              value: database
+            - name: INGEST_EXECUTION_MODE
+              value: worker
+            - name: INGEST_JOB_LEASE_HEARTBEAT_SECONDS
+              value: "30"
+            - name: RAW_STORAGE_MODE
+              value: shared-filesystem
+            - name: RAW_DOCS_DIR
+              value: /data/raw
+            - name: ZHIGE_LOCAL_OVERRIDES_PATH
+              value: /tmp/local_overrides.yaml
+          readinessProbe:
+            httpGet:
+              path: /api/ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/health/live
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 8
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: raw
+              mountPath: /data/raw
+            - name: cache
+              mountPath: /root/.cache
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+        - name: ingest-worker
+          image: zhige/api:0.4.0
+          imagePullPolicy: Always
+          command: ["python", "scripts/ingest_worker.py", "--poll", "2"]
+          envFrom:
+            - configMapRef:
+                name: zhige-config
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+            - name: VECTOR_STORE_BACKEND
+              value: pgvector
+            - name: VECTOR_STORE_PGVECTOR_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: PGVECTOR_DSN
+            - name: PGVECTOR_DIM
+              value: "512"
+            - name: KG_BACKEND
+              value: neo4j
+            - name: NEO4J_URI
+              value: bolt://neo4j:7687
+            - name: NEO4J_USER
+              value: neo4j
+            - name: NEO4J_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: NEO4J_PASSWORD
+            - name: INGEST_JOB_BACKEND
+              value: database
+            - name: INGEST_EXECUTION_MODE
+              value: worker
+            - name: INGEST_JOB_LEASE_HEARTBEAT_SECONDS
+              value: "30"
+            - name: RAW_STORAGE_MODE
+              value: shared-filesystem
+            - name: RAW_DOCS_DIR
+              value: /data/raw
+            - name: ZHIGE_LOCAL_OVERRIDES_PATH
+              value: /tmp/local_overrides.yaml
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: raw
+              mountPath: /data/raw
+            - name: cache
+              mountPath: /root/.cache
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+      volumes:
+        - name: raw
+          persistentVolumeClaim:
+            claimName: zhige-raw-rwx
+        - name: cache
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zhige-api-ha
+  namespace: zhige
+  labels:
+    app: zhige
+    component: api-ha
+spec:
+  selector:
+    app: zhige
+    component: api-ha
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zhige-api-ha
+  namespace: zhige
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: zhige
+      component: api-ha
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: zhige-api-ha
+  namespace: zhige
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: zhige-api-ha
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300

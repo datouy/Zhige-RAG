@@ -80,6 +80,8 @@ _LIGHT_COLUMN_MIGRATIONS = {
         ("index_status", "VARCHAR(20) NOT NULL DEFAULT 'indexed'"),
         ("last_indexed_at", "TIMESTAMP"),
         ("last_index_error", "TEXT"),
+        ("raw_storage_key", "VARCHAR(1024)"),
+        ("superseded_raw_storage_keys_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("responsible_user_id", "VARCHAR(36)"),
         ("responsible_name", "VARCHAR(128)"),
         ("review_interval_days", "INTEGER NOT NULL DEFAULT 90"),
@@ -113,6 +115,9 @@ _LIGHT_COLUMN_MIGRATIONS = {
         ("webhook_secret_ciphertext", "TEXT"),
         ("webhook_last_received_at", "TIMESTAMP"),
         ("webhook_received_count", "INTEGER NOT NULL DEFAULT 0"),
+    ],
+    "ingest_jobs": [
+        ("checkpoint_json", "TEXT"),
     ],
 }
 
@@ -196,6 +201,8 @@ def _migrate_document_record_key() -> None:
                     valid_until TIMESTAMP,
                     last_reviewed_at TIMESTAMP,
                     current_version_id VARCHAR(36),
+                    raw_storage_key VARCHAR(1024),
+                    superseded_raw_storage_keys_json TEXT NOT NULL DEFAULT '[]',
                     created_at DATETIME,
                     updated_at DATETIME,
                     CONSTRAINT uq_docrecord_user_kb_source
@@ -211,7 +218,9 @@ def _migrate_document_record_key() -> None:
                     updated_at_source, index_status, last_indexed_at,
                     last_index_error, responsible_user_id, responsible_name,
                     review_interval_days, effective_at, valid_until,
-                    last_reviewed_at, current_version_id, created_at, updated_at
+                    last_reviewed_at, current_version_id,
+                    raw_storage_key, superseded_raw_storage_keys_json,
+                    created_at, updated_at
                 )
                 SELECT
                     id, user_id, kb_id, source, title, doc_status, acl,
@@ -220,7 +229,9 @@ def _migrate_document_record_key() -> None:
                     COALESCE(index_status, 'indexed'), last_indexed_at,
                     last_index_error, responsible_user_id, responsible_name,
                     COALESCE(review_interval_days, 90), effective_at, valid_until,
-                    last_reviewed_at, current_version_id, created_at, updated_at
+                    last_reviewed_at, current_version_id,
+                    raw_storage_key, COALESCE(superseded_raw_storage_keys_json, '[]'),
+                    created_at, updated_at
                 FROM document_records_legacy_key
                 """
             )

@@ -37,7 +37,6 @@ services:
       - ZHIGE_COOKIE_SECURE=${ZHIGE_COOKIE_SECURE:-1}
       - ZHIGE_TOKEN_RESPONSE_ENABLED=${ZHIGE_TOKEN_RESPONSE_ENABLED:-0}
       - ZHIGE_DEPLOYMENT_MODE=single-node
-      - INGEST_JOB_BACKEND=json
       - ZHIGE_SCIM_TOKEN=${ZHIGE_SCIM_TOKEN:-}
       - ZHIGE_RESTORE_AUTO_RESTART_ALLOWED=${ZHIGE_RESTORE_AUTO_RESTART_ALLOWED:-1}
       - MCP_SANDBOX_MODE=${MCP_SANDBOX_MODE:-process}
@@ -51,11 +50,18 @@ services:
       - CACHE_STORAGE_URL=redis://redis:6379/0
       # 单机多 worker：利用多核提升并发吞吐（Chroma 本地卷读多写少，默认 2 即可）。
       - WEB_CONCURRENCY=${WEB_CONCURRENCY:-2}
+      - RAG_WORKERS=${RAG_WORKERS:-4}
+      - RAG_MAX_PENDING=${RAG_MAX_PENDING:-64}
+      - RAG_QUEUE_TIMEOUT=${RAG_QUEUE_TIMEOUT:-30}
       - PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus-multiprocess
       - INGEST_EXECUTION_MODE=worker
-      - INGEST_JOB_BACKEND=json
+      - INGEST_JOB_BACKEND=database
       - INGEST_WORKERS=${INGEST_WORKERS:-2}
       - INGEST_MAX_PENDING=${INGEST_MAX_PENDING:-100}
+      - INGEST_MAX_PENDING_PER_TENANT=${INGEST_MAX_PENDING_PER_TENANT:-25}
+      - INGEST_MAX_RETRIES=${INGEST_MAX_RETRIES:-2}
+      - INGEST_RETRY_BACKOFF_SECONDS=${INGEST_RETRY_BACKOFF_SECONDS:-5}
+      - INGEST_JOB_LEASE_HEARTBEAT_SECONDS=${INGEST_JOB_LEASE_HEARTBEAT_SECONDS:-30}
       - WEB_SEARCH_ENABLED=${WEB_SEARCH_ENABLED:-true}
       - OPENSERP_BASE_URL=http://openserp:7000
       - OPENSERP_TIMEOUT=${OPENSERP_TIMEOUT:-30}
@@ -68,10 +74,28 @@ services:
       - ZHIGE_QUOTA_CHAT_DAY=${ZHIGE_QUOTA_CHAT_DAY:-20000}
       - ZHIGE_QUOTA_INGEST_MINUTE=${ZHIGE_QUOTA_INGEST_MINUTE:-20}
       - ZHIGE_QUOTA_INGEST_DAY=${ZHIGE_QUOTA_INGEST_DAY:-2000}
-      # Chroma
+      # 存储后端。三项同时切换到共享存储后，再把 ZHIGE_DEPLOYMENT_MODE 改为 ha。
+      - VECTOR_STORE_BACKEND=${VECTOR_STORE_BACKEND:-chroma}
+      - VECTOR_STORE_PGVECTOR_DSN=${VECTOR_STORE_PGVECTOR_DSN:-}
+      - PGVECTOR_DIM=${PGVECTOR_DIM:-0}
+      - KG_BACKEND=${KG_BACKEND:-sqlite}
+      - NEO4J_URI=${NEO4J_URI:-bolt://localhost:7687}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-}
+      - NEO4J_DATABASE=${NEO4J_DATABASE:-neo4j}
+      # Chroma（仅在 VECTOR_STORE_BACKEND=chroma 时使用）
       - VECTOR_STORE_PERSIST_DIR=/app/data/chroma
       # Paths
       - DATA_PATH=/app/data/raw
+      - RAW_STORAGE_MODE=${RAW_STORAGE_MODE:-local}
+      - RAW_STORAGE_S3_BUCKET=${RAW_STORAGE_S3_BUCKET:-}
+      - RAW_STORAGE_S3_PREFIX=${RAW_STORAGE_S3_PREFIX:-raw}
+      - RAW_STORAGE_S3_ENDPOINT=${RAW_STORAGE_S3_ENDPOINT:-}
+      - RAW_STORAGE_S3_REGION=${RAW_STORAGE_S3_REGION:-us-east-1}
+      - RAW_STORAGE_S3_ACCESS_KEY=${RAW_STORAGE_S3_ACCESS_KEY:-}
+      - RAW_STORAGE_S3_SECRET_KEY=${RAW_STORAGE_S3_SECRET_KEY:-}
+      - RAW_STORAGE_S3_SESSION_TOKEN=${RAW_STORAGE_S3_SESSION_TOKEN:-}
+      - RAW_STORAGE_S3_STAGING_DIR=/app/data/.raw-storage-staging
       - LOG_PATH=/app/logs/server.log
       # 设置页的可写覆盖必须落在数据卷，config/ 以只读方式挂载。
       - ZHIGE_LOCAL_OVERRIDES_PATH=/app/data/local_overrides.yaml
@@ -118,12 +142,37 @@ services:
       - CACHE_STORAGE_URL=redis://redis:6379/0
       - PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus-multiprocess
       - INGEST_EXECUTION_MODE=worker
+      - INGEST_JOB_BACKEND=database
+      - RAG_WORKERS=${RAG_WORKERS:-4}
+      - RAG_MAX_PENDING=${RAG_MAX_PENDING:-64}
+      - RAG_QUEUE_TIMEOUT=${RAG_QUEUE_TIMEOUT:-30}
       - INGEST_MAX_PENDING=${INGEST_MAX_PENDING:-100}
+      - INGEST_MAX_PENDING_PER_TENANT=${INGEST_MAX_PENDING_PER_TENANT:-25}
+      - INGEST_MAX_RETRIES=${INGEST_MAX_RETRIES:-2}
+      - INGEST_RETRY_BACKOFF_SECONDS=${INGEST_RETRY_BACKOFF_SECONDS:-5}
+      - INGEST_JOB_LEASE_HEARTBEAT_SECONDS=${INGEST_JOB_LEASE_HEARTBEAT_SECONDS:-30}
+      - VECTOR_STORE_BACKEND=${VECTOR_STORE_BACKEND:-chroma}
+      - VECTOR_STORE_PGVECTOR_DSN=${VECTOR_STORE_PGVECTOR_DSN:-}
+      - PGVECTOR_DIM=${PGVECTOR_DIM:-0}
+      - KG_BACKEND=${KG_BACKEND:-sqlite}
+      - NEO4J_URI=${NEO4J_URI:-bolt://localhost:7687}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-}
+      - NEO4J_DATABASE=${NEO4J_DATABASE:-neo4j}
       - WEB_SEARCH_ENABLED=${WEB_SEARCH_ENABLED:-true}
       - OPENSERP_BASE_URL=http://openserp:7000
       - OPENSERP_TIMEOUT=${OPENSERP_TIMEOUT:-30}
       - VECTOR_STORE_PERSIST_DIR=/app/data/chroma
       - DATA_PATH=/app/data/raw
+      - RAW_STORAGE_MODE=${RAW_STORAGE_MODE:-local}
+      - RAW_STORAGE_S3_BUCKET=${RAW_STORAGE_S3_BUCKET:-}
+      - RAW_STORAGE_S3_PREFIX=${RAW_STORAGE_S3_PREFIX:-raw}
+      - RAW_STORAGE_S3_ENDPOINT=${RAW_STORAGE_S3_ENDPOINT:-}
+      - RAW_STORAGE_S3_REGION=${RAW_STORAGE_S3_REGION:-us-east-1}
+      - RAW_STORAGE_S3_ACCESS_KEY=${RAW_STORAGE_S3_ACCESS_KEY:-}
+      - RAW_STORAGE_S3_SECRET_KEY=${RAW_STORAGE_S3_SECRET_KEY:-}
+      - RAW_STORAGE_S3_SESSION_TOKEN=${RAW_STORAGE_S3_SESSION_TOKEN:-}
+      - RAW_STORAGE_S3_STAGING_DIR=/app/data/.raw-storage-staging
       - LOG_PATH=/app/logs/ingest-worker.log
       - ZHIGE_LOCAL_OVERRIDES_PATH=/app/data/local_overrides.yaml
     volumes:
@@ -140,10 +189,7 @@ services:
       openserp:
         condition: service_started
     healthcheck:
-      test:
-        - CMD-SHELL
-        - >-
-          python -c "import json,time,pathlib; d=json.loads(pathlib.Path('/app/data/ingest_worker_heartbeat.json').read_text()); raise SystemExit(0 if time.time()-float(d['updated_at']) < 60 else 1)"
+      test: ["CMD", "python", "scripts/ingest_worker_health.py", "--max-age", "60"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -153,7 +199,9 @@ services:
       - zhige-network
 
   postgres:
-    image: postgres:15-alpine
+    # pgvector 镜像与官方 PostgreSQL 15 数据格式兼容；默认仍使用 Chroma，
+    # 但切换 VECTOR_STORE_BACKEND=pgvector 时无需再更换数据库镜像。
+    image: pgvector/pgvector:pg15
     container_name: zhige-postgres
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-raguser}

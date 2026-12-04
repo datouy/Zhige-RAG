@@ -26,8 +26,6 @@ P2.1 安全要点
 """
 from __future__ import annotations
 
-import json
-import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -120,29 +118,7 @@ async def kg_list_entities(
         if search:
             entities = store.find_entities_by_name(search, fuzzy=True, limit=limit)
         else:
-            conn = sqlite3.connect(store.db_path)
-            cur = conn.cursor()
-            query = "SELECT name, type, description, aliases, attributes FROM entities"
-            params: List[Any] = []
-            if type:
-                query += " WHERE type = ?"
-                params.append(type)
-            query += " LIMIT ?"
-            params.append(limit)
-            cur.execute(query, params)
-            from src.kg.schema import Entity
-
-            for row in cur.fetchall():
-                entities.append(
-                    Entity(
-                        name=row[0],
-                        type=row[1] or "Other",
-                        description=row[2] or "",
-                        aliases=json.loads(row[3] or "[]"),
-                        attributes=json.loads(row[4] or "{}"),
-                    )
-                )
-            conn.close()
+            entities = store.list_entities(type_name=type, limit=limit)
         return {
             "entities": [
                 {"name": e.name, "type": e.type, "description": e.description, "aliases": e.aliases}
@@ -166,38 +142,19 @@ async def kg_list_relations(
     user: User = current_user
     try:
         store = _get_user_kg_store(user.id)
-        conn = sqlite3.connect(store.db_path)
-        cur = conn.cursor()
-        query = (
-            "SELECT source, target, type, description, weight, attributes "
-            "FROM relations WHERE 1=1"
-        )
-        params: List[Any] = []
-        if source:
-            query += " AND source = ?"
-            params.append(source)
-        if target:
-            query += " AND target = ?"
-            params.append(target)
-        if type:
-            query += " AND type = ?"
-            params.append(type)
-        query += " LIMIT ?"
-        params.append(limit)
-        cur.execute(query, params)
-        relations: List[Dict[str, Any]] = []
-        for row in cur.fetchall():
-            relations.append(
-                {
-                    "source": row[0],
-                    "target": row[1],
-                    "type": row[2],
-                    "description": row[3],
-                    "weight": float(row[4] or 1.0),
-                    "attributes": json.loads(row[5] or "{}"),
-                }
+        relations = [
+            {
+                "source": relation.source,
+                "target": relation.target,
+                "type": relation.type,
+                "description": relation.description,
+                "weight": relation.weight,
+                "attributes": relation.attributes,
+            }
+            for relation in store.list_relations(
+                source=source, target=target, type_name=type, limit=limit
             )
-        conn.close()
+        ]
         return {"relations": relations, "total": len(relations)}
     except Exception as exc:
         logger.error("kg_list_relations 失败: %s", exc)
@@ -275,6 +232,8 @@ async def kg_query(
             "results": results,
             "limit": validated.max_limit,
         }
+    except CypherValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"cypher rejected: {exc}") from exc
     except HTTPException:
         raise
     except Exception as exc:

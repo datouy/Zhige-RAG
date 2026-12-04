@@ -8,15 +8,23 @@
 # - PostgreSQL 15+ (external or via operator)
 # - Redis 7+ (optional)
 
-# Deployment boundary
-# This release is supported as a single-node deployment. The API uses a
-# single-writer Chroma volume and local graph database; HPA is capped at one
-# replica and updates use Recreate, so there is brief downtime. pgvector support
-# exists in code but is not a supported HA release path yet.
+# Deployment boundaries
+# The default manifests remain the supported single-node deployment: local
+# Chroma + SQLite graph + one API replica + Recreate updates. This is deliberate.
 #
-# The same facts are exposed by GET /api/v1/system/capabilities. Do not raise
-# the API replica count or change ZHIGE_DEPLOYMENT_MODE to ha until Chroma,
-# graph state, task state and cross-node locks have all moved to shared stores.
+# ha.yaml is an optional shared-storage example for operators who provide all of:
+# - PostgreSQL with pgvector and the application database
+# - Neo4j and the credentials used by every API/worker replica
+# - Redis for shared rate limits, cache invalidation and locks
+# - database-backed ingest jobs and worker leases
+# - either a ReadWriteMany raw-source file volume or an S3-compatible bucket
+#
+# The example manifest uses an RWX volume. To use object storage instead, set
+# RAW_STORAGE_MODE=s3 and supply RAW_STORAGE_S3_* through the environment or a
+# Secret. The API and ingestion worker must use the same bucket and prefix.
+# Workload identity is preferred; avoid putting long-lived access keys in a
+# ConfigMap. The S3 path is unit-tested with a fake client but still requires
+# acceptance testing against the target MinIO/S3 implementation.
 
 # Quick Start
 # 1. Create namespace
@@ -46,15 +54,21 @@ kubectl -n zhige logs -l app=zhige -f
 # 到需要 GPU 的本地生成模型时，才单独增加 GPU resource 与节点调度配置。
 
 # Scaling
-# 当前 Chroma 与用户级知识图谱是本地单写文件库，必须保持 replicas=1。
-# 不要手动扩容，也不要提高 hpa.yaml 的 maxReplicas。
-# 如需多副本，先迁移到集中式向量库/图数据库，并为任务、限流和缓存提供
-# 分布式存储，再同步修改 Deployment 与 HPA。
+# 默认 deployment.yaml 与 hpa.yaml 必须保持 replicas=1。
+# 多副本请使用独立的 ha.yaml，不要直接修改默认清单：
+kubectl apply -f ha.yaml
+# ha.yaml 创建 Service zhige-api-ha；确认 Ingress/负载均衡后端改到该 Service，
+# 同时把 NEO4J_URI 和 storageClassName 替换为集群内实际值。
 
 # Capability checks
-# 发布后先确认接口返回 topology=single-node、ha_supported=false：
+# 默认清单应返回 topology=single-node、ha_supported=false：
 kubectl -n zhige port-forward svc/zhige-api 8000:80
 curl http://127.0.0.1:8000/api/v1/system/capabilities
+
+# HA 清单必须返回 topology=shared-storage、ha_supported=true。若不是，
+# Runtime profile 会在 ZHIGE_DEPLOYMENT_MODE=ha 时拒绝启动，而不是静默降级：
+kubectl -n zhige port-forward svc/zhige-api-ha 18000:80
+curl http://127.0.0.1:18000/api/v1/system/capabilities
 
 # Enterprise integrations
 # - SCIM 2.0: set ZHIGE_SCIM_TOKEN in zhige-secrets, then use /scim/v2/Users.

@@ -213,6 +213,7 @@ embedding:
   model_name: "./models/bge-small-zh-v1.5-onnx"
   device: "cpu"
   batch_size: 32                       # P0-3：批量32，入库吞吐+查询一次编码
+  dim: 0                               # 0=使用本地模型元数据；远程 Embedding 建 pgvector 时建议显式填写
   normalize_embeddings: true
   max_seq_length: 512
   # 仅对 bge-*-zh-v1.5 系列等"查询需加指令"的本地模型生效；
@@ -232,6 +233,7 @@ embedding:
 vector_store:
   backend: "chroma"  # chroma | pgvector（pgvector需配pgvector_dsn并安装psycopg+pgvector扩展）
   pgvector_dsn: ""   # 如 postgresql://user:pass@localhost:5432/zhige
+  dim: 0             # 0=读取 embedding.dim/模型元数据；设置 PGVECTOR_DIM 可覆盖
   collection_name: "chinese_rag_kb"
   persist_directory: "data/chroma_db"
   distance_fn: "cosine"
@@ -458,10 +460,9 @@ decision:
 llm:
   backend: "extractive"
   # 可选异步 HTTP 后端（仅 ollama/openai 后端生效）：
-  #   sync  —— 标准库 urllib，零额外依赖（默认，行为不变）
-  #   httpx —— httpx 异步客户端做非阻塞 I/O（需 pip install httpx），
-  #            供异步问答接口（astream_answer）等调用方按 supports_async 选用
-  http_backend: "sync"
+  #   httpx —— 默认，共享 AsyncClient 做非阻塞流式 I/O
+  #   sync  —— 标准库 urllib；仅在目标环境明确要求同步兼容时使用
+  http_backend: "httpx"
 
   # --- backend: ollama ---
   # model 用 `ollama list` 显示的名字；Ollama 自带 OpenAI 兼容端点。
