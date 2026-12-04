@@ -4165,20 +4165,96 @@ class ChatApp {
             return;
         }
         const sorted = chunks.slice().sort((a, b) => Number(a.metadata?.chunk_index || 0) - Number(b.metadata?.chunk_index || 0));
-        box.innerHTML = `${detailHead}${sorted.map((chunk, index) => {
+        const bulkBar = document ? `<div class="chunk-toolbar">
+            <span class="muted small">可拆分、合并后一次保存</span>
+            <button class="btn btn-primary btn-sm chunk-bulk-save" type="button">批量保存</button>
+        </div>` : "";
+        box.innerHTML = `${detailHead}${bulkBar}${sorted.map((chunk, index) => {
             const heading = chunk.metadata?.chunk_prefix || chunk.metadata?.breadcrumb || "";
-            return `<article class="chunk-card" data-chunk="${this.esc(chunk.id)}">
+            return `<article class="chunk-card" data-chunk="${this.esc(chunk.id)}" data-source-chunk="${this.esc(chunk.id)}">
                 <div class="chunk-head">
-                    <span class="muted small">${index + 1}${heading ? ` · ${this.esc(heading)}` : ""}</span>
-                    <button class="btn btn-secondary btn-sm chunk-save" type="button">保存</button>
+                    <span class="muted small"><span class="chunk-number">${index + 1}</span>${heading ? ` · ${this.esc(heading)}` : ""}</span>
+                    <span class="chunk-actions"><button class="btn btn-secondary btn-sm chunk-split" type="button">拆分</button><button class="btn btn-secondary btn-sm chunk-merge" type="button">合并下一块</button><button class="btn btn-secondary btn-sm chunk-save" type="button">保存本块</button></span>
                 </div>
                 <textarea class="chunk-text" rows="4" aria-label="分块 ${index + 1}">${this.esc(chunk.text || "")}</textarea>
             </article>`;
         }).join("")}`;
-        box.querySelectorAll(".chunk-card").forEach((card) => {
-            card.querySelector(".chunk-save").addEventListener("click", () => this.saveChunk(card.dataset.chunk, card));
-        });
+        box.querySelectorAll(".chunk-card").forEach((card) => this.bindChunkEditor(card));
+        box.querySelector(".chunk-bulk-save")?.addEventListener("click", () => this.saveChunksBulk(document.id, box));
         if (document) this.bindDocumentActions(box, document);
+    }
+
+    bindChunkEditor(card) {
+        card.querySelector(".chunk-save")?.addEventListener("click", () => this.saveChunk(card.dataset.chunk, card));
+        card.querySelector(".chunk-split")?.addEventListener("click", () => this.splitChunkCard(card));
+        card.querySelector(".chunk-merge")?.addEventListener("click", () => this.mergeChunkCard(card));
+    }
+
+    splitChunkCard(card) {
+        const textarea = card.querySelector(".chunk-text");
+        const text = textarea.value.trim();
+        let parts = text.split(/\n\s*\n+/).map((part) => part.trim()).filter(Boolean);
+        if (parts.length < 2) {
+            const midpoint = Math.floor(text.length / 2);
+            const match = text.slice(midpoint).match(/[。！？.!?]\s*/);
+            const cut = match ? midpoint + match.index + match[0].length : midpoint;
+            parts = [text.slice(0, cut).trim(), text.slice(cut).trim()].filter(Boolean);
+        }
+        if (parts.length < 2) {
+            this.showAlert("当前内容较短，无法自动拆分", "error");
+            return;
+        }
+        textarea.value = parts[0];
+        let anchor = card;
+        parts.slice(1).forEach((part) => {
+            const clone = card.cloneNode(true);
+            clone.removeAttribute("data-chunk");
+            clone.dataset.sourceChunk = card.dataset.sourceChunk;
+            clone.querySelector(".chunk-text").value = part;
+            anchor.after(clone);
+            this.bindChunkEditor(clone);
+            anchor = clone;
+        });
+    }
+
+    mergeChunkCard(card) {
+        const next = card.nextElementSibling;
+        if (!next?.classList.contains("chunk-card")) {
+            this.showAlert("后面没有可合并的分块", "error");
+            return;
+        }
+        const current = card.querySelector(".chunk-text");
+        const following = next.querySelector(".chunk-text");
+        current.value = `${current.value.trim()}\n\n${following.value.trim()}`.trim();
+        next.remove();
+    }
+
+    async saveChunksBulk(recordId, box) {
+        if (!recordId) {
+            this.showAlert("当前文档缺少台账 id", "error");
+            return;
+        }
+        const chunks = Array.from(box.querySelectorAll(".chunk-card")).map((card) => ({
+            id: card.dataset.chunk || undefined,
+            source_id: card.dataset.sourceChunk || undefined,
+            text: card.querySelector(".chunk-text").value.trim(),
+        })).filter((item) => item.text);
+        if (!chunks.length) {
+            this.showAlert("至少保留一个非空分块", "error");
+            return;
+        }
+        const button = box.querySelector(".chunk-bulk-save");
+        button.disabled = true;
+        try {
+            await this.api(`/documents/${encodeURIComponent(recordId)}/chunks`, { method: "PUT", body: { chunks } });
+            this.showAlert(`已保存 ${chunks.length} 个分块`);
+            const current = this.documents?.find((item) => item.id === recordId);
+            await this.openDocChunks(current?.source || current?.path, current);
+        } catch (error) {
+            this.showAlert(`批量保存失败：${error.message}`, "error");
+        } finally {
+            button.disabled = false;
+        }
     }
 
     async saveChunk(chunkId, card) {

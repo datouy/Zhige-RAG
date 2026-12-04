@@ -2132,6 +2132,22 @@ body.is-dragging .drop-overlay {
     background: var(--surface);
 }
 
+.chunk-toolbar,
+.chunk-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.chunk-toolbar {
+    justify-content: space-between;
+    margin: 0 8px 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface-muted, #f5f6f2);
+}
+
 .chunk-head {
     display: flex;
     align-items: center;
