@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>分享管理 · 知阁</title>
+  <link rel="stylesheet" href="/css/shares.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="wordmark" href="/"><span class="brand">知阁</span><span>公开分享</span></a>
+    <a class="back" href="/">返回工作台</a>
+  </header>
+  <main class="layout">
+    <section class="panel create-panel">
+      <div class="panel-head">
+        <p class="eyebrow">PUBLISH</p>
+        <h1>创建知识库分享</h1>
+        <p>匿名访客只能检索带公开 ACL 的资料。链接可随时撤销。</p>
+      </div>
+      <form id="create-form">
+        <label>知识库<select id="kb-select" required></select></label>
+        <label>分享名称<input id="share-name" maxlength="80" value="公开问答" required></label>
+        <div class="form-row">
+          <label>有效期<select id="expiry"><option value="">长期有效</option><option value="7">7 天</option><option value="30">30 天</option><option value="90">90 天</option><option value="365">1 年</option></select></label>
+          <label>欢迎语<input id="welcome" maxlength="500" value="欢迎咨询，我会只根据公开资料回答。"></label>
+        </div>
+        <label>允许嵌入的网站<textarea id="origins" rows="4" placeholder="每行一个，例如：
+https://www.example.com
+
+留空表示任何网站都可嵌入；API 仍不发送登录凭证。"></textarea></label>
+        <p class="hint">填写来源后，只有这些网站可以读取配置和调用匿名问答。</p>
+        <button class="primary" type="submit">创建分享</button>
+      </form>
+      <div id="created" class="created" hidden></div>
+    </section>
+    <section class="panel list-panel">
+      <div class="panel-head compact">
+        <div><p class="eyebrow">ACTIVE LINKS</p><h2>已创建的分享</h2></div>
+        <span id="count" class="count">0</span>
+      </div>
+      <div id="share-list" class="share-list"><p class="empty">正在载入…</p></div>
+    </section>
+  </main>
+  <script src="/js/branding.js"></script>
+  <script src="/js/shares.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+{
+  "name": "zhige-desktop-shell",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Lightweight desktop shell for a running Zhige server",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}

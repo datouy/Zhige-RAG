@@ -212,7 +212,11 @@ async def lifespan(app: FastAPI):
             )
             logger.info("配置预热完成（%d 个顶级字段）", len(cfg))
         except Exception as cfg_err:
-            logger.warning("配置预热失败（继续启动）: %s", cfg_err)
+            # HA 声明和共享存储前置条件是启动安全门禁。以前这里只记 warning
+            # 后继续启动，会让缺少 PostgreSQL/Redis/RWX 原文卷的 Pod
+            # “看似启动成功”，随后多副本互相覆盖数据。
+            logger.error("运行拓扑校验失败，拒绝启动: %s", cfg_err)
+            raise
 
         try:
             from src.config.validator import validate_config
@@ -268,6 +272,21 @@ async def lifespan(app: FastAPI):
                 await governance_task
             except asyncio.CancelledError:
                 pass
+
+        try:
+            from src.http_client import (
+                close_async_http_clients,
+                close_sync_http_clients,
+            )
+            from src.rag_pipeline import shutdown_rag_work_pool
+
+            shutdown_rag_work_pool()
+            await close_async_http_clients()
+            close_sync_http_clients()
+            logger.info("RAG 工作池与共享 HTTP 连接已关闭")
+        except Exception as _client_shutdown_err:
+            logger.warning("共享工作池或 HTTP 连接关闭失败: %s", _client_shutdown_err)
+
         from src.db.database import close_db
 
         close_db()
@@ -333,7 +352,7 @@ app.add_middleware(
 app.add_middleware(SlowAPIMiddleware)
 
 # 安全响应头中间件（P2.3 / P2.4）
-from api.middleware import SecurityHeadersMiddleware
+from api.middleware import PublicShareCORSMiddleware, SecurityHeadersMiddleware
 
 app.add_middleware(SecurityHeadersMiddleware)
 
@@ -370,6 +389,9 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
 )
+# Added after CORSMiddleware so it wraps it and can answer anonymous share
+# preflights from origins that are not in the deployment-wide allowlist.
+app.add_middleware(PublicShareCORSMiddleware)
 
 
 # =========================== 路由挂载 ===========================
@@ -388,11 +410,13 @@ from api.routes import (
     mcp_router,
     onboarding_router,
     saved_agents_router,
+    shares_router,
     scim_router,
     settings_router,
     system_router,
     team_router,
     web_router,
+    workflows_router,
 )
 
 # 直接使用子路由里写明的 ``Depends(get_current_user)``：每个端点都要拿
@@ -409,6 +433,8 @@ app.include_router(web_router)
 app.include_router(kg_router)
 app.include_router(agent_router)
 app.include_router(saved_agents_router)
+app.include_router(workflows_router)
+app.include_router(shares_router)
 app.include_router(scim_router)
 app.include_router(mcp_router)
 app.include_router(eval_router)

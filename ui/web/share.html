@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>知识库问答</title>
+  <style>
+    :root{--brand:#185c4a;--ink:#17211c;--muted:#68756d;--line:#dce4de;--paper:#f5f7f3}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:var(--paper);color:var(--ink);font:15px/1.55 "Microsoft YaHei",system-ui,sans-serif}main{width:min(840px,calc(100% - 28px));margin:40px auto}.head{display:flex;justify-content:space-between;align-items:end;margin-bottom:18px}.brand{font-size:22px;font-weight:700}.kb{color:var(--muted)}.chat{background:#fff;border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 18px 60px #23352a12}.log{height:min(58vh,560px);overflow:auto;padding:24px}.empty{padding:36px 0;text-align:center;color:var(--muted)}.msg{max-width:82%;padding:12px 14px;margin:0 0 12px;border-radius:12px;white-space:pre-wrap}.msg.user{margin-left:auto;background:#e3f0e9}.msg.answer{background:#f6f7f3;border:1px solid var(--line)}.sources{margin-top:10px;padding-top:9px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}form{display:flex;gap:9px;padding:14px;border-top:1px solid var(--line)}textarea{flex:1;resize:none;border:1px solid var(--line);border-radius:9px;padding:11px;font:inherit}button{border:0;border-radius:9px;padding:0 18px;background:var(--brand);color:#fff;font:inherit;cursor:pointer}button:disabled{opacity:.55}.error{color:#9f352b}.footer{margin-top:14px;color:var(--muted);font-size:12px;text-align:center}
+  </style>
+</head>
+<body>
+  <main>
+    <header class="head"><div><div class="brand" id="brand">知阁</div><div class="kb" id="kb-name">正在载入分享…</div></div><div id="welcome"></div></header>
+    <section class="chat"><div class="log" id="log" aria-live="polite"><div class="empty">载入中</div></div><form id="ask"><textarea id="question" rows="2" maxlength="2000" placeholder="输入问题" aria-label="输入问题"></textarea><button id="send">发送</button></form></section>
+    <div class="footer" id="footer">回答仅使用分享知识库中的公开资料</div>
+  </main>
+  <script>
+  (() => {
+    const token = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+    const log = document.querySelector('#log');
+    fetch('/api/v1/public/shares/' + encodeURIComponent(token), { credentials: 'omit' }).then(async response => { const data = await response.json(); if (!response.ok) throw new Error(data.message || data.detail); return data; }).then(data => {
+      document.title = data.name;
+      document.documentElement.style.setProperty('--brand', data.brand.color);
+      document.querySelector('#brand').textContent = data.brand.name;
+      document.querySelector('#kb-name').textContent = data.knowledge_base.name;
+      document.querySelector('#welcome').textContent = data.welcome_text;
+      document.querySelector('#footer').textContent = data.brand.footer_text || '回答仅使用分享知识库中的公开资料';
+      log.innerHTML = '<div class="empty">可以开始提问了</div>';
+    }).catch(error => { log.replaceChildren(); const message = document.createElement('div'); message.className = 'empty error'; message.textContent = error.message; log.appendChild(message); });
+    document.querySelector('#ask').onsubmit = async event => {
+      event.preventDefault();
+      const input = document.querySelector('#question'), send = document.querySelector('#send'), question = input.value.trim();
+      if (!question) return;
+      input.value = ''; send.disabled = true;
+      log.querySelector('.empty')?.remove();
+      const mine = document.createElement('div'); mine.className = 'msg user'; mine.textContent = question; log.appendChild(mine);
+      const answer = document.createElement('div'); answer.className = 'msg answer'; answer.textContent = '正在查找…'; log.appendChild(answer); log.scrollTop = log.scrollHeight;
+      try {
+        const response = await fetch('/api/v1/public/shares/' + encodeURIComponent(token) + '/ask', { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question }) });
+        const data = await response.json(); if (!response.ok) throw new Error(data.message || data.detail);
+        answer.textContent = data.answer || '没有找到相关内容';
+        if (data.sources?.length) { const sources = document.createElement('div'); sources.className = 'sources'; sources.textContent = '依据：' + data.sources.map(item => item.title || item.source || item.filename || '资料').slice(0, 5).join('、'); answer.appendChild(sources); }
+      } catch (error) { answer.classList.add('error'); answer.textContent = error.message; }
+      send.disabled = false; log.scrollTop = log.scrollHeight;
+    };
+  })();
+  </script>
+</body>
+</html>

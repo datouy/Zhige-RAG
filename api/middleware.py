@@ -10,12 +10,18 @@
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import secrets
+from datetime import datetime
+from typing import Callable
+from urllib.parse import unquote
 
+from sqlalchemy import or_
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 
 # ----------------------------------------------------------------------
@@ -109,6 +115,103 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
             "geolocation=(), camera=(), microphone=(), payment=()"
         )
         response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        return response
+
+
+def _share_allows_origin(token: str, origin: str) -> bool:
+    """Check one active share without exposing its token or database model."""
+    from src.db.database import SessionLocal
+    from src.db.models import KnowledgeBaseShare
+
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = datetime.utcnow()
+    with SessionLocal() as db:
+        row = (
+            db.query(KnowledgeBaseShare)
+            .filter(
+                KnowledgeBaseShare.token_hash == token_hash,
+                KnowledgeBaseShare.revoked_at.is_(None),
+                or_(
+                    KnowledgeBaseShare.expires_at.is_(None),
+                    KnowledgeBaseShare.expires_at > now,
+                ),
+            )
+            .first()
+        )
+        if row is None:
+            return False
+        try:
+            allowed = json.loads(row.allowed_origins_json or "[]")
+        except (TypeError, ValueError):
+            return False
+        return not allowed or origin in {str(item).lower() for item in allowed}
+
+
+class PublicShareCORSMiddleware(BaseHTTPMiddleware):
+    """Allow a valid share's own origin list to call its anonymous API.
+
+    The normal application keeps credentialed CORS restricted to a static
+    deployment allowlist. Public shares intentionally use ``credentials:
+    omit`` in both the public page and widget, so their per-share origin policy
+    can safely add response and preflight headers. This middleware is mounted
+    outside ``CORSMiddleware`` and only recognizes the two public API paths.
+    """
+
+    _PATH_PREFIX = "/api/v1/public/shares/"
+
+    def __init__(
+        self,
+        app,
+        allow_origin: Callable[[str, str], bool] | None = None,
+    ) -> None:
+        super().__init__(app)
+        self.allow_origin = allow_origin or _share_allows_origin
+
+    @classmethod
+    def _token(cls, path: str) -> str:
+        if not path.startswith(cls._PATH_PREFIX):
+            return ""
+        suffix = path[len(cls._PATH_PREFIX) :]
+        token = suffix[:-4] if suffix.endswith("/ask") else suffix
+        if not token or "/" in token or len(token) > 200:
+            return ""
+        return unquote(token)
+
+    def _origin_allowed(self, request: Request) -> tuple[str, bool]:
+        origin = (request.headers.get("origin") or "").strip().rstrip("/").lower()
+        token = self._token(request.url.path)
+        if not origin or not token:
+            return origin, False
+        try:
+            return origin, bool(self.allow_origin(token, origin))
+        except Exception:
+            return origin, False
+
+    @staticmethod
+    def _headers(origin: str) -> dict[str, str]:
+        return {
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type",
+            "Access-Control-Max-Age": "600",
+            "Vary": "Origin",
+        }
+
+    async def dispatch(self, request: Request, call_next) -> Response:
+        origin, allowed = self._origin_allowed(request)
+        if self._token(request.url.path) and request.method == "OPTIONS":
+            if not allowed:
+                return JSONResponse(
+                    {"detail": "当前网站未被授权使用此分享"},
+                    status_code=403,
+                    headers={"Vary": "Origin"},
+                )
+            return Response(status_code=204, headers=self._headers(origin))
+
+        response = await call_next(request)
+        if allowed and "access-control-allow-origin" not in response.headers:
+            for name, value in self._headers(origin).items():
+                response.headers[name] = value
         return response
 
 
