@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>可视化工作流 · 知阁</title>
+  <link rel="stylesheet" href="/css/workflows.css">
+  <link rel="stylesheet" href="/css/workflow-node-config.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="wordmark" href="/"><span class="brand">知阁</span> <span>Workflow Studio</span></a>
+    <div class="actions">
+      <select id="workflow-select" aria-label="选择工作流"><option value="">新建工作流</option></select>
+      <button id="new-workflow" class="btn quiet">新建</button>
+      <button id="save-workflow" class="btn primary">保存</button>
+    </div>
+  </header>
+  <main>
+    <aside class="inspector">
+      <label>知识库<select id="kb-select"></select></label>
+      <label>名称<input id="workflow-name" value="知识检索流程"></label>
+      <label>说明<textarea id="workflow-description" rows="3">检索后生成带引用回答</textarea></label>
+      <div class="palette">
+        <h2>节点</h2>
+        <button data-add="input">输入</button>
+        <button data-add="retrieval">检索</button>
+        <button data-add="answer">回答</button>
+        <button data-add="template">模板</button>
+        <button data-add="output">输出</button>
+      </div>
+      <div class="node-settings">
+        <h2>节点配置</h2>
+        <div id="node-config"><p>选择画布中的节点后编辑参数。</p></div>
+      </div>
+      <p class="hint">拖动节点移动位置。先点节点右侧圆点，再点另一节点完成连线。</p>
+      <button id="delete-workflow" class="btn danger">删除工作流</button>
+    </aside>
+    <section class="canvas-wrap">
+      <svg id="edges" aria-hidden="true"></svg>
+      <div id="canvas" aria-label="工作流画布"></div>
+    </section>
+    <aside class="runbar">
+      <h2>运行</h2>
+      <textarea id="run-input" rows="5" placeholder="输入要交给工作流的问题">请概括知识库中的主要内容。</textarea>
+      <button id="run-workflow" class="btn primary wide">运行工作流</button>
+      <div id="run-meta" class="meta"></div>
+      <pre id="run-output">尚未运行</pre>
+    </aside>
+  </main>
+  <script src="/js/branding.js"></script>
+  <script src="/js/workflows.js" defer></script>
+</body>
+</html>
