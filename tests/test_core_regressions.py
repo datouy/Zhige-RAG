@@ -51,6 +51,24 @@ def test_markdown_loader_keeps_table_structure(tmp_path):
     assert "| 电池 | 5500mAh |" in docs[0].content
 
 
+def test_txt_loader_parses_an_18_mib_file_without_truncation(tmp_path):
+    path = tmp_path / "large-policy.txt"
+    one_mib = b"0123456789abcdef" * 65536
+    marker = b"\nLARGE_FILE_END_MARKER\n"
+    with path.open("wb") as stream:
+        for _ in range(18):
+            stream.write(one_mib)
+        stream.write(marker)
+
+    docs = load_document(path)
+
+    assert len(docs) == 1
+    assert docs[0].content.endswith("LARGE_FILE_END_MARKER")
+    assert len(docs[0].content.encode("utf-8")) >= 18 * 1024 * 1024
+    assert docs[0].metadata["encoding"] == "utf-8-sig"
+    assert path.exists()
+
+
 def test_pdf_loader_emits_page_coordinates(tmp_path):
     import pymupdf
 

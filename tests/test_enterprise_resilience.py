@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
+import importlib.util
 import json
 import os
 import subprocess
@@ -13,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+import sqlalchemy as sa
 from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
@@ -184,6 +187,16 @@ def test_generation_failure_mapping_is_safe_and_retryable():
     assert saturated.status_code == 503
     assert saturated.headers["X-Zhige-Error-Code"] == "generation_capacity_exhausted"
 
+    from src.bounded_executor import WorkPoolBackpressureError
+
+    busy = chat_routes._generation_failure_http(
+        WorkPoolBackpressureError("pool full")
+    )
+    assert busy is not None
+    assert busy.status_code == 503
+    assert busy.headers["Retry-After"] == "5"
+    assert busy.headers["X-Zhige-Error-Code"] == "generation_capacity_exhausted"
+
 
 def test_chat_endpoint_returns_safe_503_when_generation_dependency_fails(monkeypatch):
     class FailingPipeline:
@@ -247,6 +260,210 @@ def test_pipeline_stream_error_does_not_expose_dependency_details():
     serialized = json.dumps(event, ensure_ascii=False)
     assert "internal-llm" not in serialized
     assert "private-model" not in serialized
+
+
+def test_pipeline_stream_error_maps_work_pool_saturation_to_backpressure():
+    from src.bounded_executor import WorkPoolBackpressureError
+    from src.rag_pipeline import _safe_stream_error
+
+    event = _safe_stream_error(WorkPoolBackpressureError("pool full"))
+
+    assert event == {
+        "event": "error",
+        "data": "生成服务当前繁忙，请稍后重试",
+        "code": "generation_capacity_exhausted",
+    }
+
+
+def test_async_json_aborts_while_streaming_an_oversized_response(monkeypatch):
+    import src.http_client as http_client
+
+    yielded: list[bytes] = []
+
+    class Response:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        async def aiter_bytes(self):
+            for chunk in (b"12345", b"67890", b"unreachable"):
+                yielded.append(chunk)
+                yield chunk
+
+    class Context:
+        async def __aenter__(self):
+            return Response()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class Client:
+        def stream(self, *_args, **_kwargs):
+            return Context()
+
+    monkeypatch.setattr(http_client, "_MAX_RESPONSE_BYTES", 8)
+    monkeypatch.setattr(http_client, "_get_async_client", lambda _trust_env: Client())
+
+    with pytest.raises(RemoteServiceError, match="响应体超过上限"):
+        asyncio.run(
+            http_client.async_post_json(
+                "https://example.invalid/v1/models",
+                {},
+                headers={},
+                timeout=1,
+                label="测试服务",
+            )
+        )
+
+    assert yielded == [b"12345", b"67890"]
+
+
+def _load_migration_011():
+    root = os.path.dirname(os.path.dirname(__file__))
+    path = os.path.join(root, "alembic", "versions", "011_raw_storage_key.py")
+    spec = importlib.util.spec_from_file_location("migration_011_raw_storage_key", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_raw_storage_migration_is_replay_safe_after_lightweight_upgrade(
+    tmp_path, monkeypatch
+):
+    migration = _load_migration_011()
+    assert migration.down_revision == "010_ingest_job_state"
+
+    class TracedOperations:
+        def __init__(self, bind):
+            self.bind = bind
+            self.added = []
+
+        def get_bind(self):
+            return self.bind
+
+        def add_column(self, table_name, column):
+            self.added.append((table_name, column.name, column.type.length, column.nullable))
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'migration.db'}")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE document_records ("
+                "id VARCHAR(36), raw_storage_key VARCHAR(1024), "
+                "superseded_raw_storage_keys_json TEXT NOT NULL DEFAULT '[]')"
+            )
+        columns = {item["name"] for item in sa.inspect(engine).get_columns("document_records")}
+        assert "raw_storage_key" in columns
+        operations = TracedOperations(engine)
+        monkeypatch.setattr(migration, "op", operations)
+
+        migration.upgrade()
+
+        assert operations.added == []
+    finally:
+        engine.dispose()
+
+
+def test_raw_storage_migration_adds_missing_column(tmp_path, monkeypatch):
+    migration = _load_migration_011()
+
+    class TracedOperations:
+        def __init__(self, bind):
+            self.bind = bind
+            self.added = []
+
+        def get_bind(self):
+            return self.bind
+
+        def add_column(self, table_name, column):
+            self.added.append((table_name, column.name, column.type.length, column.nullable))
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'migration-missing.db'}")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE document_records (id VARCHAR(36))")
+        operations = TracedOperations(engine)
+        monkeypatch.setattr(migration, "op", operations)
+
+        migration.upgrade()
+
+        assert operations.added == [
+            ("document_records", "raw_storage_key", 1024, True),
+            ("document_records", "superseded_raw_storage_keys_json", None, False),
+        ]
+    finally:
+        engine.dispose()
+
+
+def test_legacy_document_key_rebuild_preserves_raw_storage_columns(
+    tmp_path, monkeypatch
+):
+    import src.db.database as database
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'legacy-document-key.db'}")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE document_records ("
+                "id VARCHAR(36) PRIMARY KEY, "
+                "user_id VARCHAR(36) NOT NULL, "
+                "kb_id VARCHAR(36), "
+                "source VARCHAR(512) NOT NULL, "
+                "title VARCHAR(512), "
+                "doc_status VARCHAR(20) NOT NULL DEFAULT 'active', "
+                "acl VARCHAR(512) NOT NULL DEFAULT '*', "
+                "department VARCHAR(100), "
+                "content_hash VARCHAR(64), "
+                "chunk_count INTEGER DEFAULT 0, "
+                "file_ext VARCHAR(16), "
+                "updated_at_source DATETIME, "
+                "index_status VARCHAR(20) NOT NULL DEFAULT 'indexed', "
+                "last_indexed_at TIMESTAMP, "
+                "last_index_error TEXT, "
+                "responsible_user_id VARCHAR(36), "
+                "responsible_name VARCHAR(128), "
+                "review_interval_days INTEGER NOT NULL DEFAULT 90, "
+                "effective_at TIMESTAMP, "
+                "valid_until TIMESTAMP, "
+                "last_reviewed_at TIMESTAMP, "
+                "current_version_id VARCHAR(36), "
+                "raw_storage_key VARCHAR(1024), "
+                "superseded_raw_storage_keys_json TEXT NOT NULL DEFAULT '[]', "
+                "created_at DATETIME, "
+                "updated_at DATETIME, "
+                "UNIQUE(user_id, source))"
+            )
+            connection.execute(
+                sa.text(
+                    "INSERT INTO document_records "
+                    "(id, user_id, kb_id, source, raw_storage_key, "
+                    "superseded_raw_storage_keys_json) VALUES "
+                    "('doc-1', 'user-1', 'kb-1', 'policy.txt', 'raw/current.txt', "
+                    ":history)"
+                ),
+                {"history": json.dumps(["raw/old.txt"])},
+            )
+        monkeypatch.setattr(database, "engine", engine)
+
+        database._migrate_document_record_key()
+
+        columns = {
+            item["name"]
+            for item in sa.inspect(engine).get_columns("document_records")
+        }
+        assert {
+            "raw_storage_key",
+            "superseded_raw_storage_keys_json",
+        }.issubset(columns)
+        with engine.connect() as connection:
+            row = connection.exec_driver_sql(
+                "SELECT raw_storage_key, superseded_raw_storage_keys_json "
+                "FROM document_records WHERE id='doc-1'"
+            ).one()
+        assert row[0] == "raw/current.txt"
+        assert json.loads(row[1]) == ["raw/old.txt"]
+    finally:
+        engine.dispose()
 
 
 def test_database_session_history_is_available_without_process_memory(tmp_path):

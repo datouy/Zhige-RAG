@@ -75,8 +75,11 @@ def test_runtime_images_include_postgres_backup_tools():
 
 def test_ingest_worker_healthcheck_uses_worker_heartbeat():
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    worker_env = compose["services"]["ingest-worker"]["environment"]
     worker_healthcheck = compose["services"]["ingest-worker"]["healthcheck"]["test"]
-    assert any("ingest_worker_heartbeat.json" in item for item in worker_healthcheck)
+    assert "INGEST_JOB_BACKEND=database" in worker_env
+    assert "scripts/ingest_worker_health.py" in worker_healthcheck
+    assert all("ingest_worker_heartbeat.json" not in item for item in worker_healthcheck)
 
 
 def test_incremental_connector_schema_and_cronjob_are_available():

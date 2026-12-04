@@ -12,10 +12,13 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException, Response
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 from starlette.requests import Request
 
 import src.backup_service as backup_service
 import src.ingest_jobs as ingest_jobs
+import src.ingest_job_store as ingest_job_store
 import src.tenant_quota as tenant_quota
 from api.routes import team
 
@@ -144,6 +147,47 @@ print(json.dumps(claimed.get('job_id') if claimed else None))
         outputs.append(json.loads(stdout.strip().splitlines()[-1]))
     assert sorted(value is not None for value in outputs) == [False, True]
     assert job_id in outputs
+
+
+def test_database_ingest_jobs_enforce_tenant_limit_and_retry_to_dead_letter(
+    tmp_path, monkeypatch
+):
+    db_engine = create_engine(f"sqlite:///{tmp_path / 'jobs.db'}")
+    db_sessions = sessionmaker(bind=db_engine)
+    monkeypatch.setattr(ingest_job_store, "engine", db_engine)
+    monkeypatch.setattr(ingest_job_store, "SessionLocal", db_sessions)
+    monkeypatch.setenv("INGEST_JOB_BACKEND", "database")
+    monkeypatch.setattr(ingest_jobs, "_JOB_STORE", None)
+    monkeypatch.setattr(ingest_jobs, "_MAX_PENDING_PER_TENANT", 1)
+    monkeypatch.setattr(ingest_jobs, "_MAX_RETRIES", 1)
+    monkeypatch.setattr(ingest_jobs, "_RETRY_BACKOFF_SECONDS", 0.0)
+    try:
+        first = ingest_jobs.create_job(
+            "file", "first.txt", {"tenant_id": "tenant-a", "user_id": "a"}
+        )
+        with pytest.raises(ingest_jobs.IngestQueueFullError, match="租户"):
+            ingest_jobs.create_job(
+                "file", "second.txt", {"tenant_id": "tenant-a", "user_id": "a"}
+            )
+        other = ingest_jobs.create_job(
+            "file", "other.txt", {"tenant_id": "tenant-b", "user_id": "b"}
+        )
+        assert other != first
+
+        claimed = ingest_jobs.claim_next_job("worker-1")
+        assert claimed and claimed["job_id"] == first
+        retried = ingest_jobs.fail_job(first, "temporary outage")
+        assert retried["status"] == "queued"
+        assert retried["retry_count"] == 1
+
+        claimed = ingest_jobs.claim_next_job("worker-2")
+        assert claimed and claimed["job_id"] == first
+        exhausted = ingest_jobs.fail_job(first, "still down")
+        assert exhausted["status"] == "dead_letter"
+        assert exhausted["retry_count"] == 1
+        assert ingest_jobs.list_jobs(status="dead_letter")[0]["job_id"] == first
+    finally:
+        db_engine.dispose()
 
 
 def test_encrypted_backup_verifies_detects_tamper_and_stages_restore(tmp_path, monkeypatch):

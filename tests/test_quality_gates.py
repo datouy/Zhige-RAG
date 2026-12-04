@@ -165,7 +165,7 @@ def test_status_fallback_never_drops_acl_filter():
     pipeline._retrieve("合同审批", 5, None, ["*", "finance"])
     fallback_where = captured["security_where"]
     assert "doc_status" not in str(fallback_where)
-    assert "$in" in str(fallback_where)
+    assert "$contains_any" in str(fallback_where)
     assert "finance" in str(fallback_where)
 
 
@@ -197,14 +197,7 @@ def test_status_fallback_is_disabled_when_collection_has_status_metadata():
 def test_agent_builtin_document_tools_keep_acl_filter():
     captured = {}
 
-    class _Collection:
-        def get(self, **kwargs):
-            captured["chunks"] = kwargs.get("where")
-            return {"ids": [], "documents": [], "metadatas": []}
-
     class _Store:
-        collection = _Collection()
-
         def query(self, **kwargs):
             captured["search"] = kwargs.get("where")
             return []
@@ -213,13 +206,18 @@ def test_agent_builtin_document_tools_keep_acl_filter():
             captured["list"] = where
             return []
 
+        def get_source_chunks(self, source, *, where=None, limit=10, offset=0):
+            del source, limit, offset
+            captured["chunks"] = where
+            return []
+
     store = _Store()
     groups = ["*", "finance"]
     assert SearchDocumentsTool(store, groups).run(query="合同").success
     assert ListDocumentsTool(store, groups).run().success
     assert GetDocumentChunksTool(store, groups).run(source="contract.md").success
     for key in ("search", "list", "chunks"):
-        assert "$in" in str(captured[key])
+        assert "$contains_any" in str(captured[key])
         assert "finance" in str(captured[key])
 
 

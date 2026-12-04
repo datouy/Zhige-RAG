@@ -60,7 +60,7 @@ def test_runtime_capabilities_report_single_node_boundaries(monkeypatch):
     assert payload["external_sources"]["connectors"]["mode"] == "polling_with_optional_webhook"
 
     monkeypatch.setenv("ZHIGE_DEPLOYMENT_MODE", "ha")
-    with pytest.raises(RuntimeError, match="本地单写存储"):
+    with pytest.raises(RuntimeError, match="前置条件未满足"):
         validate_runtime_profile({"vector_store": {"backend": "chroma"}})
 
 

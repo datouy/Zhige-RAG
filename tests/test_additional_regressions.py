@@ -184,7 +184,11 @@ def test_ingest_worker_job_helpers_and_executor(monkeypatch):
     assert selected is store
 
     updates = []
-    monkeypatch.setattr(ingest_worker, "update_job", lambda job_id, **fields: updates.append(fields))
+    def fake_update_job(job_id, **fields):
+        updates.append(fields)
+        return True
+
+    monkeypatch.setattr(ingest_worker, "update_job", fake_update_job)
     monkeypatch.setitem(ingest_worker._EXECUTORS, "fake", lambda item, report: {"ok": True})
     result = ingest_worker.execute_job({"job_id": "job-1", "kind": "fake", "meta": {}})
     assert result == {"ok": True}
