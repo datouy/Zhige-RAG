@@ -56,6 +56,10 @@ redis>=4.0,<6.0
 # ---------- 可选异步 HTTP 后端（ollama / openai 高并发） ----------
 httpx>=0.24,<0.29
 
+# ---------- 企业 SSO（OIDC/JWKS + SAML XMLDSig） ----------
+PyJWT[crypto]>=2.8,<3.0
+qdrant-client>=1.12,<2.0
+
 # ---------- 知识图谱 Neo4j 后端（默认 SQLite，仅集中式部署需要） ----------
 neo4j>=5.20.0
 
@@ -70,7 +74,7 @@ python-pptx>=0.6.21
 openpyxl>=3.1.0
 markdown>=3.6
 beautifulsoup4>=4.12.0
-lxml>=4.9.0
+lxml>=4.9.0,<6.0
 
 # ---------- 扫描件 OCR ----------
 pymupdf>=1.24.0,<2.0

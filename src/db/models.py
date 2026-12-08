@@ -43,6 +43,10 @@ class User(Base):
     is_admin = Column(Boolean, default=False)
     # team 模式下为 admin/editor/viewer；本地模式固定按 admin 处理。
     role = Column(String(20), default="viewer", nullable=False)
+    # 目录组只能提升/回收其授予的权限；基础角色单独保存，避免成员移出
+    # SCIM 组后仍永久保留管理员或编辑权限。
+    base_role = Column(String(20), default="viewer", nullable=True)
+    base_department = Column(String(100), default="", nullable=True)
     password_hash = Column(String(255), nullable=True)
     # 登录失败锁定：连续失败达到阈值后锁定账号一段时间，防止口令爆破。
     failed_login_attempts = Column(Integer, default=0, nullable=False)
@@ -529,6 +533,109 @@ class AuthSession(Base):
     revoked_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     last_seen_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SSOTransaction(Base):
+    """Short-lived OIDC/SAML login transaction used for replay protection."""
+
+    __tablename__ = "sso_transactions"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    provider = Column(String(32), nullable=False, index=True)
+    state_hash = Column(String(64), nullable=False, unique=True, index=True)
+    nonce = Column(String(255), nullable=True)
+    code_verifier = Column(String(255), nullable=True)
+    relay = Column(String(512), nullable=False, default="/")
+    expires_at = Column(DateTime, nullable=False, index=True)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class SSOIdentity(Base):
+    """Bound external identity; one provider subject maps to one local user."""
+
+    __tablename__ = "sso_identities"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    provider = Column(String(32), nullable=False, index=True)
+    subject = Column(String(255), nullable=False, index=True)
+    user_id = Column(String(36), nullable=False, index=True)
+    email = Column(String(255), nullable=True, index=True)
+    groups_json = Column(Text, nullable=False, default="[]")
+    last_login_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("provider", "subject", name="uq_sso_provider_subject"),
+        UniqueConstraint("provider", "user_id", name="uq_sso_provider_user"),
+    )
+
+
+class DirectoryGroup(Base):
+    """SCIM group plus the small, explicit authorization mapping owned by Zhige."""
+
+    __tablename__ = "directory_groups"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    external_id = Column(String(255), nullable=True, unique=True, index=True)
+    display_name = Column(String(255), nullable=False, unique=True, index=True)
+    source = Column(String(32), nullable=False, default="scim")
+    mapped_role = Column(String(20), nullable=True)
+    mapped_department = Column(String(100), nullable=False, default="")
+    active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class DirectoryGroupMember(Base):
+    """User membership in an externally managed SCIM group."""
+
+    __tablename__ = "directory_group_members"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    group_id = Column(String(36), nullable=False, index=True)
+    user_id = Column(String(36), nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("group_id", "user_id", name="uq_directory_group_member"),
+    )
+
+
+class DirectoryGroupKnowledgeBase(Base):
+    """Knowledge-base access granted through a directory group."""
+
+    __tablename__ = "directory_group_knowledge_bases"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    group_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    role = Column(String(20), nullable=False, default="viewer")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("group_id", "kb_id", name="uq_directory_group_kb"),
+    )
+
+
+class PluginApproval(Base):
+    """Administrator decision for an externally installed plugin manifest."""
+
+    __tablename__ = "plugin_approvals"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    plugin_id = Column(String(64), nullable=False, index=True)
+    plugin_type = Column(String(32), nullable=False)
+    name = Column(String(64), nullable=False)
+    version = Column(String(64), nullable=False, default="")
+    manifest_checksum = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False, default="pending")
+    approved_by = Column(String(36), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("plugin_id", "manifest_checksum", name="uq_plugin_manifest"),
+    )
 
 
 class KnowledgeBaseMember(Base):

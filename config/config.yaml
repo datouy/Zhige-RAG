@@ -231,8 +231,10 @@ embedding:
 
 # ------------------ 向量数据库 ------------------
 vector_store:
-  backend: "chroma"  # chroma | pgvector（pgvector需配pgvector_dsn并安装psycopg+pgvector扩展）
+  backend: "chroma"  # chroma | pgvector | qdrant
   pgvector_dsn: ""   # 如 postgresql://user:pass@localhost:5432/zhige
+  qdrant_url: ""     # 如 http://qdrant:6333；":memory:" 仅用于开发自测
+  qdrant_api_key: "" # 托管 Qdrant 或启用鉴权时填写
   dim: 0             # 0=读取 embedding.dim/模型元数据；设置 PGVECTOR_DIM 可覆盖
   collection_name: "chinese_rag_kb"
   persist_directory: "data/chroma_db"

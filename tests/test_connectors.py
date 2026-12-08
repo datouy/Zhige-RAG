@@ -9,6 +9,7 @@ from src.connectors.confluence import ConfluenceConnector
 from src.connectors.feishu import FeishuConnector
 from src.connectors.github import GitHubConnector
 from src.connectors.s3 import S3Connector
+from src.connectors.webdav import WebDAVConnector
 from src.connectors.service import merge_redacted_config, redact_config
 
 
@@ -162,3 +163,57 @@ def test_connector_config_validation_and_redaction():
         {"token": "secret", "bucket": "old", "nested": {"api_key": "hidden"}},
         {"token": "***", "bucket": "new", "nested": {"api_key": "***"}},
     ) == {"token": "secret", "bucket": "new", "nested": {"api_key": "hidden"}}
+
+
+def test_webdav_connector_recurses_and_skips_unchanged_files(monkeypatch):
+    root = "https://files.example.com/dav/"
+    folder = "https://files.example.com/dav/policies/"
+
+    def listing(entries):
+        return (
+            '<d:multistatus xmlns:d="DAV:">'
+            + "".join(entries)
+            + "</d:multistatus>"
+        ).encode()
+
+    root_xml = listing(
+        [
+            '<d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>',
+            '<d:response><d:href>/dav/policies/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>',
+        ]
+    )
+    folder_xml = listing(
+        [
+            '<d:response><d:href>/dav/policies/travel.md</d:href><d:propstat><d:prop>'
+            '<d:displayname>Travel</d:displayname><d:getcontentlength>12</d:getcontentlength>'
+            '<d:getetag>&quot;etag-1&quot;</d:getetag><d:resourcetype/></d:prop></d:propstat></d:response>',
+            '<d:response><d:href>/dav/policies/logo.png</d:href><d:propstat><d:prop>'
+            '<d:getcontentlength>10</d:getcontentlength><d:resourcetype/></d:prop></d:propstat></d:response>',
+        ]
+    )
+
+    def fake_request(url, *, method="GET", **kwargs):
+        if method == "PROPFIND" and url == root:
+            return root_xml
+        if method == "PROPFIND" and url == folder:
+            return folder_xml
+        if method == "GET" and url.endswith("travel.md"):
+            return b"travel policy"
+        raise AssertionError((url, method, kwargs))
+
+    monkeypatch.setattr("src.connectors.webdav.request_bytes", fake_request)
+    connector = WebDAVConnector(
+        {
+            "base_url": "https://files.example.com/dav",
+            "username": "reader",
+            "password": "secret",
+            "max_files": 10,
+        }
+    )
+    first = connector.sync({})
+    second = connector.sync(first.state)
+
+    assert len(first.changed) == 1
+    assert first.changed[0].content == b"travel policy"
+    assert first.changed[0].source.startswith("webdav-travel-")
+    assert second.changed == []

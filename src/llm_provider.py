@@ -537,6 +537,9 @@ def create_llm(llm_cfg: Optional[Dict[str, Any]] = None) -> Any:
 
     plugin_factory = get_llm_provider(backend)
     if plugin_factory is not None:
+        from src.plugin_market import assert_extension_allowed
+
+        assert_extension_allowed(backend, "llm_provider")
         llm = plugin_factory(cfg)
         if llm is None:
             raise LLMProviderError(f"LLM provider {backend!r} 返回空实例")

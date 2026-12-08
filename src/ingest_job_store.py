@@ -11,7 +11,7 @@ import json
 import hashlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func, text
 from sqlalchemy.orm import Session

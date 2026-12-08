@@ -36,10 +36,12 @@ from .kb import router as kb_router
 from .kg import router as kg_router
 from .mcp import router as mcp_router
 from .onboarding import router as onboarding_router
+from .plugins import router as plugins_router
 from .saved_agents import router as saved_agents_router
 from .shares import router as shares_router
 from .scim import router as scim_router
 from .settings import router as settings_router
+from .sso import router as sso_router
 from .system import router as system_router
 from .team import router as team_router
 from .web import router as web_router
@@ -59,10 +61,12 @@ __all__ = [
     "kg_router",
     "mcp_router",
     "onboarding_router",
+    "plugins_router",
     "saved_agents_router",
     "shares_router",
     "scim_router",
     "settings_router",
+    "sso_router",
     "system_router",
     "team_router",
     "web_router",

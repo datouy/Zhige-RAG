@@ -209,6 +209,12 @@ spec:
                 secretKeyRef:
                   name: zhige-secrets
                   key: DATABASE_URL
+            # API and worker containers share /tmp but have separate PID
+            # namespaces. prometheus_client names shards by PID, so sharing
+            # this directory would overwrite unrelated process data. The
+            # worker has no /metrics endpoint of its own.
+            - name: PROMETHEUS_MULTIPROC_DIR
+              value: ""
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:

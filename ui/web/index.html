@@ -20,6 +20,7 @@
             <h1 id="auth-title">登录你的工作空间</h1>
             <p class="auth-lead">答案附出处，资料不足会明确拒答。</p>
             <form id="auth-login-form" class="stack-form auth-form" hidden>
+                <div id="auth-sso-providers" class="auth-sso-providers" aria-label="企业单点登录"></div>
                 <label class="form-label" for="auth-login">账号或邮箱</label>
                 <input id="auth-login" class="form-control" autocomplete="username" required>
                 <label class="form-label" for="auth-password">密码</label>
@@ -610,6 +611,7 @@
                         <option value="s3">S3 / MinIO</option>
                         <option value="feishu">飞书 Wiki</option>
                         <option value="confluence">Confluence</option>
+                        <option value="webdav">WebDAV / Nextcloud</option>
                     </select>
                     <label class="form-label" for="connector-kb">目标知识库</label>
                     <select id="connector-kb" class="form-control" required></select>
@@ -681,13 +683,15 @@
                     <button type="button" data-admin-tab="audit">审计</button>
                     <button type="button" data-admin-tab="eval">评估</button>
                     <button type="button" data-admin-tab="backup">备份恢复</button>
+                    <button type="button" data-admin-tab="plugins">插件市场</button>
                 </nav>
                 <div id="admin-content" class="admin-content" aria-live="polite"></div>
             </div>
         </div>
     </div>
 
-    <script src="/js/app.js?v=20261201-1"></script>
+    <script src="/js/state.js?v=20261208-1"></script>
+    <script src="/js/app.js?v=20261208-1"></script>
     <script src="/js/branding.js"></script>
     <script src="/js/i18n.js"></script>
 </body>

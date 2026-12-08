@@ -470,6 +470,13 @@ async def replace_document_chunks(
                 "chunk_count": len(body.chunks),
             }
         )
+        # A bbox describes the text that was originally parsed.  Once an editor
+        # splits, merges or rewrites that text, the old rectangle no longer proves
+        # where the new chunk came from.  Keep the page number for navigation but
+        # clear the stale evidence box instead of highlighting an unrelated area.
+        if base is not None and text != str(base.text or "") and "page_bbox" in metadata:
+            metadata.pop("page_bbox", None)
+            metadata["page_bbox_stale_after_edit"] = True
         chunks.append(Chunk(text=text, index=index, metadata=metadata))
 
     report = {
@@ -525,6 +532,7 @@ async def update_document_chunk(
     body: ChunkUpdateBody,
     kb_id: Optional[str] = None,
     current_user: User = Depends(require_editor),
+    db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """更新单个分块文本并重嵌向量 + 同步 BM25。需要认证。
 
@@ -537,7 +545,7 @@ async def update_document_chunk(
         kb = _resolve_kb(user, cfg, kb_id, required_role="editor")
         store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
 
-        def _patch() -> Dict[str, Any]:
+        def _locate() -> tuple[str, list[Any]]:
             from src.vector_store import build_security_where
 
             security_where = build_security_where(
@@ -547,13 +555,36 @@ async def update_document_chunk(
             current = store.get_chunk(chunk_id, where=security_where)
             if current is None:
                 raise HTTPException(status_code=404, detail=f"分块不存在: {chunk_id}")
-            meta = dict(current.metadata or {})
-            new_text = body.text.strip()
-            if not store.update_chunk(chunk_id, new_text, meta):
-                raise HTTPException(status_code=404, detail=f"分块不存在: {chunk_id}")
-            return {"id": chunk_id, "text": new_text, "metadata": meta}
+            source = str((current.metadata or {}).get("source") or "")
+            if not source:
+                raise HTTPException(status_code=409, detail="分块缺少来源标识")
+            chunks = store.get_source_chunks(source, limit=5001)
+            if len(chunks) > 5000:
+                raise HTTPException(status_code=409, detail="单文档超过 5000 个分块，请使用重新索引")
+            return source, chunks
 
-        return await run_in_threadpool(_patch)
+        source, chunks = await run_in_threadpool(_locate)
+        record = (
+            db.query(DocumentRecord)
+            .filter(
+                DocumentRecord.user_id == kb["owner_id"],
+                DocumentRecord.kb_id == kb["id"],
+                DocumentRecord.source == source,
+            )
+            .first()
+        )
+        if record is None:
+            raise HTTPException(status_code=404, detail="文档台账不存在")
+        replacement = BulkChunkBody(
+            chunks=[
+                BulkChunkItem(
+                    id=item.id,
+                    text=body.text if item.id == chunk_id else item.text,
+                )
+                for item in chunks
+            ]
+        )
+        return await replace_document_chunks(record.id, replacement, current_user, db)
     except HTTPException:
         raise
     except Exception as exc:

@@ -131,6 +131,16 @@ data/.secrets_key
 # Ingest task runtime persistence (generated, never commit)
 data/ingest_jobs.json
 data/ingest_jobs.json.tmp
+data/ingest_worker_heartbeat.json
+data/.team-bootstrap.lock
+run_server.pid
+data/*-smoke-report.json
+data/*-smoke-samples.csv
+data/recovery-drill-report.json
+
+# Local audit snapshots and unrelated work products
+.enterprise-audit/
+thesis_revision/
 
 # OpenSERP local Windows runtime (downloaded by scripts/openserp.ps1)
 .openserp/

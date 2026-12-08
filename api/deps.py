@@ -330,7 +330,9 @@ def invalidate_runtime_cache_without_loading(
     """
     pipeline = _pipeline
     if pipeline is not None:
-        pipeline.invalidate_answer_cache()
+        pipeline.invalidate_answer_cache(
+            str((kb or {}).get("collection_name") or "").strip() or None
+        )
         shared = getattr(pipeline, "_shared_cache", None)
     else:
         from src.cache import build_shared_cache

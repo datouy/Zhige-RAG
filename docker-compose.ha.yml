@@ -8,9 +8,9 @@ name: zhige-ha
 
 x-api-environment: &api-environment
   DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-raguser}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-zhige}
-  REDIS_URL: redis://redis:6379/0
-  RATE_LIMIT_STORAGE_URL: redis://redis:6379/0
-  CACHE_STORAGE_URL: redis://redis:6379/0
+  REDIS_URL: redis+sentinel://redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379/zhige-master
+  RATE_LIMIT_STORAGE_URL: redis+sentinel://redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379/zhige-master
+  CACHE_STORAGE_URL: redis+sentinel://redis-sentinel-1:26379,redis-sentinel-2:26379,redis-sentinel-3:26379/zhige-master
   VECTOR_STORE_BACKEND: pgvector
   VECTOR_STORE_PGVECTOR_DSN: postgresql://${POSTGRES_USER:-raguser}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-zhige}
   PGVECTOR_DIM: ${PGVECTOR_DIM:-512}
@@ -45,6 +45,7 @@ x-api-environment: &api-environment
   RAG_WORKERS: ${RAG_WORKERS:-4}
   RAG_MAX_PENDING: ${RAG_MAX_PENDING:-64}
   RAG_QUEUE_TIMEOUT: ${RAG_QUEUE_TIMEOUT:-30}
+  FEDERATED_SEARCH_CONCURRENCY: ${FEDERATED_SEARCH_CONCURRENCY:-8}
   INGEST_MAX_PENDING: ${INGEST_MAX_PENDING:-100}
   INGEST_MAX_PENDING_PER_TENANT: ${INGEST_MAX_PENDING_PER_TENANT:-25}
   INGEST_MAX_RETRIES: ${INGEST_MAX_RETRIES:-2}
@@ -67,7 +68,11 @@ x-api-service: &api-service
   depends_on:
     postgres:
       condition: service_healthy
-    redis:
+    redis-sentinel-1:
+      condition: service_healthy
+    redis-sentinel-2:
+      condition: service_healthy
+    redis-sentinel-3:
       condition: service_healthy
     neo4j:
       condition: service_healthy
@@ -151,13 +156,96 @@ services:
     networks:
       - zhige-ha-network
 
-  redis:
+  redis-master:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
-      - ha_redis_data:/data
+      - ha_redis_master_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+    networks:
+      - zhige-ha-network
+
+  redis-replica:
+    image: redis:7-alpine
+    command: ["redis-server", "--replicaof", "redis-master", "6379", "--appendonly", "yes"]
+    volumes:
+      - ha_redis_replica_data:/data
+    depends_on:
+      redis-master:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+    networks:
+      - zhige-ha-network
+
+  redis-sentinel-1:
+    image: redis:7-alpine
+    command:
+      - sh
+      - -c
+      - "printf 'port 26379\nsentinel resolve-hostnames yes\nsentinel monitor zhige-master redis-master 6379 2\nsentinel down-after-milliseconds zhige-master 3000\nsentinel failover-timeout zhige-master 10000\nsentinel parallel-syncs zhige-master 1\n' > /data/sentinel.conf && redis-server /data/sentinel.conf --sentinel"
+    volumes:
+      - ha_sentinel_1_data:/data
+    depends_on:
+      redis-master:
+        condition: service_healthy
+      redis-replica:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 26379 ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+    networks:
+      - zhige-ha-network
+
+  redis-sentinel-2:
+    image: redis:7-alpine
+    command:
+      - sh
+      - -c
+      - "printf 'port 26379\nsentinel resolve-hostnames yes\nsentinel monitor zhige-master redis-master 6379 2\nsentinel down-after-milliseconds zhige-master 3000\nsentinel failover-timeout zhige-master 10000\nsentinel parallel-syncs zhige-master 1\n' > /data/sentinel.conf && redis-server /data/sentinel.conf --sentinel"
+    volumes:
+      - ha_sentinel_2_data:/data
+    depends_on:
+      redis-master:
+        condition: service_healthy
+      redis-replica:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 26379 ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+    networks:
+      - zhige-ha-network
+
+  redis-sentinel-3:
+    image: redis:7-alpine
+    command:
+      - sh
+      - -c
+      - "printf 'port 26379\nsentinel resolve-hostnames yes\nsentinel monitor zhige-master redis-master 6379 2\nsentinel down-after-milliseconds zhige-master 3000\nsentinel failover-timeout zhige-master 10000\nsentinel parallel-syncs zhige-master 1\n' > /data/sentinel.conf && redis-server /data/sentinel.conf --sentinel"
+    volumes:
+      - ha_sentinel_3_data:/data
+    depends_on:
+      redis-master:
+        condition: service_healthy
+      redis-replica:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 26379 ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -226,6 +314,10 @@ networks:
 
 volumes:
   ha_postgres_data:
-  ha_redis_data:
+  ha_redis_master_data:
+  ha_redis_replica_data:
+  ha_sentinel_1_data:
+  ha_sentinel_2_data:
+  ha_sentinel_3_data:
   ha_neo4j_data:
   ha_minio_data:

@@ -25,6 +25,7 @@ from .confluence import ConfluenceConnector
 from .feishu import FeishuConnector
 from .github import GitHubConnector
 from .s3 import S3Connector
+from .webdav import WebDAVConnector
 
 
 logger = get_logger("connectors")
@@ -36,6 +37,7 @@ CONNECTOR_TYPES = {
     "s3": S3Connector,
     "feishu": FeishuConnector,
     "confluence": ConfluenceConnector,
+    "webdav": WebDAVConnector,
 }
 
 for _kind, _factory in CONNECTOR_TYPES.items():
@@ -43,9 +45,13 @@ for _kind, _factory in CONNECTOR_TYPES.items():
 
 
 def build_connector(kind: str, config: Dict[str, Any]):
-    connector_type = get_connector_factory(str(kind or "").lower())
+    normalized = str(kind or "").lower()
+    connector_type = get_connector_factory(normalized)
     if connector_type is None:
         raise ValueError("不支持的数据源类型")
+    from src.plugin_market import assert_extension_allowed
+
+    assert_extension_allowed(normalized, "connector")
     return connector_type(config)
 
 

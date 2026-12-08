@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from api.deps import get_runtime_config, get_runtime_pipeline
+from api.deps import get_runtime_pipeline
 from src.db.database import get_db
 from src.db.models import KnowledgeBaseShare, User
 from src.kb_service import KBError, get_accessible_kb
@@ -26,6 +27,48 @@ from src.team_auth import require_editor
 
 
 router = APIRouter()
+
+
+_LOCAL_PATH_RE = re.compile(
+    r"(?<![:/\w])(?:(?:[A-Za-z]:|\\\\[^\\/\r\n]+)[\\/]|/)"
+    r"(?:[^\\/\r\n]+[\\/])+([^\\/\r\n]+)"
+)
+
+
+def _strip_local_paths(value: Any) -> str:
+    """Replace absolute local paths with their basename without touching URLs."""
+    return _LOCAL_PATH_RE.sub(lambda match: match.group(1), str(value or ""))
+
+
+def _public_source_label(value: Any) -> str:
+    """Keep public HTTP(S) URLs; reduce every other source to its basename."""
+    raw = str(value or "").strip()
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+        return raw
+    candidate = parsed.path if parsed.scheme and parsed.netloc else raw
+    basename = candidate.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return basename or "未知"
+
+
+def _public_citation_sources(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Strip local filesystem paths from anonymous-share citations."""
+    public: List[Dict[str, Any]] = []
+    for item in sources or []:
+        citation = dict(item)
+        source = str(citation.get("source") or "").strip()
+        safe_source = _public_source_label(source)
+        if source:
+            citation["source"] = safe_source
+            if citation.get("cite"):
+                citation["cite"] = str(citation["cite"]).replace(
+                    source, safe_source
+                )
+        for field in ("cite", "title"):
+            if citation.get(field):
+                citation[field] = _strip_local_paths(citation[field])
+        public.append(citation)
+    return public
 
 
 class ShareCreateBody(BaseModel):
@@ -231,7 +274,9 @@ def public_share_ask(
         result = pipeline.answer(
             body.question.strip(),
             top_k=5,
-            user_id=kb.user_id,
+            # Anonymous share visitors must never inherit the workspace
+            # owner's long-term memories or personalize the shared assistant.
+            user_id=None,
             # Anonymous visitors only receive documents explicitly marked
             # public with ACL ``*``. Department-specific ACLs never qualify.
             allowed_groups=["*"],
@@ -243,7 +288,7 @@ def public_share_ask(
         raise HTTPException(status_code=503, detail="知识库问答暂时不可用") from exc
     return {
         "answer": result.answer,
-        "sources": result.sources,
+        "sources": _public_citation_sources(result.sources),
         "verification": result.verification,
         "share": row.token_prefix,
     }

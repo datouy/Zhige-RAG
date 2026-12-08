@@ -1,0 +1,21 @@
+{
+  "kind": "workspace-backup-restore-drill",
+  "isolated_root": "removed-after-verification",
+  "source_data": "E:\\project\\Dtou\\agent\\data",
+  "source_database": "E:\\project\\Dtou\\agent\\data\\users.db",
+  "backup_seconds": 0.575,
+  "backup_completed_at": "2026-12-08T03:23:34.890835+00:00",
+  "change_after_backup_at": "2026-12-08T03:23:34.940834+00:00",
+  "observed_rpo_seconds": 0.596,
+  "post_backup_change_lost": true,
+  "restore_seconds": 0.468,
+  "backup_size_bytes": 1058527,
+  "manifest_file_count": 82,
+  "manifest_database_kind": "sqlite",
+  "encrypted": true,
+  "baseline_restored": true,
+  "staged_token": "492e285dc68c42aebf775a2122217e05",
+  "restore_status": "applied",
+  "production_data_untouched": true,
+  "passed": true
+}

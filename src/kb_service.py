@@ -24,13 +24,16 @@ from src.db.models import (
     ChatMessage,
     ChatSession,
     DocumentRecord,
+    DirectoryGroup,
+    DirectoryGroupKnowledgeBase,
+    DirectoryGroupMember,
     KnowledgeBase,
     KnowledgeBaseMember,
     SavedAgent,
     User,
 )
 from src.factories import _sanitize_user_id
-from src.utils import get_logger, resolve_path
+from src.utils import get_logger
 
 logger = get_logger("kb_service")
 
@@ -124,6 +127,23 @@ def get_accessible_kb(
             .first()
         )
         access = member.role if member is not None else ""
+        if not access:
+            group_access = (
+                db.query(DirectoryGroupKnowledgeBase.role)
+                .join(
+                    DirectoryGroupMember,
+                    DirectoryGroupMember.group_id == DirectoryGroupKnowledgeBase.group_id,
+                )
+                .join(DirectoryGroup, DirectoryGroup.id == DirectoryGroupKnowledgeBase.group_id)
+                .filter(
+                    DirectoryGroupKnowledgeBase.kb_id == kb_id,
+                    DirectoryGroupMember.user_id == user.id,
+                    DirectoryGroup.active.is_(True),
+                )
+                .order_by(DirectoryGroupKnowledgeBase.role.desc())
+                .first()
+            )
+            access = str(group_access[0]) if group_access else ""
     else:
         access = ""
     rank = {"": 0, "viewer": 1, "editor": 2, "owner": 3, "admin": 3}
@@ -153,6 +173,28 @@ def list_accessible_kbs(db: Session, user: User) -> List[tuple[KnowledgeBase, st
             )
             for kb, role in shared:
                 owned.setdefault(kb.id, (kb, role))
+            group_shared = (
+                db.query(KnowledgeBase, DirectoryGroupKnowledgeBase.role)
+                .join(
+                    DirectoryGroupKnowledgeBase,
+                    DirectoryGroupKnowledgeBase.kb_id == KnowledgeBase.id,
+                )
+                .join(
+                    DirectoryGroupMember,
+                    DirectoryGroupMember.group_id == DirectoryGroupKnowledgeBase.group_id,
+                )
+                .join(DirectoryGroup, DirectoryGroup.id == DirectoryGroupKnowledgeBase.group_id)
+                .filter(
+                    DirectoryGroupMember.user_id == user.id,
+                    DirectoryGroup.active.is_(True),
+                )
+                .all()
+            )
+            rank = {"viewer": 1, "editor": 2}
+            for kb, role in group_shared:
+                previous = owned.get(kb.id)
+                if previous is None or rank.get(role, 0) > rank.get(previous[1], 0):
+                    owned[kb.id] = (kb, role)
     return sorted(
         owned.values(),
         key=lambda item: (

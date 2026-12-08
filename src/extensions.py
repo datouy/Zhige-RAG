@@ -19,15 +19,26 @@ CONNECTOR_ENTRYPOINT_GROUP = "zhige.connectors"
 class ExtensionInfo:
     name: str
     source: str
+    version: str = ""
+    origin: str = ""
 
     def as_dict(self) -> Dict[str, str]:
-        return {"name": self.name, "source": self.source}
+        return {
+            "name": self.name,
+            "source": self.source,
+            "version": self.version,
+            "origin": self.origin,
+        }
 
 
 _LLM_FACTORIES: Dict[str, Callable[[Dict[str, Any]], Any]] = {}
 _CONNECTOR_FACTORIES: Dict[str, Callable[..., Any]] = {}
 _LLM_SOURCES: Dict[str, str] = {}
 _CONNECTOR_SOURCES: Dict[str, str] = {}
+_LLM_VERSIONS: Dict[str, str] = {}
+_CONNECTOR_VERSIONS: Dict[str, str] = {}
+_LLM_ORIGINS: Dict[str, str] = {}
+_CONNECTOR_ORIGINS: Dict[str, str] = {}
 _ENTRYPOINTS_LOADED = False
 _LOCK = threading.RLock()
 
@@ -53,9 +64,9 @@ def _load_entrypoints() -> None:
     with _LOCK:
         if _ENTRYPOINTS_LOADED:
             return
-        for kind, group, target, sources in (
-            ("llm", LLM_ENTRYPOINT_GROUP, _LLM_FACTORIES, _LLM_SOURCES),
-            ("connector", CONNECTOR_ENTRYPOINT_GROUP, _CONNECTOR_FACTORIES, _CONNECTOR_SOURCES),
+        for kind, group, target, sources, versions, origins in (
+            ("llm", LLM_ENTRYPOINT_GROUP, _LLM_FACTORIES, _LLM_SOURCES, _LLM_VERSIONS, _LLM_ORIGINS),
+            ("connector", CONNECTOR_ENTRYPOINT_GROUP, _CONNECTOR_FACTORIES, _CONNECTOR_SOURCES, _CONNECTOR_VERSIONS, _CONNECTOR_ORIGINS),
         ):
             try:
                 entries = list(_entry_points(group))
@@ -73,6 +84,10 @@ def _load_entrypoints() -> None:
                         raise TypeError("entry point 不是可调用工厂")
                     target[name] = factory
                     sources[name] = f"entrypoint:{group}"
+                    versions[name] = str(
+                        getattr(getattr(entry, "dist", None), "version", "") or "external"
+                    )
+                    origins[name] = str(getattr(entry, "value", "") or "")
                 except Exception as exc:  # noqa: BLE001
                     logger.error("加载扩展 %s 失败: %s", getattr(entry, "name", "?"), exc)
         _ENTRYPOINTS_LOADED = True
@@ -85,6 +100,8 @@ def register_llm_provider(name: str, factory: Callable[[Dict[str, Any]], Any]) -
     with _LOCK:
         _LLM_FACTORIES[normalized] = factory
         _LLM_SOURCES[normalized] = "runtime"
+        _LLM_VERSIONS[normalized] = "built-in"
+        _LLM_ORIGINS[normalized] = f"{factory.__module__}.{factory.__qualname__}"
 
 
 def register_connector(name: str, factory: Callable[..., Any]) -> None:
@@ -94,6 +111,8 @@ def register_connector(name: str, factory: Callable[..., Any]) -> None:
     with _LOCK:
         _CONNECTOR_FACTORIES[normalized] = factory
         _CONNECTOR_SOURCES[normalized] = "runtime"
+        _CONNECTOR_VERSIONS[normalized] = "built-in"
+        _CONNECTOR_ORIGINS[normalized] = f"{factory.__module__}.{factory.__qualname__}"
 
 
 def get_llm_provider(name: str) -> Callable[[Dict[str, Any]], Any] | None:
@@ -112,7 +131,12 @@ def list_llm_providers() -> Tuple[ExtensionInfo, ...]:
     _load_entrypoints()
     with _LOCK:
         return tuple(
-            ExtensionInfo(name=name, source=_LLM_SOURCES.get(name, "runtime"))
+            ExtensionInfo(
+                name=name,
+                source=_LLM_SOURCES.get(name, "runtime"),
+                version=_LLM_VERSIONS.get(name, ""),
+                origin=_LLM_ORIGINS.get(name, ""),
+            )
             for name in sorted(_LLM_FACTORIES)
         )
 
@@ -121,7 +145,12 @@ def list_connector_types() -> Tuple[ExtensionInfo, ...]:
     _load_entrypoints()
     with _LOCK:
         return tuple(
-            ExtensionInfo(name=name, source=_CONNECTOR_SOURCES.get(name, "runtime"))
+            ExtensionInfo(
+                name=name,
+                source=_CONNECTOR_SOURCES.get(name, "runtime"),
+                version=_CONNECTOR_VERSIONS.get(name, ""),
+                origin=_CONNECTOR_ORIGINS.get(name, ""),
+            )
             for name in sorted(_CONNECTOR_FACTORIES)
         )
 

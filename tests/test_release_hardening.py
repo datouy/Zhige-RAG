@@ -64,6 +64,23 @@ def test_runtime_capabilities_report_single_node_boundaries(monkeypatch):
         validate_runtime_profile({"vector_store": {"backend": "chroma"}})
 
 
+def test_sentinel_urls_count_as_shared_redis(monkeypatch):
+    sentinel = (
+        "redis+sentinel://sentinel-1:26379,sentinel-2:26379,"
+        "sentinel-3:26379/zhige-master"
+    )
+    monkeypatch.setenv("REDIS_URL", sentinel)
+    monkeypatch.setenv("RATE_LIMIT_STORAGE_URL", sentinel)
+    monkeypatch.setenv("CACHE_STORAGE_URL", sentinel)
+    payload = capabilities({"llm": {"backend": "extractive"}})
+
+    assert payload["deployment"]["rate_limit_shared"] is True
+    assert payload["deployment"]["cache_shared"] is True
+    assert payload["deployment"]["redis_shared"] is True
+    assert payload["enterprise"]["directory_sync"]["groups_sync"] is True
+    assert payload["enterprise"]["directory_sync"]["sso"] is True
+
+
 def test_acl_template_normalization_and_override():
     assert normalize_acl(" hr, compliance,hr ") == "hr,compliance"
     assert normalize_acl("hr,*") == "*"

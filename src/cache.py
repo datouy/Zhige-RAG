@@ -109,9 +109,9 @@ class SharedCache:
     @property
     def client(self) -> Any:
         if self._client is None:
-            import redis
+            from src.redis_client import create_redis_client
 
-            self._client = redis.Redis.from_url(self._url, decode_responses=False)
+            self._client = create_redis_client(self._url, decode_responses=False)
         return self._client
 
     def _full_key(self, scope: str, key: str) -> str:

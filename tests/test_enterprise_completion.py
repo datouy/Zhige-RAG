@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import io
-import json
 import time
 from types import SimpleNamespace
 
@@ -254,7 +252,9 @@ def test_provider_and_connector_runtime_registration():
     sentinel = object()
     register_llm_provider("test-provider", lambda cfg: sentinel)
     assert create_llm({"backend": "test-provider"}) is sentinel
-    factory = lambda config: {"config": config}
+    def factory(config):
+        return {"config": config}
+
     register_connector("test-connector", factory)
     from src.connectors.service import build_connector
 

@@ -98,8 +98,10 @@ class EmbeddingConfig(_StrictModel):
 
 class VectorStoreConfig(_StrictModel):
     """向量存储配置模型。"""
-    backend: str = Field("chroma", description="向量存储后端: chroma | pgvector")
+    backend: str = Field("chroma", description="向量存储后端: chroma | pgvector | qdrant")
     pgvector_dsn: str = Field("", description="pgvector 连接串，为空则用 chroma")
+    qdrant_url: str = Field("", description="Qdrant URL；:memory: 仅用于开发自测")
+    qdrant_api_key: str = Field("", description="Qdrant API key")
     dim: int = Field(0, ge=0, description="pgvector 表维度；0 时读取 embedding 模型维度")
     collection_name: str = Field("chinese_rag_kb", description="集合名称")
     persist_directory: str = Field("data/chroma_db", description="持久化目录")

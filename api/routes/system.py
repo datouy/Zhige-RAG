@@ -281,9 +281,11 @@ async def health_check():
             try:
                 redis_url = os.getenv("REDIS_URL") or os.getenv("RATE_LIMIT_STORAGE_URL")
                 if redis_url:
-                    import redis
+                    from src.redis_client import create_redis_client
 
-                    r = redis.from_url(redis_url, socket_connect_timeout=2, socket_timeout=2)
+                    r = create_redis_client(
+                        redis_url, socket_connect_timeout=2, socket_timeout=2
+                    )
                     r.ping()
                     redis_status = "healthy"
                     redis_details = {"connected": True}

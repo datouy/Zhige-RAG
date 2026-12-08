@@ -159,6 +159,16 @@ class TenantAwareFactory:
                 or vector_cfg.get("pgvector_dsn")
                 or ""
             ),
+            qdrant_url=str(
+                os.getenv("QDRANT_URL")
+                or vector_cfg.get("qdrant_url")
+                or ""
+            ),
+            qdrant_api_key=str(
+                os.getenv("QDRANT_API_KEY")
+                or vector_cfg.get("qdrant_api_key")
+                or ""
+            ),
             persist_directory=vector_cfg.get("persist_directory", "data/chroma_db"),
             collection_name=collection_name,
             embedding_model=embedding,
@@ -208,7 +218,7 @@ class TenantAwareFactory:
             for key in cls._chroma_stores:
                 if key.startswith(f"{safe_uid}_"):
                     names.add(key)
-            stores: List[ChromaStore] = [
+            stores: List[BaseVectorStore] = [
                 cls._chroma_stores.pop(name) for name in names if name in cls._chroma_stores
             ]
             cls._user_collections.pop(user_id, None)

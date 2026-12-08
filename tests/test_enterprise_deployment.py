@@ -59,6 +59,19 @@ def test_kubernetes_probes_and_cpu_defaults_are_consistent():
     assert hpa["spec"]["maxReplicas"] == 1
 
 
+def test_kubernetes_ha_replicas_require_distinct_hosts():
+    documents = list(
+        yaml.safe_load_all(
+            (ROOT / "k8s" / "ha.yaml").read_text(encoding="utf-8")
+        )
+    )
+    deployment = next(doc for doc in documents if doc and doc.get("kind") == "Deployment")
+    anti_affinity = deployment["spec"]["template"]["spec"]["affinity"]["podAntiAffinity"]
+    required = anti_affinity["requiredDuringSchedulingIgnoredDuringExecution"]
+    assert required[0]["topologyKey"] == "kubernetes.io/hostname"
+    assert required[0]["labelSelector"]["matchLabels"]["component"] == "api-ha"
+
+
 def test_ci_actually_runs_regression_tests():
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "python -m pytest tests" in ci

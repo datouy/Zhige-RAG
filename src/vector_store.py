@@ -155,11 +155,13 @@ class BaseVectorStore:
 def create_vector_store(
     backend: str = "chroma",
     pgvector_dsn: str = "",
+    qdrant_url: str = "",
+    qdrant_api_key: str = "",
     **kwargs,
 ) -> "BaseVectorStore":
-    """按 backend 创建向量库：chroma（默认）| pgvector（需 psycopg + pgvector 扩展）。
+    """按 backend 创建向量库：chroma | pgvector | qdrant。
 
-    pgvector 未安装/无 DSN 时抛错并提示安装方式，不静默回落，避免“以为切库成功
+    未安装驱动或缺少连接配置时抛错，不静默回落，避免“以为切库成功
     实际还在 chroma”的数据分裂。
     """
     backend = (backend or "chroma").strip().lower()
@@ -173,6 +175,20 @@ def create_vector_store(
                 f"pgvector 后端不可用：{exc}（需 pip install psycopg[binary] pgvector）"
             ) from exc
         return PgVectorStore(dsn=pgvector_dsn, **kwargs)
+    if backend == "qdrant":
+        if not qdrant_url:
+            raise VectorStoreHealthError("backend=qdrant 但未配置 qdrant_url")
+        try:
+            from .vector_store_qdrant import QdrantStore
+        except Exception as exc:  # noqa: BLE001
+            raise VectorStoreHealthError(
+                f"Qdrant 后端不可用：{exc}（需 pip install qdrant-client）"
+            ) from exc
+        return QdrantStore(
+            url=qdrant_url,
+            api_key=qdrant_api_key,
+            **kwargs,
+        )
     # ``dim`` is a pgvector construction requirement. Chroma infers its
     # dimensionality from the embedding model, so passing the shared factory
     # dimension to Chroma made the default startup warmup fail at construction.

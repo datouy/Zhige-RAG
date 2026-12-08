@@ -1,59 +1,7 @@
 class ChatApp {
     constructor() {
-        this.ws = null;
-        this.agentWs = null;
-        this.connected = false;
-        this.isStreaming = false;
-        this.activeRequestId = null;
-        this.activeSocket = null;
-        this.topK = 8;
-        this.directMode = false;
-        this.agentMode = false;
-        this.currentKb = null;
-        this.knowledgeBases = [];
-        this.agents = [];
-        this.activeAgent = null;
-        this.mcpServers = [];
-        this.connectors = [];
-        this.pendingAgentPersist = null;
-        this.currentSession = null;
-        this.sessions = [];
-        this.currentSources = [];
-        this.lastUserQuery = "";
-        this.citationSequence = 0;
-        this.documents = [];
-        this.ingestJobs = [];
-        this.tasksTimer = null;
-        this.searchHits = [];
-        this.searchConflicts = [];
-        this.webSearchResults = [];
-        this.searchAllKbs = false;
-        this.searchSequence = 0;
-        this.searchTimer = null;
-        this.reconnectTimer = null;
-        this.authStatus = null;
-        this.currentUser = null;
-        this.authGateActive = false;
-        this.appBootstrapped = false;
-        this.onboarding = null;
-        this.currentVerification = null;
-        this.currentTimings = {};
-        this.completedRequestId = null;
-        this.lastAssistantMessage = null;
-        this.feedbackContext = null;
-        this.agentTemplates = [];
-        this.adminTab = "overview";
-        this.adminTeamData = null;
-        this.evaluationResult = null;
-        this.pendingUploadFiles = [];
-        this.versionDocuments = [];
-        this.currentVersionDocument = null;
-        this.currentVersions = [];
-        this.governanceReminders = [];
-        this.governanceDetail = null;
-        this.el = {};
-        this.capabilities = null;
-        this.aclTemplates = [];
+        this.appState = window.createAppState();
+        this.appState.attach(this, Object.keys(this.appState.snapshot()));
         this.init();
     }
 
@@ -103,6 +51,7 @@ class ChatApp {
             "mcp-open", "mcp-modal", "mcp-servers-list", "mcp-form", "mcp-name",
             "mcp-command", "mcp-args", "mcp-form-result",
             "auth-gate", "auth-login-form", "auth-login", "auth-password", "auth-login-result",
+            "auth-sso-providers",
             "auth-bootstrap-form", "auth-bootstrap-name", "auth-bootstrap-email",
             "auth-bootstrap-password", "auth-bootstrap-token", "auth-bootstrap-token-row",
             "auth-bootstrap-result", "feedback-modal", "feedback-form", "feedback-type",
@@ -329,7 +278,12 @@ class ChatApp {
 
     async ensureAuthenticated() {
         this.authStatus = await this.api("/team/status");
+        const ssoError = new URLSearchParams(window.location.search).get("sso_error");
+        if (ssoError) {
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
         if (this.authStatus.team_mode && !this.authStatus.authenticated) {
+            await this.loadSsoProviders(ssoError);
             this.showAuthGate();
             return false;
         }
@@ -341,6 +295,37 @@ class ChatApp {
         }
         this.renderAccountState();
         return true;
+    }
+
+    async loadSsoProviders(error = "") {
+        const box = this.el["auth-sso-providers"];
+        if (!box) return;
+        box.innerHTML = "";
+        try {
+            const result = await this.api("/auth/sso/providers");
+            const relay = encodeURIComponent(`${window.location.pathname}${window.location.search}` || "/");
+            (result.providers || []).forEach((provider) => {
+                const link = document.createElement("a");
+                link.className = "btn btn-secondary auth-sso-button";
+                link.href = `/api/v1/auth/sso/${encodeURIComponent(provider.id)}/start?relay=${relay}`;
+                link.textContent = `使用 ${provider.name} 登录`;
+                box.appendChild(link);
+            });
+            if ((result.providers || []).length) {
+                const separator = document.createElement("div");
+                separator.className = "auth-sso-separator";
+                separator.innerHTML = "<span>或使用团队账号</span>";
+                box.appendChild(separator);
+            }
+            if (error) {
+                const notice = document.createElement("div");
+                notice.className = "settings-result is-error";
+                notice.textContent = error;
+                box.prepend(notice);
+            }
+        } catch (error) {
+            box.textContent = error.message;
+        }
     }
 
     showAuthGate() {
@@ -418,7 +403,7 @@ class ChatApp {
 
     renderAccountState() {
         const team = Boolean(this.authStatus?.team_mode);
-        const role = this.currentUser?.role || (team ? "viewer" : "admin");
+        const role = team ? (this.currentUser?.role || "viewer") : "admin";
         const name = this.currentUser?.username || (team ? "未登录" : "本地工作空间");
         if (this.el["account-summary"]) this.el["account-summary"].textContent = `${name} · ${role === "admin" ? "管理员" : role === "editor" ? "编辑者" : "成员"}`;
         if (this.el["admin-open"]) this.el["admin-open"].hidden = role !== "admin";
@@ -2437,7 +2422,7 @@ class ChatApp {
     }
 
     async openAdmin() {
-        const role = this.currentUser?.role || (this.authStatus?.team_mode ? "viewer" : "admin");
+        const role = this.authStatus?.team_mode ? (this.currentUser?.role || "viewer") : "admin";
         if (role !== "admin") {
             this.showAlert("当前账号没有管理权限", "error");
             return;
@@ -2447,7 +2432,7 @@ class ChatApp {
     }
 
     async openAdminTab(tab) {
-        const validTabs = new Set(["overview", "quality", "team", "audit", "eval", "backup"]);
+        const validTabs = new Set(["overview", "quality", "team", "audit", "eval", "backup", "plugins"]);
         this.adminTab = validTabs.has(tab) ? tab : "overview";
         this.el["admin-tabs"]?.querySelectorAll("[data-admin-tab]").forEach((button) => {
             button.setAttribute("aria-selected", String(button.dataset.adminTab === this.adminTab));
@@ -2468,6 +2453,8 @@ class ChatApp {
                 this.renderAdminEvaluation(await this.api("/admin/evaluations"));
             } else if (this.adminTab === "backup") {
                 this.renderAdminBackup(await this.api("/admin/backup"));
+            } else if (this.adminTab === "plugins") {
+                this.renderAdminPlugins(await this.api("/admin/plugins"));
             }
         } catch (error) {
             content.innerHTML = `<div class="admin-empty">加载失败：${this.esc(error.message)}</div>`;
@@ -2480,6 +2467,59 @@ class ChatApp {
 
     adminMetric(label, value) {
         return `<div class="metric-card"><span>${this.esc(label)}</span><strong>${this.esc(value)}</strong></div>`;
+    }
+
+    renderAdminPlugins(data) {
+        const content = this.el["admin-content"];
+        const plugins = data.plugins || [];
+        const statusLabel = { enabled: "已启用", approved: "已批准", pending: "待审批", disabled: "已禁用" };
+        const statusClass = { enabled: "ok", approved: "ok", pending: "warn", disabled: "bad" };
+        content.innerHTML = `<section class="admin-section">
+            ${this.adminHeading("插件市场", "查看已安装的向量库、连接器与模型扩展；外部插件按清单校验和审批")}
+            <div class="admin-metric-grid">
+                ${this.adminMetric("已安装", data.total ?? plugins.length)}
+                ${this.adminMetric("待审批", data.pending ?? 0)}
+                ${this.adminMetric("内置插件", plugins.filter((item) => !item.manageable).length)}
+            </div>
+            <div class="admin-list">${plugins.length ? plugins.map((item) => `<article class="admin-row" data-plugin-id="${this.esc(item.plugin_id)}">
+                <div class="admin-row-head">
+                    <span class="admin-row-title">${this.esc(item.name)} · ${this.esc(item.version)}</span>
+                    <span class="status-pill ${statusClass[item.status] || "warn"}">${this.esc(statusLabel[item.status] || item.status)}</span>
+                </div>
+                <div class="admin-row-actions"><span class="status-pill">${this.esc(item.type)}</span><span class="admin-row-meta">${this.esc(item.source)}</span></div>
+                <p class="admin-row-text">${this.esc(item.description)}</p>
+                <code class="admin-row-meta">${this.esc(item.origin || "—")}</code>
+                <details><summary class="admin-row-meta">权限与清单校验和</summary><pre class="admin-code">${this.esc(JSON.stringify({ permissions: item.permissions, manifest_checksum: item.manifest_checksum }, null, 2))}</pre></details>
+                ${item.manageable ? `<div class="admin-row-actions">
+                    <button class="btn btn-primary btn-sm" type="button" data-plugin-decision="approved">批准</button>
+                    <button class="btn btn-secondary btn-sm" type="button" data-plugin-decision="disabled">禁用</button>
+                </div>` : '<p class="admin-row-meta">内置插件随发布配置启用，需变更版本而不是在此审批。</p>'}
+            </article>`).join("") : '<div class="admin-empty">没有发现可用插件</div>'}</div>
+        </section>`;
+        content.querySelectorAll("[data-plugin-decision]").forEach((button) => {
+            button.addEventListener("click", () => this.decideAdminPlugin(button));
+        });
+    }
+
+    async decideAdminPlugin(button) {
+        const row = button.closest("[data-plugin-id]");
+        const pluginId = row?.dataset.pluginId;
+        if (!pluginId) return;
+        button.disabled = true;
+        try {
+            const catalog = await this.api("/admin/plugins");
+            const plugin = (catalog.plugins || []).find((item) => item.plugin_id === pluginId);
+            if (!plugin) throw new Error("插件清单已变化，请刷新后重试");
+            await this.api(`/admin/plugins/${encodeURIComponent(pluginId)}/decision`, {
+                method: "POST",
+                body: { manifest_checksum: plugin.manifest_checksum, status: button.dataset.pluginDecision },
+            });
+            this.showAlert(button.dataset.pluginDecision === "approved" ? "插件已批准" : "插件已禁用");
+            await this.openAdminTab("plugins");
+        } catch (error) {
+            button.disabled = false;
+            this.showAlert(error.message, "error");
+        }
     }
 
     formatAdminTime(value) {
@@ -3097,6 +3137,17 @@ class ChatApp {
                 username: "",
                 api_token: "",
                 max_pages: 100,
+                acl_template_id: "",
+            },
+            webdav: {
+                base_url: "https://files.example.com/remote.php/dav/files/team",
+                path: "policies",
+                username: "",
+                password: "",
+                token: "",
+                max_files: 100,
+                max_depth: 6,
+                extensions: [".md", ".txt", ".pdf", ".docx", ".xlsx", ".pptx"],
                 acl_template_id: "",
             },
         };

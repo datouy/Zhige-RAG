@@ -72,6 +72,8 @@ data/
 
 # Models (large files)
 models/
+!models/bge-small-zh-v1.5-onnx/
+!models/bge-small-zh-v1.5-onnx/**
 *.bin
 *.pt
 *.pth

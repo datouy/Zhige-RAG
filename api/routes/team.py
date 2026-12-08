@@ -202,6 +202,9 @@ def bootstrap_admin(
             user.email = email
         user.password_hash = hash_password(body.password)
         user.role = "admin"
+        user.base_role = "admin"
+        if user.base_department is None:
+            user.base_department = user.department or ""
         user.is_admin = True
         user.is_active = True
         db.commit()
@@ -287,6 +290,8 @@ def create_team_user(
         email=email,
         department=body.department.strip(),
         role=role,
+        base_role=role,
+        base_department=body.department.strip(),
         is_admin=role == "admin",
         is_active=True,
         password_hash=hash_password(body.password),
@@ -344,8 +349,11 @@ def update_team_user(
         raise HTTPException(status_code=409, detail="不能降级或停用当前管理员自己")
     if body.department is not None:
         user.department = body.department.strip()
+        user.base_department = body.department.strip()
     if body.role is not None:
-        user.role = normalize_role(body.role)
+        base_role = normalize_role(body.role)
+        user.base_role = base_role
+        user.role = base_role
         user.is_admin = user.role == "admin"
     if body.is_active is not None:
         user.is_active = body.is_active

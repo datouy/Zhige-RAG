@@ -19,7 +19,10 @@ def _is_shared_postgres_url(value: Any) -> bool:
 
 def _is_shared_redis_url(value: Any) -> bool:
     url = str(value or "").strip().lower()
-    return url.startswith(("redis://", "rediss://")) and not url.startswith("memory://")
+    return (
+        url.startswith(("redis://", "rediss://", "redis+sentinel://"))
+        and not url.startswith("memory://")
+    )
 
 
 def _local_endpoint(value: Any) -> bool:
@@ -108,7 +111,13 @@ def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
     # Require the storage technologies used by the implementation today. A
     # future backend must be added deliberately rather than inheriting HA by
     # falling outside a local-backend denylist.
-    shared_vector = vector_backend == "pgvector"
+    qdrant_url = (
+        os.getenv("QDRANT_URL", "").strip()
+        or str(vector_cfg.get("qdrant_url") or "").strip()
+    )
+    shared_vector = vector_backend == "pgvector" or (
+        vector_backend == "qdrant" and qdrant_url.startswith(("http://", "https://"))
+    )
     shared_graph = graph_backend == "neo4j"
     shared_tasks = (
         task_backend in {"database", "db", "postgres", "postgresql"}
@@ -133,8 +142,8 @@ def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
     reasons: list[str] = []
     unmet: list[str] = []
     if not shared_vector:
-        reasons.append(f"向量库 {vector_backend or 'unknown'} 不是共享 pgvector")
-        unmet.append("vector_store=pgvector")
+        reasons.append(f"向量库 {vector_backend or 'unknown'} 不是共享 pgvector/Qdrant")
+        unmet.append("vector_store=pgvector|qdrant")
     if not shared_graph:
         reasons.append(f"图谱 {graph_backend or 'unknown'} 不是共享 Neo4j")
         unmet.append("knowledge_graph=neo4j")
@@ -158,6 +167,9 @@ def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "rolling_upgrade_supported": all_shared,
         "upgrade_downtime": "none" if all_shared else "brief",
         "vector_backend": vector_backend,
+        "vector_remote_endpoint": bool(
+            vector_backend == "qdrant" and qdrant_url.startswith(("http://", "https://"))
+        ),
         "graph_backend": graph_backend,
         "task_state_backend": task_backend,
         "task_database_shared": shared_tasks,
@@ -208,9 +220,10 @@ def enterprise_capabilities(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "document_acl_templates": True,
         "directory_sync": {
-            "mode": "scim_v2_user_provisioning",
-            "groups_sync": False,
-            "sso": False,
+            "mode": "scim_v2_groups",
+            "groups_sync": True,
+            "sso": True,
+            "sso_protocols": ["OIDC", "SAML 2.0"],
         },
         "mcp": {
             "approval_workflow": True,

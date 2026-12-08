@@ -33,6 +33,7 @@ data:
   RAG_WORKERS: "4"
   RAG_MAX_PENDING: "64"
   RAG_QUEUE_TIMEOUT: "30"
+  FEDERATED_SEARCH_CONCURRENCY: "8"
 
   # LLM-free answer and local CPU embedding
   LLM_BACKEND: "extractive"

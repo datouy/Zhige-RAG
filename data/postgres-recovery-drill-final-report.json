@@ -1,0 +1,18 @@
+{
+  "kind": "postgresql-logical-backup-restore-drill",
+  "source_database": "zhige",
+  "target_database_was_isolated": true,
+  "backup_seconds": 0.169,
+  "backup_completed_at": "2026-12-08T03:41:59.617000+00:00",
+  "change_after_backup_at": "2026-12-08T03:41:59.729093+00:00",
+  "observed_rpo_seconds": 0.112,
+  "restore_seconds": 1.482,
+  "backup_size_bytes": 178851,
+  "restored_public_table_count": 33,
+  "baseline_restored": true,
+  "post_backup_change_lost": true,
+  "source_probe_cleaned": true,
+  "target_database_cleaned": true,
+  "passed": true,
+  "completed_at": "2026-12-08T03:42:02.292107+00:00"
+}

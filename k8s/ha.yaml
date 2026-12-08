@@ -49,6 +49,17 @@ spec:
     spec:
       serviceAccountName: zhige-api
       terminationGracePeriodSeconds: 60
+      affinity:
+        podAntiAffinity:
+          # A two-replica deployment is only useful when a node loss cannot
+          # remove both API pods. Single-node clusters intentionally leave the
+          # second pod Pending instead of silently losing this guarantee.
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: zhige
+                  component: api-ha
+              topologyKey: kubernetes.io/hostname
       containers:
         - name: api
           image: zhige/api:0.4.0
@@ -164,6 +175,11 @@ spec:
                 secretKeyRef:
                   name: zhige-secrets
                   key: DATABASE_URL
+            # Both containers mount the same /tmp emptyDir but have separate
+            # PID namespaces. Keep worker metrics out of the API's PID-keyed
+            # multiprocess shards; only the API exposes /api/metrics.
+            - name: PROMETHEUS_MULTIPROC_DIR
+              value: ""
             - name: REDIS_URL
               valueFrom:
                 secretKeyRef:

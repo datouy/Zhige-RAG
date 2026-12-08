@@ -104,6 +104,7 @@
 
 - GitHub；
 - S3 兼容对象存储；
+- WebDAV；
 - 飞书 Wiki；
 - Confluence。
 
@@ -130,8 +131,9 @@
 - 知识库成员与共享权限；
 - 文档级 ACL；
 - 团队登录会话；
+- OIDC 与 SAML 2.0 单点登录；
 - 操作审计；
-- SCIM 2.0 用户同步；
+- SCIM 2.0 用户与目录组同步，可按组映射角色、部门和知识库；
 - MCP 服务审批与工具权限。
 
 ### 9. Agent 与工具调用
@@ -186,6 +188,8 @@ Agent 会按多步推理流程选择工具并组织回答，执行过程可以�
 - 容器化 MCP 工具；
 - Redis 共享缓存和限流；
 - Prometheus 指标；
+- Chroma、PostgreSQL pgvector、Qdrant 三种向量存储后端；
+- 插件市场与外部连接器清单绑定审批；
 - 工作区备份与恢复。
 
 ---
@@ -422,6 +426,10 @@ tests/                  自动化测试
 | `python scripts/evaluate.py` | 运行检索与回答评估 |
 | `python scripts/sync_connectors.py` | 同步外部数据源 |
 | `python scripts/backup_scheduler.py` | 启动备份调度器 |
+| `python scripts/soak_test.py --duration 2h` | 多副本认证长稳测试 |
+| `python scripts/recovery_drill.py` | 隔离开关工作区备份恢复演练 |
+| `python scripts/postgres_recovery_drill.py --env-file <env>` | PostgreSQL 备份恢复 RTO/RPO 演练 |
+| `python scripts/ha_failover_drill.py --env-file <env>` | Redis Sentinel 故障切换演练 |
 | `npm run test:e2e` | 运行浏览器端到端测试 |
 
 环境变量、连接器、团队模式、备份恢复、监控和性能限制等配置说明，直接查看 `config/config.yaml`、`.env.example` 和 `k8s/README.md`。
@@ -434,6 +442,9 @@ tests/                  自动化测试
 - 公网网页提取可能受到登录、付费墙、验证码或反爬机制影响。
 - 多数搜索引擎接口会限流，失败时应更换引擎或稍后重试。
 - 默认部署仍是单节点；多副本需要外部 PostgreSQL/pgvector、Neo4j、Redis，以及共享原文卷或 S3 兼容对象存储，并应使用独立的 `k8s/ha.yaml`。
+- `docker-compose.ha.yml` 提供双 API 副本集成验证；真实 Kubernetes 故障切换仍需在目标集群执行。
+- OIDC/SAML 与企业 SCIM 已有协议与回归测试，但上线前仍需和目标 IdP、目录服务做租户级互操作验收。
+- Qdrant 已提供真实服务冒烟脚本；Qdrant Cloud、鉴权集群与跨地域一致性需按实际部署验证。
 - 原始上传文件支持本地、RWX 共享文件和 S3 兼容对象存储；真实 S3/MinIO 权限、生命周期和跨区一致性仍需在目标环境验证。
 - 工作区恢复会在服务重启前完成校验，本地前台进程需要手动重新启动。
 - 外部连接器凭据不进入普通数据备份，恢复工作区后可能需要重新填写。

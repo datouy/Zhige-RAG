@@ -1,0 +1,1 @@
+{"kind": "qdrant-real-service-smoke", "url": "http://127.0.0.1:6339", "client_version": "1.20.0", "inserted": 2, "count": 2, "acl_filter_texts": ["差旅报销需提供发票"], "source_chunk_texts": ["差旅报销需提供发票"], "metadata_updated": 1, "ne_filter_texts": ["合同须经法务审批"], "passed": true}

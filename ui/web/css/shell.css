@@ -2951,6 +2951,40 @@ body.is-dragging .drop-overlay {
     padding: 22px 0 0;
 }
 
+.auth-sso-providers {
+    display: grid;
+    gap: 10px;
+    margin-bottom: 18px;
+}
+
+.auth-sso-providers:empty {
+    display: none;
+}
+
+.auth-sso-button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    text-decoration: none;
+}
+
+.auth-sso-separator {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.auth-sso-separator::before,
+.auth-sso-separator::after {
+    content: "";
+    height: 1px;
+    flex: 1;
+    background: var(--line);
+}
+
 .auth-note {
     margin: 0 0 4px;
     padding: 10px 12px;

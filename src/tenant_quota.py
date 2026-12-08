@@ -72,9 +72,9 @@ def _redis():
         if _REDIS_CLIENT is not None:
             return _REDIS_CLIENT
         try:
-            import redis
+            from src.redis_client import create_redis_client
 
-            _REDIS_CLIENT = redis.Redis.from_url(
+            _REDIS_CLIENT = create_redis_client(
                 url,
                 decode_responses=True,
                 socket_connect_timeout=0.5,

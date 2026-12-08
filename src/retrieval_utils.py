@@ -7,6 +7,10 @@ import re
 from .vector_store import Hit
 
 
+class RetrievalUnavailableError(RuntimeError):
+    """The retrieval backend failed; this is not an empty-result condition."""
+
+
 _CROSS_SOURCE_QUERY_RE = re.compile(
     r"一致|相同|不同|区别|差异|对比|比较|分别|各自|两者|双方|"
     r"与.{0,30}是否|和.{0,30}是否"

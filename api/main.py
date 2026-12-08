@@ -409,10 +409,12 @@ from api.routes import (
     kg_router,
     mcp_router,
     onboarding_router,
+    plugins_router,
     saved_agents_router,
     shares_router,
     scim_router,
     settings_router,
+    sso_router,
     system_router,
     team_router,
     web_router,
@@ -424,6 +426,7 @@ from api.routes import (
 app.include_router(system_router)
 app.include_router(acl_router)
 app.include_router(settings_router)
+app.include_router(sso_router)
 app.include_router(kb_router)
 app.include_router(chat_router)
 app.include_router(connectors_router)
@@ -441,6 +444,7 @@ app.include_router(eval_router)
 app.include_router(feedback_router)
 app.include_router(team_router)
 app.include_router(onboarding_router)
+app.include_router(plugins_router)
 app.include_router(admin_router)
 
 

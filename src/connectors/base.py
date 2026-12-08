@@ -139,7 +139,16 @@ def request_bytes(
     url: str,
     *,
     headers: Optional[Dict[str, str]] = None,
+    data: Optional[bytes] = None,
+    method: str = "GET",
     timeout: float = 30.0,
     max_bytes: int = 20 * 1024 * 1024,
 ) -> bytes:
-    return _request(url, headers=headers, timeout=timeout, max_bytes=max_bytes)
+    return _request(
+        url,
+        headers=headers,
+        data=data,
+        method=method,
+        timeout=timeout,
+        max_bytes=max_bytes,
+    )
