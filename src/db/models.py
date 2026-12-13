@@ -13,6 +13,7 @@
 - Audit/UsageLog       ：操作与用量审计
 - MCPServer            ：本机 MCP 工具连接及审批状态
 - SourceConnector      ：外部知识源增量游标与加密配置
+- DecisionCase         ：知识驱动的业务决策、复核、执行结果与组织记忆
 """
 from __future__ import annotations
 import uuid
@@ -521,4 +522,50 @@ class KnowledgeGap(Base):
 
     __table_args__ = (
         Index("ix_gap_status_updated", "status", "updated_at"),
+    )
+
+
+# ======================== 决策闭环 ========================
+
+class DecisionCase(Base):
+    """一条需要证据、责任、复核和执行结果的知识决策案例。
+
+    与 FeedbackRecord 评价“回答是否正确”不同，本表记录组织结构实际吸收 AI
+    的过程：谁负责、依据什么、风险多大、何时到期、做了什么、结果如何。
+    """
+
+    __tablename__ = "decision_cases"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    created_by = Column(String(36), nullable=False, index=True)
+    assigned_to = Column(String(36), nullable=True, index=True)
+    kb_id = Column(String(36), nullable=True, index=True)
+    agent_id = Column(String(36), nullable=True, index=True)
+    title = Column(String(200), nullable=False)
+    decision_type = Column(String(80), nullable=False, index=True)
+    question = Column(Text, nullable=False)
+    event_summary = Column(Text, default="", nullable=False)
+    risk_level = Column(String(20), default="medium", nullable=False, index=True)
+    action_mode = Column(String(20), default="assisted", nullable=False, index=True)
+    status = Column(String(24), default="pending_review", nullable=False, index=True)
+    impact = Column(Text, nullable=True)
+    evidence_json = Column(Text, default="[]", nullable=False)
+    options_json = Column(Text, default="[]", nullable=False)
+    recommendation = Column(Text, nullable=True)
+    decision_basis = Column(Text, nullable=True)
+    requires_approval = Column(Boolean, default=True, nullable=False)
+    sla_due_at = Column(DateTime, nullable=True, index=True)
+    reviewed_by = Column(String(36), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    review_note = Column(Text, nullable=True)
+    executed_at = Column(DateTime, nullable=True)
+    outcome_status = Column(String(24), nullable=True, index=True)
+    outcome_summary = Column(Text, nullable=True)
+    outcome_metrics_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        Index("ix_decision_case_status_due", "status", "sla_due_at"),
+        Index("ix_decision_case_owner_created", "created_by", "created_at"),
     )

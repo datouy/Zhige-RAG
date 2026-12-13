@@ -379,6 +379,7 @@ from api.routes import (
     agent_router,
     chat_router,
     connectors_router,
+    decision_cases_router,
     documents_router,
     eval_router,
     feedback_router,
@@ -409,6 +410,7 @@ app.include_router(web_router)
 app.include_router(kg_router)
 app.include_router(agent_router)
 app.include_router(saved_agents_router)
+app.include_router(decision_cases_router)
 app.include_router(scim_router)
 app.include_router(mcp_router)
 app.include_router(eval_router)

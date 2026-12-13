@@ -149,6 +149,13 @@ def enterprise_capabilities(cfg: Dict[str, Any]) -> Dict[str, Any]:
             == "container",
             "cross_machine_runner": bool(os.getenv("MCP_SANDBOX_DOCKER_HOST", "").strip()),
         },
+        "decision_loop": {
+            "case_management": True,
+            "risk_levels": ["low", "medium", "high", "critical"],
+            "action_modes": ["auto", "assisted", "manual", "blocked"],
+            "human_review": True,
+            "outcome_capture": True,
+        },
         "workspace_restore": {
             "atomic_stage": True,
             "in_place_reload": False,
