@@ -96,7 +96,7 @@ class DecisionEventIntake(BaseModel):
     impact: Optional[str] = Field(None, max_length=4000)
     kb_id: Optional[str] = Field(None, max_length=36)
     agent_id: Optional[str] = Field(None, max_length=36)
-    collaboration_agent_ids: List[str] = Field(default_factory=list, max_length=5)
+    collaboration_agent_ids: List[str] = Field(default_factory=list, max_length=3)
     assigned_to: Optional[str] = Field(None, max_length=36)
     risk_level: Optional[Literal["low", "medium", "high", "critical"]] = None
     action_mode: Literal["auto", "assisted", "manual", "blocked"] = "assisted"

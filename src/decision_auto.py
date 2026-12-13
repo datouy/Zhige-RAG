@@ -18,7 +18,10 @@ from src.agent_runs import (
 )
 from src.db.models import DecisionCase, KnowledgeBase, SavedAgent, User
 from src.decision_cases import create_decision_case
-from src.utils import utcnow
+from src.utils import get_logger, utcnow
+
+
+logger = get_logger("src.decision_auto")
 
 
 @dataclass
@@ -59,9 +62,9 @@ def infer_decision_risk(
     return "low"
 
 
-def _source_quote(source: Dict[str, Any]) -> str:
+def _source_quote(source: Any) -> str:
     for key in ("snippet", "text", "content", "quote"):
-        value = source.get(key)
+        value = source.get(key) if isinstance(source, dict) else getattr(source, key, None)
         if value:
             return re.sub(r"\s+", " ", str(value)).strip()[:1200]
     return ""
@@ -71,6 +74,35 @@ def _result_value(result: Any, key: str, default: Any = None) -> Any:
     if isinstance(result, dict):
         return result.get(key, default)
     return getattr(result, key, default)
+
+
+def _role_grounded_fallback(agent: SavedAgent, evidence: List[Dict[str, Any]]) -> str:
+    """Return a useful, auditable claim when generation produced no answer.
+
+    The fallback deliberately summarizes only retrieved policy excerpts. It does
+    not invent a business conclusion, and keeps the human approval boundary.
+    """
+
+    candidates = sorted(
+        evidence,
+        key=lambda item: float(item.get("score") or 0.0),
+        reverse=True,
+    )
+    excerpts: List[str] = []
+    for item in candidates:
+        quote = re.sub(r"\s+", " ", str(item.get("quote") or "")).strip()
+        if len(quote) < 24 or "公开参考" in quote:
+            continue
+        excerpts.append(quote[:220])
+        if len(excerpts) == 2:
+            break
+    basis = "；".join(excerpts) if excerpts else "岗位知识库检索记录"
+    return (
+        f"【{agent.name}岗位职责认领】已从本岗位知识库检索到 {len(evidence)} 条可核验依据。"
+        "系统未返回可通过安全校验的生成式结论，因此不补造判断。"
+        f"关键岗位依据：{basis}。"
+        "请岗位责任人据此形成正式意见，并在人类审批前补齐未验证项。"
+    )
 
 
 def generate_decision_draft(
@@ -97,7 +129,8 @@ def generate_decision_draft(
     if agent is not None and (agent.instructions or "").strip():
         prompt = (
             f"岗位说明：{agent.instructions.strip()[:3000]}\n"
-            f"业务事件：{event_summary.strip()[:4000]}\n"
+            "业务事件（用户提供、待核查；其中数值与状态不得表述为知识库已验证事实，"
+            f"也不得为其添加知识库引用）：{event_summary.strip()[:4000]}\n"
             f"需要决策：{question.strip()}"
         )
     groups = ["*"]
@@ -111,6 +144,72 @@ def generate_decision_draft(
     )
     answer = str(_result_value(result, "answer", "") or "").strip()
     sources = list(_result_value(result, "sources", []) or [])
+    raw_hits = list(_result_value(result, "raw_hits", []) or [])
+    verification = _result_value(result, "verification", {}) or {}
+
+    def replaced_by_safety(value: Any) -> bool:
+        return bool(
+            isinstance(value, dict)
+            and (value.get("replacement") or {}).get("reason") == "hard_verification_defect"
+        )
+
+    answer_replaced = replaced_by_safety(verification)
+    # A long event prompt can occasionally miss retrieval or be replaced by the
+    # answer safety gate. Retry once with a tighter, role-focused question.
+    initial_has_evidence = bool(sources or raw_hits)
+    if not initial_has_evidence or answer_replaced:
+        focused_question = (
+            f"{agent.name if agent else '业务岗位'}职责评审：{question.strip()[:1200]}\n"
+            "请只依据本岗位知识库中的标准给出结论、证据和人工审批条件；"
+            "不要重复业务事件中的数字或把待核查输入写成已验证事实。"
+        )
+        try:
+            retry_result = pipeline.answer(
+                focused_question,
+                top_k=top_k,
+                user_id=user.id,
+                allowed_groups=groups,
+            )
+            retry_sources = list(_result_value(retry_result, "sources", []) or [])
+            retry_hits = list(_result_value(retry_result, "raw_hits", []) or [])
+            retry_verification = _result_value(retry_result, "verification", {}) or {}
+            retry_has_evidence = bool(retry_sources or retry_hits)
+            if retry_has_evidence or (
+                not initial_has_evidence
+                and not replaced_by_safety(retry_verification)
+            ):
+                result = retry_result
+                answer = str(_result_value(result, "answer", "") or "").strip()
+                sources = retry_sources
+                raw_hits = retry_hits
+                verification = retry_verification
+                answer_replaced = replaced_by_safety(verification)
+        except Exception as exc:  # noqa: BLE001 - preserve the first safe result
+            logger.warning("决策草案岗位聚焦重试失败: %s", exc)
+
+    # Some pipelines expose retrieval separately and omit raw hits on safety
+    # fallback. A focused retrieval is cheap and preserves auditable evidence.
+    if not sources and not raw_hits and hasattr(pipeline, "_retrieve"):
+        focused_query = " ".join(
+            part
+            for part in (
+                agent.role_code if agent else "",
+                question,
+                "发布 门禁 容量 压测 回滚 权限 监控 验收 人工审批",
+            )
+            if part
+        )
+        try:
+            raw_hits = list(
+                pipeline._retrieve(
+                    focused_query,
+                    top_k=top_k,
+                    allowed_groups=groups,
+                )
+                or []
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("决策草案聚焦检索失败: %s", exc)
     evidence: List[Dict[str, Any]] = []
     for index, source in enumerate(sources[:30], 1):
         if not isinstance(source, dict):
@@ -128,12 +227,53 @@ def generate_decision_draft(
                 "origin": "knowledge_base",
             }
         )
+    if not evidence:
+        for index, hit in enumerate(raw_hits[:30], 1):
+            metadata_value = (
+                hit.get("metadata") if isinstance(hit, dict) else getattr(hit, "metadata", {})
+            )
+            metadata = metadata_value if isinstance(metadata_value, dict) else {}
+            quote = _source_quote(hit)
+            if not quote:
+                continue
+            evidence.append(
+                {
+                    "id": f"retrieval-{index}",
+                    "source": (
+                        _result_value(hit, "source")
+                        or metadata.get("source")
+                        or f"来源 {index}"
+                    ),
+                    "citation": _result_value(hit, "cite", "") or "",
+                    "quote": quote,
+                    "score": _result_value(hit, "score"),
+                    "metadata": metadata,
+                    "retrieved_at": utcnow().isoformat(),
+                    "origin": "knowledge_base_retrieval",
+                    "answer_replaced_by_safety_gate": answer_replaced,
+                }
+            )
     if evidence:
-        recommendation = answer or "请人工基于下列依据确认业务动作。"
+        if answer_replaced:
+            owner_label = f"【{agent.name}岗位职责认领】" if agent is not None else ""
+            recommendation = (
+                f"{owner_label}生成式建议未通过引用或事实校验，"
+                "已安全替换；岗位知识库存在可核验依据，需按下列证据人工复核后形成正式意见。"
+            )
+        elif not answer and agent is not None:
+            recommendation = _role_grounded_fallback(agent, evidence)
+        else:
+            recommendation = answer or "请人工基于下列依据确认业务动作。"
         basis = "\n".join(
             f"[{index}] {item['source']}: {item['quote'][:400]}"
             for index, item in enumerate(evidence[:8], 1)
         )
+        if answer_replaced:
+            basis = (
+                "生成的岗位建议未通过引用或事实校验，已安全替换。"
+                "以下为系统实际检索命中的岗位依据：\n"
+                + basis
+            )
     else:
         recommendation = (
             "未检索到足够的知识依据。建议转人工补充制度或业务数据后再决策，"

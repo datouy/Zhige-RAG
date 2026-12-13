@@ -18,7 +18,7 @@ from src.agent_runs import (
     finish_agent_run,
     start_agent_run,
 )
-from src.db.models import AgentDelegation, SavedAgent, User
+from src.db.models import AgentDelegation, KnowledgeBase, SavedAgent, User
 from src.decision_auto import DecisionDraft, generate_decision_draft
 from src.utils import utcnow
 
@@ -44,17 +44,28 @@ def _eligible_agents(
 ) -> List[SavedAgent]:
     query = db.query(SavedAgent).filter(SavedAgent.status == "active")
     if explicit_ids:
-        ids = [str(item) for item in explicit_ids if str(item).strip()][:5]
+        # Preserve the user's selection order: the first employee is the main
+        # owner and the others are reviewers. SQL IN does not guarantee order.
+        ids = list(
+            dict.fromkeys(
+                str(item).strip()
+                for item in explicit_ids
+                if str(item).strip()
+            )
+        )
         if not ids:
             return []
+        if len(ids) > 3:
+            raise ValueError("最多可委派 3 个协作数字员工")
         # Explicit cross-department agents may be shared by an administrator,
         # but normal owners can only use their own agents.
         query = query.filter(SavedAgent.id.in_(ids))
+        rows = query.all()
         if not getattr(user, "is_admin", False):
-            rows = query.all()
             if any(row.user_id != user.id for row in rows):
                 raise ValueError("不能委派给无权访问的数字员工")
-        return query.all()
+        by_id = {row.id: row for row in rows}
+        return [by_id[agent_id] for agent_id in ids if agent_id in by_id]
     return (
         query.filter(
             (SavedAgent.user_id == user.id)
@@ -74,22 +85,63 @@ def build_work_plan(
         return []
     # The first agent owns the integrated recommendation; the other agents
     # receive policy/risk checks rather than autonomous execution.
-    tasks = [
-        "检索与本问题有关的制度、合同和业务记录，列出可引用依据。",
-        "识别金额、合规、交付和跨部门依赖风险，标出不确定项。",
-        "检查是否存在可执行的系统动作、人工审批或补偿要求。",
-    ]
     items: List[WorkItem] = []
     for index, agent in enumerate(agents[:3]):
-        task = tasks[index] if index < len(tasks) else tasks[-1]
         items.append(
             WorkItem(
-                task=task,
+                task=_task_for_agent(agent, index),
                 department=agent.department or user.department or "",
                 agent=agent,
             )
         )
     return items
+
+
+def _task_for_agent(agent: SavedAgent, index: int) -> str:
+    """Build an explicit claim prompt from the employee's job definition."""
+
+    role_key = f"{agent.role_code or ''} {agent.department or ''}".lower()
+    instruction_key = (agent.instructions or "").lower()
+    if any(term in role_key for term in ("engineering", "architect", "架构", "研发")):
+        return (
+            "【技术职责认领】请给出容量假设、架构与数据流、SLO 与延迟目标、安全边界、"
+            "监控告警、灰度与回滚设计；明确指出尚未验证的压测或回滚项，并提供验证计划。"
+        )
+    if "product" in role_key or "产品" in role_key:
+        return (
+            "【产品职责认领】请明确业务目标、受影响用户、量化成功指标、需求边界、"
+            "验收标准和发布策略；将容量、权限与回滚证据列为本岗位依赖，不能代替"
+            "研发或质量岗位签发发布。"
+        )
+    if any(term in role_key for term in ("quality", "risk", "质量", "风险", "qa")):
+        return (
+            "【质量职责认领】请审核产品验收标准与技术证据包，逐项判定容量测试、权限审计、"
+            "监控告警和回滚演练是否达标；关键证据缺失时明确阻断全量发布并要求复验。"
+        )
+    # Only use the narrative instructions as a fallback when the structured
+    # role code and department do not identify the job.
+    if any(term in instruction_key for term in ("架构", "技术方案", "研发交付")):
+        return (
+            "【技术职责认领】请给出容量假设、架构与数据流、SLO 与延迟目标、安全边界、"
+            "监控告警、灰度与回滚设计；明确指出尚未验证的压测或回滚项，并提供验证计划。"
+        )
+    if any(term in instruction_key for term in ("产品需求", "验收标准")):
+        return (
+            "【产品职责认领】请明确业务目标、受影响用户、量化成功指标、需求边界、"
+            "验收标准和发布策略；将容量、权限与回滚证据列为本岗位依赖，不能代替"
+            "研发或质量岗位签发发布。"
+        )
+    if any(term in instruction_key for term in ("发布门禁", "质量", "风险官")):
+        return (
+            "【质量职责认领】请审核产品验收标准与技术证据包，逐项判定容量测试、权限审计、"
+            "监控告警和回滚演练是否达标；关键证据缺失时明确阻断全量发布并要求复验。"
+        )
+    fallback = (
+        "检索与本问题有关的制度、合同和业务记录，列出可引用依据。",
+        "识别金额、合规、交付和跨部门依赖风险，标出不确定项。",
+        "检查是否存在可执行的系统动作、人工审批或补偿要求。",
+    )
+    return fallback[min(max(index, 0), len(fallback) - 1)]
 
 
 def collaborate_on_decision(
@@ -162,10 +214,18 @@ def collaborate_on_decision(
             )
             run_ids.append(run.id)
             delegation.run_id = run.id
+            agent_kb = (
+                db.query(KnowledgeBase)
+                .filter(KnowledgeBase.id == item.agent.kb_id)
+                .first()
+                if item.agent.kb_id
+                else None
+            )
             result = generate_decision_draft(
                 user=user,
                 question=f"{question}\n请专门完成：{item.task}",
                 event_summary=event_summary,
+                kb=agent_kb,
                 agent=item.agent,
                 amount=amount,
                 decision_type=decision_type,

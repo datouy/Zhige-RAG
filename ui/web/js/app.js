@@ -2514,6 +2514,7 @@ class ChatApp {
         const metrics = data.metrics || {};
         const kbOptions = (this.knowledgeBases || []).map((kb) => `<option value="${this.esc(kb.id)}">${this.esc(kb.name)}</option>`).join("");
         const agentOptions = (data.agents || []).map((agent) => `<option value="${this.esc(agent.id)}">${this.esc(agent.name)} · ${this.esc(agent.role_code || "general")}</option>`).join("");
+        const collaborationAgentOptions = (data.agents || []).map((agent) => `<label class="check-row"><input type="checkbox" name="decision-collaboration-agent" value="${this.esc(agent.id)}"> ${this.esc(agent.name)} · ${this.esc(agent.role_code || "general")}</label>`).join("");
         const adapterOptions = (data.adapters || []).map((name) => `<option value="${this.esc(name)}">${this.esc(name)}</option>`).join("");
         const cards = (data.items || []).map((item) => this.renderDecisionCase(item, adapterOptions)).join("");
         content.innerHTML = `
@@ -2543,7 +2544,11 @@ class ChatApp {
                         <label>数字员工<select id="decision-agent" class="form-control"><option value="">不绑定</option>${agentOptions}</select></label>
                         <label>可见范围<select id="decision-visibility" class="form-control"><option value="knowledge_base">知识库成员</option><option value="private">私有</option><option value="department">部门</option><option value="organization">全组织</option></select></label>
                     </div>
-                    <label class="check-row"><input id="decision-collaborate" type="checkbox"> 启用最多 3 个数字员工的协作与冲突检查</label>
+                    <label class="check-row"><input id="decision-collaborate" type="checkbox"> 启用数字员工协作与冲突检查</label>
+                    <fieldset id="decision-collaboration-agents-wrap" hidden>
+                        <legend>选择协作数字员工（最多 3 个）</legend>
+                        <div class="agent-tools">${collaborationAgentOptions}</div>
+                    </fieldset>
                     <div id="decision-form-result" class="settings-result" aria-live="polite"></div>
                     <button class="btn btn-primary" type="submit">检索并创建案例</button>
                 </form>
@@ -2557,6 +2562,33 @@ class ChatApp {
             event.preventDefault();
             this.createDecisionFromEvent();
         });
+        const collaborationToggle = content.querySelector("#decision-collaborate");
+        const collaborationWrap = content.querySelector("#decision-collaboration-agents-wrap");
+        const collaborationChecks = Array.from(content.querySelectorAll("input[name='decision-collaboration-agent']"));
+        collaborationToggle?.addEventListener("change", () => {
+            if (collaborationWrap) collaborationWrap.hidden = !collaborationToggle.checked;
+            const primaryAgentId = content.querySelector("#decision-agent")?.value;
+            const primaryCheck = collaborationChecks.find((input) => input.value === primaryAgentId);
+            if (collaborationToggle.checked && primaryCheck) primaryCheck.checked = true;
+        });
+        content.querySelector("#decision-agent")?.addEventListener("change", () => {
+            if (!collaborationToggle?.checked) return;
+            const primaryAgentId = content.querySelector("#decision-agent")?.value;
+            const primaryCheck = collaborationChecks.find((input) => input.value === primaryAgentId);
+            if (!primaryCheck || primaryCheck.checked) return;
+            const checked = collaborationChecks.filter((input) => input.checked);
+            if (checked.length >= 3) {
+                const removable = checked.find((input) => input.value !== primaryAgentId);
+                if (removable) removable.checked = false;
+            }
+            primaryCheck.checked = true;
+        });
+        collaborationChecks.forEach((input) => input.addEventListener("change", () => {
+            if (collaborationChecks.filter((item) => item.checked).length > 3) {
+                input.checked = false;
+                this.showAlert("最多选择 3 个协作数字员工", "error");
+            }
+        }));
         content.querySelectorAll("[data-decision-review]").forEach((button) => {
             button.addEventListener("click", () => this.reviewDecision(button.dataset.decisionReview, button.dataset.action));
         });
@@ -2590,7 +2622,15 @@ class ChatApp {
     async createDecisionFromEvent() {
         const result = this.el["decisions-content"]?.querySelector("#decision-form-result");
         const agentId = document.getElementById("decision-agent")?.value || null;
-        const collaborate = Boolean(document.getElementById("decision-collaborate")?.checked && agentId);
+        const collaborateEnabled = Boolean(document.getElementById("decision-collaborate")?.checked);
+        let collaborationAgentIds = collaborateEnabled
+            ? Array.from(document.querySelectorAll("input[name='decision-collaboration-agent']:checked")).map((input) => input.value)
+            : [];
+        if (collaborateEnabled && agentId && !collaborationAgentIds.includes(agentId)) {
+            collaborationAgentIds.unshift(agentId);
+        }
+        collaborationAgentIds = Array.from(new Set(collaborationAgentIds)).slice(0, 3);
+        const collaborate = collaborateEnabled && collaborationAgentIds.length > 0;
         const payload = {
             source_event_id: `web-${crypto.randomUUID?.() || Date.now()}`,
             title: document.getElementById("decision-event-summary")?.value.slice(0, 200),
@@ -2602,9 +2642,13 @@ class ChatApp {
             kb_id: document.getElementById("decision-kb")?.value || null,
             agent_id: agentId,
             visibility: document.getElementById("decision-visibility")?.value || "private",
-            collaboration_agent_ids: collaborate ? [agentId] : [],
-            source_channel: "web_event",
+            collaboration_agent_ids: collaborate ? collaborationAgentIds : [],
+            source_channel: "decision_intake",
         };
+        if (collaborateEnabled && !collaborationAgentIds.length) {
+            if (result) result.textContent = "请至少选择 1 个协作数字员工";
+            return;
+        }
         if (!payload.question.trim()) {
             if (result) result.textContent = "决策问题不能为空";
             return;
