@@ -91,17 +91,21 @@ def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
         reasons.append("本地 SQLite 知识图谱")
     if local_tasks:
         reasons.append("本地文件入库任务状态")
+    ha_capable = not locally_bound
     return {
         "declared_mode": declared_mode,
-        "topology": "single-node",
-        "ha_supported": False,
-        "horizontal_scaling_supported": False,
-        "rolling_upgrade_supported": False,
-        "upgrade_downtime": "brief" if locally_bound else "unverified",
+        "topology": "multi-node" if ha_capable else "single-node",
+        "ha_supported": ha_capable,
+        "horizontal_scaling_supported": ha_capable,
+        "rolling_upgrade_supported": ha_capable,
+        "upgrade_downtime": "brief" if locally_bound else "none",
         "vector_backend": vector_backend,
         "graph_backend": graph_backend,
         "task_state_backend": task_backend,
         "local_single_writer_storage": locally_bound,
+        "centralized_vector_store": not local_vector,
+        "centralized_graph_store": not local_graph,
+        "centralized_task_state": not local_tasks,
         "reasons": reasons,
         "restore_mode": "restart_required",
     }
@@ -139,14 +143,18 @@ def enterprise_capabilities(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "document_acl_templates": True,
         "directory_sync": {
-            "mode": "scim_v2_user_provisioning",
-            "groups_sync": False,
-            "sso": False,
+            "mode": "scim_v2_users_and_groups",
+            "groups_sync": True,
+            "group_knowledge_mapping": True,
+            "sso": bool(os.getenv("ZHIGE_OIDC_AUTHORIZATION_ENDPOINT", "").strip()),
+            "sso_protocol": "oidc_authorization_code",
         },
         "mcp": {
             "approval_workflow": True,
-            "container_sandbox": _backend(os.getenv("MCP_SANDBOX_MODE"), "process")
-            == "container",
+            "container_sandbox": _backend(os.getenv("MCP_SANDBOX_MODE"), "auto")
+            in {"container", "auto"},
+            "default_mode": "container_if_available_else_host_process",
+            "team_mode_host_process_requires_override": True,
             "cross_machine_runner": bool(os.getenv("MCP_SANDBOX_DOCKER_HOST", "").strip()),
         },
         "decision_loop": {
@@ -155,6 +163,14 @@ def enterprise_capabilities(cfg: Dict[str, Any]) -> Dict[str, Any]:
             "action_modes": ["auto", "assisted", "manual", "blocked"],
             "human_review": True,
             "outcome_capture": True,
+            "multi_level_approval": True,
+            "event_ledger": True,
+            "memory_ledger": True,
+            "rag_auto_intake": True,
+            "http_execution_adapters": True,
+            "idempotency_and_compensation": True,
+            "sla_escalation": True,
+            "organization_learning": True,
         },
         "workspace_restore": {
             "atomic_stage": True,

@@ -15,9 +15,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from api.deps import get_llm_gate, get_runtime_config, get_runtime_pipeline
+from src.agent_runs import (
+    AgentPolicyError,
+    agent_run_metrics,
+    agent_run_to_dict,
+    finish_agent_run,
+    start_agent_run,
+)
 from src.agent_profiles import SavedAgentError, saved_agent_runtime
 from src.db.database import get_db
-from src.db.models import MCPServer, User
+from src.db.models import AgentRun, MCPServer, SavedAgent, User
 from src.kb_service import KBError
 from src.mcp_stdio import MCPTool, discover_mcp_tools, mcp_tool_name
 from src.middleware.identity import get_current_user
@@ -315,8 +322,27 @@ def agent_chat_sync(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     """同步 Agent 调用；保存 Agent 的知识范围和工具白名单会覆盖请求范围。"""
+    run: Optional[AgentRun] = None
     try:
         saved_agent = _resolve_saved_agent(current_user.id, body.agent_id)
+        agent_row = (
+            db.query(SavedAgent)
+            .filter(SavedAgent.id == body.agent_id, SavedAgent.user_id == current_user.id)
+            .first()
+            if body.agent_id
+            else None
+        )
+        try:
+            run = start_agent_run(
+                db,
+                user=current_user,
+                agent=agent_row,
+                kb_id=(saved_agent or {}).get("kb", {}).get("id"),
+                input_text=body.query,
+                trigger_type="agent_chat",
+            )
+        except AgentPolicyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if saved_agent:
             agent = _get_agent(
                 current_user.id,
@@ -345,20 +371,94 @@ def agent_chat_sync(
                 answer = (data or {}).get("answer", "")
                 truncated = bool((data or {}).get("truncated", False))
             elif event_type == "error":
+                finish_agent_run(
+                    db,
+                    run=run,
+                    events=events,
+                    status="failed",
+                    error_code="agent_runtime_error",
+                    error_summary=str(data),
+                )
                 return {"error": str(data), "events": events}
+        finish_agent_run(
+            db,
+            run=run,
+            events=events,
+            answer=answer,
+            status="succeeded",
+            model_name=str(getattr(getattr(agent, "llm", None), "model_name", "") or ""),
+        )
         return {
             "answer": answer,
             "steps": steps,
             "tools_used": tools_used,
             "truncated": truncated,
             "agent_id": body.agent_id,
+            "run_id": run.id,
             "events": events,
         }
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
+        if run is not None and run.status == "running":
+            try:
+                finish_agent_run(
+                    db,
+                    run=run,
+                    events=locals().get("events", []),
+                    status="failed",
+                    error_code="agent_exception",
+                    error_summary=f"{type(exc).__name__}: {exc}",
+                )
+            except Exception:
+                db.rollback()
         logger.error("Agent 调用失败: %s", exc)
         raise HTTPException(status_code=500, detail="Agent 调用失败") from exc
+
+
+@router.get("/api/v1/agent-runs", tags=["数字员工运营"])
+def list_agent_runs(
+    agent_id: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    query = db.query(AgentRun).filter(AgentRun.user_id == current_user.id)
+    if agent_id:
+        query = query.filter(AgentRun.agent_id == agent_id)
+    if status:
+        query = query.filter(AgentRun.status == status.strip().lower())
+    rows = query.order_by(AgentRun.started_at.desc()).limit(limit).all()
+    return {"items": [agent_run_to_dict(row) for row in rows], "total": len(rows)}
+
+
+@router.get("/api/v1/agent-runs/{run_id}", tags=["数字员工运营"])
+def get_agent_run(
+    run_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    row = (
+        db.query(AgentRun)
+        .filter(AgentRun.id == run_id, AgentRun.user_id == current_user.id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="运行记录不存在或无权访问")
+    return agent_run_to_dict(row)
+
+
+@router.get("/api/v1/agent-runs/metrics/summary", tags=["数字员工运营"])
+def get_agent_run_metrics(
+    agent_id: Optional[str] = Query(None),
+    days: int = Query(30, ge=1, le=365),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    return agent_run_metrics(
+        db, agent_id=agent_id, user_id=current_user.id, days=days
+    )
 
 
 @router.websocket("/api/v1/ws/agent")
@@ -411,6 +511,35 @@ async def websocket_agent(websocket: WebSocket):
         except HTTPException as exc:
             await send_event({"event": "error", "data": exc.detail}, request_id)
             return
+        run_id: Optional[str] = None
+        from src.db.database import SessionLocal
+
+        with SessionLocal() as run_db:
+            run_user = run_db.query(User).filter(User.id == user_id).first()
+            agent_row = (
+                run_db.query(SavedAgent)
+                .filter(
+                    SavedAgent.id == data.get("agent_id"),
+                    SavedAgent.user_id == user_id,
+                )
+                .first()
+                if data.get("agent_id")
+                else None
+            )
+            try:
+                run = start_agent_run(
+                    run_db,
+                    user=run_user,
+                    agent=agent_row,
+                    kb_id=(saved_agent or {}).get("kb", {}).get("id"),
+                    input_text=query,
+                    trigger_type="agent_websocket",
+                    session_id=request_id,
+                )
+                run_id = run.id
+            except AgentPolicyError as exc:
+                await send_event({"event": "error", "data": str(exc)}, request_id)
+                return
         if cancel_event.is_set():
             await send_event({"event": "cancelled", "data": None}, request_id)
             return
@@ -446,6 +575,8 @@ async def websocket_agent(websocket: WebSocket):
 
         threading.Thread(target=produce, daemon=True).start()
         gate = get_llm_gate()
+        collected: List[Dict[str, Any]] = []
+        run_answer = ""
         try:
             if gate is not None:
                 await gate.__aenter__()
@@ -461,10 +592,25 @@ async def websocket_agent(websocket: WebSocket):
                     asyncio.create_task(drain(queue, sentinel))
                     await send_event({"event": "cancelled", "data": None}, request_id)
                     return
+                collected.append(event)
+                if event.get("event") == "done":
+                    run_answer = str((event.get("data") or {}).get("answer") or "")
                 await send_event(event, request_id)
         finally:
             if gate is not None:
                 await gate.__aexit__(None, None, None)
+            if run_id:
+                with SessionLocal() as run_db:
+                    finished = run_db.query(AgentRun).filter_by(id=run_id).first()
+                    if finished is not None:
+                        finish_agent_run(
+                            run_db,
+                            run=finished,
+                            events=collected,
+                            answer=run_answer,
+                            status="cancelled" if cancel_event.is_set() else "succeeded",
+                            model_name="",
+                        )
 
     try:
         while True:

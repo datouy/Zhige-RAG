@@ -447,6 +447,43 @@ decision:
     enabled: false                # 自动填充 FeedbackRecord.question_type
     min_confidence: 0.5
 
+  # 决策案例的执行层。适配器只保存到配置，不写入数据库；URL 可写
+  # ${ORDER_API_URL:-} 形式的环境变量引用。
+  execution:
+    default_adapter: ""
+    adapters: {}
+    # adapters:
+    #   order_system:
+    #     url: "${ORDER_API_URL:-}"
+    #     method: POST
+    #     compensation_url: "${ORDER_COMPENSATION_URL:-}"
+    #     timeout: 15
+    #     headers:
+    #       Authorization: "Bearer ${ORDER_API_TOKEN:-}"
+
+  sla:
+    enabled: true
+    scan_interval_seconds: 60
+    scan_limit: 500
+    reminder_minutes: 60
+    escalation_minutes: 60
+    max_escalation_level: 3
+    manual_after_level: 1
+    auto_close_after_hours: 0      # 0=不自动关闭；生产可按治理要求设置
+    auto_close_status: failed
+
+  notifications:
+    # 企微/飞书/Slack/内部消息网关均可接收该 JSON webhook。
+    webhook_url: "${ZHIGE_DECISION_NOTIFICATION_WEBHOOK:-}"
+
+
+# ------------------ 持久化事件工作流 ------------------
+workflow:
+  enabled: true
+  poll_interval_seconds: 5
+  reconcile_interval_seconds: 30
+  batch_size: 20
+
 
 # ------------------ 大语言模型 ------------------
 #

@@ -250,6 +250,64 @@ async def lifespan(app: FastAPI):
             governance_task = asyncio.create_task(_governance_loop())
             logger.info("内容治理同步任务已启动（间隔 %ds）", interval)
 
+        workflow_task = None
+        workflow_cfg = (get_runtime_config().get("workflow") or {}) if "get_runtime_config" in locals() else {}
+        if workflow_cfg.get("enabled", True):
+            poll_seconds = max(1, int(workflow_cfg.get("poll_interval_seconds", 5) or 5))
+            reconcile_seconds = max(10, int(workflow_cfg.get("reconcile_interval_seconds", 30) or 30))
+            sla_cfg = (get_runtime_config().get("decision") or {}).get("sla", {}) or {}
+            sla_seconds = max(15, int(sla_cfg.get("scan_interval_seconds", 60) or 60))
+
+            async def _workflow_loop() -> None:
+                from src.db.database import SessionLocal
+                from src.decision_sla import scan_decision_slas_once
+                from src.organization_memory import reconcile_organization_learning
+                from src.workflow_engine import process_due_tasks, reconcile_decision_work
+
+                last_reconcile = 0.0
+                last_sla = 0.0
+                while True:
+                    started = time.time()
+                    try:
+                        attempted = await asyncio.to_thread(
+                            process_due_tasks,
+                            limit=int(workflow_cfg.get("batch_size", 20) or 20),
+                        )
+                        if attempted:
+                            logger.info("工作流已处理 %d 个任务", attempted)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("工作流任务执行失败（稍后重试）: %s", exc)
+
+                    if started - last_reconcile >= reconcile_seconds:
+                        last_reconcile = started
+                        try:
+                            def _reconcile() -> None:
+                                with SessionLocal() as db:
+                                    reconcile_decision_work(db)
+                                    reconcile_organization_learning(db)
+
+                            await asyncio.to_thread(_reconcile)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("决策工作流对账失败: %s", exc)
+
+                    if started - last_sla >= sla_seconds:
+                        last_sla = started
+                        try:
+                            result = await asyncio.to_thread(scan_decision_slas_once)
+                            if result.get("escalated") or result.get("auto_closed"):
+                                logger.warning("决策 SLA 扫描：%s", result)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("决策 SLA 扫描失败: %s", exc)
+                    await asyncio.sleep(poll_seconds)
+
+            workflow_task = asyncio.create_task(_workflow_loop())
+            logger.info(
+                "事件工作流已启动（poll=%ds, reconcile=%ds, sla=%ds）",
+                poll_seconds,
+                reconcile_seconds,
+                sla_seconds,
+            )
+
         logger.info("%s API 启动完成", APP_NAME)
         logger.info("=" * 50)
     except Exception as startup_err:
@@ -266,6 +324,12 @@ async def lifespan(app: FastAPI):
             governance_task.cancel()
             try:
                 await governance_task
+            except asyncio.CancelledError:
+                pass
+        if "workflow_task" in locals() and workflow_task is not None:
+            workflow_task.cancel()
+            try:
+                await workflow_task
             except asyncio.CancelledError:
                 pass
         from src.db.database import close_db
@@ -388,6 +452,7 @@ from api.routes import (
     kg_router,
     mcp_router,
     onboarding_router,
+    oidc_router,
     saved_agents_router,
     scim_router,
     settings_router,
@@ -417,6 +482,7 @@ app.include_router(eval_router)
 app.include_router(feedback_router)
 app.include_router(team_router)
 app.include_router(onboarding_router)
+app.include_router(oidc_router)
 app.include_router(admin_router)
 
 

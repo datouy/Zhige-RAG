@@ -41,6 +41,7 @@ from src.vector_store import ChromaStore, hybrid_kwargs
 
 # 从独立模块导入，避免 page_modules 反向引用 ui.app 导致循环 import
 from ui._pipeline import load_pipeline
+from ui.page_modules.decisions import page_decisions
 
 logger = get_logger("ui")
 
@@ -197,7 +198,7 @@ def render_sidebar(config_path: str):
         st.divider()
         page = st.radio(
             "功能导航",
-            ["💬 智能问答", "📤 上传文档", "📁 知识库管理"],
+            ["💬 智能问答", "🧭 决策工作台", "📤 上传文档", "📁 知识库管理"],
             index=0,
         )
         return page, cfg, embed, store
@@ -477,6 +478,8 @@ def main():
 
     if page.startswith("💬"):
         page_chat(pipeline, cfg)
+    elif page.startswith("🧭"):
+        page_decisions(pipeline, cfg)
     elif page.startswith("📤"):
         page_upload(cfg, embed, store)
     elif page.startswith("📁"):

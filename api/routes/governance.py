@@ -29,7 +29,7 @@ from src.governance_service import (
 from src.middleware.audit import get_audit_logger
 from src.middleware.identity import get_current_user
 from src.team_auth import require_editor
-from src.utils import get_logger
+from src.utils import get_logger, utcnow
 from src.table_query import (
     TableQueryError,
     execute_sql,
@@ -247,7 +247,7 @@ async def api_publish_document_version(
         chunks=chunks,
         actor_id=current_user.id,
     )
-    now = datetime.utcnow()
+    now = utcnow()
     version.status = "published"
     version.reviewer_id = current_user.id
     version.reviewed_at = now
@@ -299,7 +299,7 @@ def api_reject_document_version(
         raise HTTPException(status_code=409, detail="当前线上版本不能直接拒绝")
     version.status = "rejected"
     version.reviewer_id = current_user.id
-    version.reviewed_at = datetime.utcnow()
+    version.reviewed_at = utcnow()
     if body.change_note and body.change_note.strip():
         version.change_note = body.change_note.strip()[:4000]
     db.commit()
@@ -372,7 +372,7 @@ async def api_restore_document_version(
         sidecar=_version_sidecar(source_version),
     )
     record.index_status = "indexed"
-    record.last_indexed_at = datetime.utcnow()
+    record.last_indexed_at = utcnow()
     record.last_index_error = None
     db.commit()
     _invalidate_document_runtime(kb)
@@ -420,9 +420,9 @@ def api_update_document_governance(
         record.effective_at = body.effective_at
     if "valid_until" in supplied:
         record.valid_until = body.valid_until
-        if body.valid_until and body.valid_until < datetime.utcnow() and record.doc_status == "active":
+        if body.valid_until and body.valid_until < utcnow() and record.doc_status == "active":
             record.doc_status = "expired"
-        elif body.valid_until and body.valid_until >= datetime.utcnow() and record.doc_status == "expired":
+        elif body.valid_until and body.valid_until >= utcnow() and record.doc_status == "expired":
             record.doc_status = "active"
 
     cfg = get_runtime_config()
@@ -474,16 +474,16 @@ def api_review_document(
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
     record, kb = _editable_document(db, current_user, record_id)
-    record.last_reviewed_at = datetime.utcnow()
+    record.last_reviewed_at = utcnow()
     if body.review_interval_days is not None:
         record.review_interval_days = int(body.review_interval_days)
     if "effective_at" in body.model_fields_set:
         record.effective_at = body.effective_at
     if "valid_until" in body.model_fields_set:
         record.valid_until = body.valid_until
-    if record.valid_until and record.valid_until < datetime.utcnow() and record.doc_status == "active":
+    if record.valid_until and record.valid_until < utcnow() and record.doc_status == "active":
         record.doc_status = "expired"
-    elif record.valid_until and record.valid_until >= datetime.utcnow() and record.doc_status == "expired":
+    elif record.valid_until and record.valid_until >= utcnow() and record.doc_status == "expired":
         record.doc_status = "active"
     db.commit()
     cfg = get_runtime_config()
@@ -690,7 +690,7 @@ def api_acknowledge_reminder(
     }:
         raise HTTPException(status_code=403, detail="只有负责人或编辑者可以确认提醒")
     row.status = "acknowledged"
-    row.acknowledged_at = datetime.utcnow()
+    row.acknowledged_at = utcnow()
     db.commit()
     return {"id": row.id, "status": row.status, "document_id": record.id}
 

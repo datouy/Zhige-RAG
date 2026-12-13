@@ -26,6 +26,7 @@
                 <input id="auth-password" class="form-control" type="password" autocomplete="current-password" required>
                 <div id="auth-login-result" class="settings-result" aria-live="polite"></div>
                 <button class="btn btn-primary auth-submit" type="submit">进入知识库</button>
+                <a id="auth-oidc-login" class="btn btn-secondary auth-submit" href="/api/v1/auth/oidc/login" hidden>使用组织 SSO 登录</a>
             </form>
             <form id="auth-bootstrap-form" class="stack-form auth-form" hidden>
                 <p class="auth-note">首次启用团队模式，请创建管理员。系统会接管现有本地知识库。</p>
@@ -93,6 +94,10 @@
                 <button id="url-btn" class="utility-button" type="button">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8.2 11.8a3.2 3.2 0 0 0 4.5 0l2-2a3.2 3.2 0 0 0-4.5-4.5l-1 1M11.8 8.2a3.2 3.2 0 0 0-4.5 0l-2 2a3.2 3.2 0 0 0 4.5 4.5l1-1"/></svg>
                     <span>导入网页</span>
+                </button>
+                <button id="decision-btn" class="utility-button" type="button">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 3h12v14H4z"/><path d="m7 7 1.5 1.5L11 6M7 12h6"/></svg>
+                    <span>决策工作台</span>
                 </button>
             </div>
 
@@ -650,6 +655,22 @@
                     <button id="feedback-submit" class="btn btn-primary" type="submit">提交并进入治理队列</button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <div id="decisions-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="decisions-title">
+        <div class="modal-content modal-wide governance-modal-content">
+            <div class="modal-header">
+                <div>
+                    <p class="modal-kicker">Decision operations</p>
+                    <h2 id="decisions-title">决策工作台</h2>
+                    <span class="modal-subtitle">事件、证据、审批、执行与组织学习</span>
+                </div>
+                <button class="modal-close icon-button" type="button" aria-label="关闭">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
+                </button>
+            </div>
+            <div id="decisions-content" class="admin-content" aria-live="polite"></div>
         </div>
     </div>
 

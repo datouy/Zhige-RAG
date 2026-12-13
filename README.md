@@ -64,9 +64,12 @@
 | **知识图谱** | 可选 GraphRAG，支持 SQLite / Neo4j 双后端，含 Cypher 注入防护 |
 | **引文可验证** | 答案标注来源片段，并校验引用覆盖率；PDF 引用展示页码、版面坐标和高亮页面预览 |
 | **证据卡** | 每次回答展示可信状态、句子引用率、来源数、检索 / 首字 / 总耗时；拒答可直接补资料 |
-| **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话；提供 SCIM 2.0 用户同步 |
+| **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话；提供 SCIM 2.0 用户/组同步与组到知识库映射 |
 | **质量闭环** | 差评分类与纠错、自动知识缺口、处理指派、审计和评估回归入口 |
-| **决策闭环** | 记录业务决策的证据、责任人、风险、SLA、人工复核、执行结果和复盘指标 |
+| **决策闭环** | 事件自动检索并生成建议，多级审批、独立事件账本、SLA 提醒升级、HTTP 业务执行、幂等回执、重试补偿和结果复盘 |
+| **数字员工运营** | 岗位范围、班次、SLA、成本预算、AgentRun 输入/工具/耗时/token/成本台账，以及个人与组织运行指标 |
+| **组织学习** | 业务结果自动生成复盘、评估样本、规则修订建议和知识缺口，形成“结果 → 规则/知识”回流 |
+| **多 Agent 协作** | 最多 3 个数字员工按证据、风险、执行可行性拆分任务，保留委派记录、分歧检测和最终责任人 |
 | **MCP 治理** | 非管理员新增连接进入审批队列；可选容器沙箱、无网络、只读挂载和远程 Docker 主机执行 |
 | **文档 ACL 模板** | 在知识库内复用文档可见分组与责任部门，入库时覆盖文档默认权限 |
 | **安全备份** | 一键备份数据库、向量库、原文、评估集和知识图谱；环境与模型密钥不打包，恢复需二次确认并重启应用 |
@@ -74,7 +77,7 @@
 | **Agent** | 内置 ReAct 多步推理与工具调用 |
 | **多模型后端** | `local` / `ollama` / `openai`，LLM 与 Embedding 各自独立配置 |
 | **双界面** | Web 前端（`ui/web`）+ Streamlit 控制台（`ui/`），共用同一套 REST API |
-| **单节点生产配套** | 限流、审计日志、Prometheus 指标、健康/就绪探针与 k8s 清单 |
+| **生产配套** | 限流、审计、Prometheus、健康/就绪探针、持久化工作流；集中式 pgvector/Neo4j/数据库任务状态可启用多副本与滚动升级 |
 
 ---
 
@@ -428,23 +431,86 @@ data_quality:
 ## 决策闭环
 
 问答反馈证明“回答是否有用”，决策案例进一步记录组织是否能把 AI 建议转成可追溯的
-业务结果。每个案例包含决策类型、责任人、风险等级、执行方式、证据、候选方案、SLA、
-人工复核、执行结果和复盘指标。
+业务结果。Web 与 Streamlit 都提供决策工作台；业务事件可自动经过知识检索、建议生成、
+多级审批、业务执行和结果复盘。每个案例包含决策类型、责任人、风险等级、金额、可见范围、
+审批链快照、证据、候选方案、SLA、逐次事件、执行回执、结果指标和成本。
 
 执行方式分为四类：`auto` 自动执行、`assisted` AI 辅助人工、`manual` 人工独立决策、
 `blocked` 禁止自动执行。高风险和关键风险案例始终要求人工复核；关键风险案例只允许管理员复核。
+系统默认执行职责分离，创建人不能审批自己创建的案例（管理员显式例外）；金额与风险阈值会
+扩展审批链。审批支持批准、拒绝和要求补充，补充后可重新提交。
 
 | 方法 | 路径 | 作用 |
 |------|------|------|
 | POST | `/api/v1/decision-cases` | 创建决策案例 |
-| GET | `/api/v1/decision-cases` | 按状态、风险和执行方式查询 |
+| POST | `/api/v1/decision-cases/intake` | 从业务事件自动检索知识、生成证据/建议并创建案例 |
+| GET | `/api/v1/decision-cases` | 按状态、风险、执行方式、可见范围和逾期状态查询 |
 | GET | `/api/v1/decision-cases/summary` | 查看待复核、逾期、执行结果等指标 |
-| GET | `/api/v1/decision-cases/{id}` | 查看完整证据、复核结果和执行结果 |
-| POST | `/api/v1/decision-cases/{id}/review` | 批准或拒绝待复核案例 |
+| GET | `/api/v1/decision-cases/metrics` | 建议采纳率、人工改写率、误批准率、返工率、时延和成功率 |
+| GET | `/api/v1/decision-cases/{id}` | 查看证据、审批链、执行回执与事件账本 |
+| PATCH | `/api/v1/decision-cases/{id}` | 修改证据、方案、SLA 或执行载荷并写入事件账本 |
+| POST | `/api/v1/decision-cases/{id}/review` | 批准、拒绝或要求补充；支持多级审批与代理审批 |
+| POST | `/api/v1/decision-cases/{id}/resubmit` | 补充材料后重新提交 |
+| GET | `/api/v1/decision-cases/{id}/events` | 还原完整案例历史 |
+| POST | `/api/v1/decision-cases/{id}/execute` | 通过配置的业务适配器执行，支持异步队列 |
+| POST | `/api/v1/decision-cases/{id}/compensate` | 调用补偿动作 |
 | POST | `/api/v1/decision-cases/{id}/outcome` | 记录执行结果与业务指标 |
+| GET | `/api/v1/organization-learning` | 查看复盘、评估样本、规则建议和知识缺口 |
+| GET | `/api/v1/workflow/tasks` | 查看持久化任务、重试与死信状态 |
 
 建议先用于合同例外、制度例外、订单异常和客户续约等场景，并用决策时延、人工接管率、
 返工率和结果成功率衡量效果。
+
+业务执行不把订单、CRM、采购或合同系统写死在案例代码里，而是通过 `decision.execution.adapters`
+配置 HTTP 适配器。URL、令牌等环境变量化的连接配置不落数据库；每次请求会携带固定的
+`Idempotency-Key`，并保存去敏后的状态码和业务回执。后台任务对传输失败指数退避重试，
+适配器可配置补偿端点。
+
+```yaml
+decision:
+  execution:
+    default_adapter: order_system
+    adapters:
+      order_system:
+        url: "${ORDER_API_URL:-}"
+        compensation_url: "${ORDER_COMPENSATION_URL:-}"
+        method: POST
+        headers:
+          Authorization: "Bearer ${ORDER_API_TOKEN:-}"
+  sla:
+    scan_interval_seconds: 60
+    reminder_minutes: 60
+    escalation_minutes: 60
+    manual_after_level: 1
+```
+
+SLA 扫描会创建持久化提醒任务、记录升级事件、把逾期自动案例转为人工处理，并按配置抄送
+管理员。通知通道使用 `ZHIGE_DECISION_NOTIFICATION_WEBHOOK`，可接飞书、企微、Slack 或内部消息网关。
+
+## 数字员工与组织学习
+
+保存 Agent 已扩展为数字员工岗位，包含岗位编码、部门、服务范围、班次、SLA、升级路径和
+日/月 token、成本预算。每次运行写入 `AgentRun` 与成本台账，记录输入、输出、证据、工具调用序列、
+耗时、token、模型、成本、失败原因和人工接管。相关接口：
+
+| 方法 | 路径 | 作用 |
+|------|------|------|
+| GET | `/api/v1/agent-runs` | 查询运行台账 |
+| GET | `/api/v1/agent-runs/{id}` | 查看一次完整运行 |
+| GET | `/api/v1/agent-runs/metrics/summary` | 运行成功率、P95、token、成本和接管率 |
+| GET | `/api/v1/agents/{id}/metrics` | 单个数字员工运营指标 |
+
+预算耗尽或不在班次时，运行会被拒绝。决策完成后，后台任务会自动生成复盘、评估样本、
+规则修订建议；资料不足或结果失败时同时创建知识缺口。
+
+`data/eval/decision_benchmark_v1.jsonl` 提供决策场景基准模板；
+`scripts/evaluate_decisions.py` 输出业务决策与数字员工运营指标，可用于定期门禁：
+
+```bash
+python scripts/evaluate_decisions.py \
+  --min-success-rate 0.85 \
+  --min-adoption-rate 0.75
+```
 
 ## 可选能力安装
 
@@ -470,6 +536,15 @@ data_quality:
 | `memory.enabled` | 多轮对话记忆 | 默认开启 |
 | `ZHIGE_AUTH_MODE` | `local` / `team` | 默认 `local`，团队协作时改为 `team` |
 | `ZHIGE_COOKIE_SECURE` | 团队 Cookie 是否仅走 HTTPS | HTTPS 部署设为 `1` |
+| `ZHIGE_SCIM_TOKEN` | SCIM 2.0 Bearer token（至少 16 字符） | 企业目录同步时设置 |
+| `ZHIGE_OIDC_AUTHORIZATION_ENDPOINT` | OIDC 授权端点 | 配置后显示组织 SSO 登录 |
+| `ZHIGE_OIDC_TOKEN_ENDPOINT` | OIDC token 端点 | 与授权端点一起设置 |
+| `ZHIGE_OIDC_USERINFO_ENDPOINT` | OIDC userinfo 端点 | 读取邮箱、部门与角色 claims |
+| `ZHIGE_OIDC_CLIENT_ID` / `ZHIGE_OIDC_CLIENT_SECRET` | OIDC 客户端凭据 | 由身份平台分配 |
+| `ZHIGE_OIDC_REDIRECT_URI` | SSO 回调地址 | 指向 `/api/v1/auth/oidc/callback` |
+| `ZHIGE_DECISION_NOTIFICATION_WEBHOOK` | 决策 SLA/审批通知 webhook | 可接飞书、企微、Slack 或内部网关 |
+| `MCP_SANDBOX_MODE` | `auto` / `container` / `process` | 默认优先容器；团队模式拒绝 host process |
+| `INGEST_JOB_BACKEND` | `json` / `database` | 多副本时使用 `database` |
 | `ZHIGE_SESSION_DAYS` | 团队会话有效天数 | 默认 7 |
 | `ZHIGE_BACKUP_MAX_MB` | 备份包大小上限 | 默认 2048 MB |
 | `ZHIGE_RESTORE_MAX_MB` | 恢复包解压后大小上限 | 默认 4096 MB |
@@ -532,7 +607,7 @@ curl http://127.0.0.1:8000/api/ready         # DB + Chroma 就绪
 
 ### 检索与回答评估
 
-当前 CI 运行 102 项 Python 回归测试，覆盖率下限为 36%，并另跑 3 个 Chromium
+当前 CI 运行 121 项 Python 回归测试，覆盖率下限为 39%，并另跑 4 个 Chromium
 浏览器 E2E；任何一项失败都会阻断发布。
 
 固定评估流程会先在隔离工作区创建专用评测库。来源文件缺失、集合选错或数据
@@ -714,32 +789,33 @@ Zhige-RAG/
   不同，可由网关验签后转发。Webhook 丢失时仍由 CronJob 或手动同步兜底。
 - **连接器凭据不随备份导出**：恢复工作区时需要保持同一个 `ZHIGE_SECRETS_KEY`
   或密钥文件，否则需重新填写外部数据源凭据。
-- **正式支持的向量后端是 ChromaDB**：适合单节点 / 中小规模。代码包含 pgvector
-  适配层，但尚未纳入正式高可用发布路径；多副本部署需要同时迁移向量库、图谱、
-  任务锁与共享缓存。
+- **默认仍是单节点**：ChromaDB、SQLite 图谱和入库文件状态适合单节点 / 中小规模。
+  使用 pgvector、Neo4j、数据库入库任务与 Redis 后，运行时配置会允许 `multi-node-ha`；
+  示例补丁见 `k8s/ha/`。集中式依赖不完整时服务会拒绝宣称高可用。
 - **工作区恢复仍以重启为安全边界**：恢复包先校验并隔离暂存，下一次启动、数据库
   初始化前才应用；应用前会自动再生成当前数据备份。Docker/K8s/gunicorn 部署可
   在恢复请求中传 `auto_restart=true`，响应后自动重启；本地前台进程仍需手工拉起。
-- **MCP 隔离取决于部署配置**：默认 `process` 模式仍运行在本机；设置
-  `MCP_SANDBOX_MODE=container` 后使用无网络、只读根文件系统、capability 丢弃和资源
-  上限。配置 `MCP_SANDBOX_DOCKER_HOST` 可转到另一台 Docker 主机。它不等同于经过
-  租户级 VM 强隔离审计的云沙箱。
-- **SCIM 当前只同步用户**：支持用户创建、更新、停用与角色/部门字段；组到知识库
-  的自动映射和单点登录仍需企业身份平台另行配置。
+- **MCP 默认优先容器**：`MCP_SANDBOX_MODE=auto` 在 Docker 与镜像可用时使用无网络、
+  只读根文件系统、capability 丢弃和资源上限；否则本地模式回落到 host process。
+  团队模式默认拒绝 host process，除非显式设置 `MCP_ALLOW_HOST_PROCESS=1`。
+  它仍不等同于经过租户级 VM 强隔离审计的云沙箱。
+- **企业身份依赖上游配置**：SCIM 已支持用户、组和组到知识库角色映射；OIDC SSO
+  通过授权码回调接入。仍需企业身份平台提供端点、客户端凭据和 claims。
 
 ## 规划
 
 - 图片理解（VLM 生成图片描述，让图文混排的文档也能被检索到）
-- SCIM 组织组与知识库 ACL 的自动映射
+- 租户级 VM 级 MCP 隔离与企业自定义签名策略
 - 恢复后的原地重载（当前使用暂存 + 受监管重启）
 
 ---
 
 ## 最近更新
 
-- 2026-12-01：发布 0.4.0。新增文档 ACL 模板、SCIM 用户同步、连接器 Webhook、
-  可选 MCP 容器沙箱与远程 Docker 主机；CI 覆盖率门槛提高到 36%，新增 Playwright
-  浏览器 E2E 和 16 条留出集门禁；内部标识、镜像和 Kubernetes 资源统一为 `Zhige`。
+- 2026-12-13：完成智能组织基础闭环。新增事件驱动决策生成、多级审批与职责分离、
+  案例事件账本、SLA 提醒升级、HTTP 业务执行/回执/重试/补偿、Web 与 Streamlit
+  决策工作台、AgentRun、数字员工预算与组织学习；SCIM 支持组织组，新增 OIDC SSO、
+  集中式入库任务状态与可选多副本部署补丁。CI 覆盖率门槛提高到 39%。
 - 2026-11-29：评测语料固定并加入来源缺失硬门禁；依赖锁和覆盖率门禁上线；
   PDF 表格/版面坐标与原文预览；复杂问题规则拆解；接入 GitHub、S3、飞书和
   Confluence 增量数据源；核心路由与检索策略完成模块拆分。

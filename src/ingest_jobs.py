@@ -48,6 +48,205 @@ _STATE_LOCK_TIMEOUT = max(
 _TERMINAL = {"done", "failed", "interrupted"}
 
 
+def _database_backend() -> bool:
+    return os.getenv("INGEST_JOB_BACKEND", "json").strip().lower() in {
+        "database", "db", "postgres", "postgresql"
+    }
+
+
+def _db_session():
+    from src.db.database import SessionLocal
+
+    return SessionLocal()
+
+
+def _db_row_to_job(row: Any) -> Dict[str, Any]:
+    def load(raw: Optional[str], default: Any) -> Any:
+        try:
+            return json.loads(raw or "")
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "job_id": row.job_id,
+        "kind": row.kind,
+        "label": row.label,
+        "meta": load(row.meta_json, {}),
+        "owner": row.owner,
+        "status": row.status,
+        "progress": float(row.progress or 0.0),
+        "stage": row.stage,
+        "result": load(row.result_json, None) if row.result_json else None,
+        "error": row.error,
+        "created_at": float(row.created_at or 0.0),
+        "updated_at": float(row.updated_at or 0.0),
+    }
+
+
+def _db_create_job(kind: str, label: str, meta: Optional[Dict[str, Any]]) -> str:
+    from src.db.models import IngestJobState
+
+    job_id = uuid.uuid4().hex[:12]
+    now = time.time()
+    db = _db_session()
+    try:
+        pending = (
+            db.query(IngestJobState)
+            .filter(IngestJobState.status.notin_(list(_TERMINAL)))
+            .count()
+        )
+        if pending >= _MAX_PENDING:
+            raise IngestQueueFullError(
+                "入库队列已满（%d/%d），请稍后再试" % (pending, _MAX_PENDING)
+            )
+        db.add(
+            IngestJobState(
+                job_id=job_id,
+                kind=kind,
+                label=label,
+                meta_json=json.dumps(meta or {}, ensure_ascii=False, default=str),
+                owner=_OWNER_ID,
+                status="queued",
+                progress=0.0,
+                stage="queued",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "job_id": job_id,
+            "kind": kind,
+            "label": label,
+            "meta": meta or {},
+            "owner": _OWNER_ID,
+            "status": "queued",
+            "progress": 0.0,
+            "stage": "queued",
+            "result": None,
+            "error": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+    return job_id
+
+
+def _db_get_job(job_id: str) -> Optional[Dict[str, Any]]:
+    from src.db.models import IngestJobState
+
+    db = _db_session()
+    try:
+        row = db.query(IngestJobState).filter(IngestJobState.job_id == job_id).first()
+        return _db_row_to_job(row) if row is not None else None
+    finally:
+        db.close()
+
+
+def _db_update(job_id: str, **fields: Any) -> None:
+    from src.db.models import IngestJobState
+
+    db = _db_session()
+    try:
+        row = db.query(IngestJobState).filter(IngestJobState.job_id == job_id).first()
+        if row is None:
+            return
+        for key, value in fields.items():
+            if key == "result":
+                row.result_json = json.dumps(value, ensure_ascii=False, default=str)
+            elif key == "meta":
+                row.meta_json = json.dumps(value, ensure_ascii=False, default=str)
+            elif hasattr(row, key):
+                setattr(row, key, value)
+        row.updated_at = time.time()
+        db.commit()
+    finally:
+        db.close()
+    with _JOBS_LOCK:
+        local = _JOBS.get(job_id)
+        if local is not None:
+            local.update(fields)
+            local["updated_at"] = time.time()
+
+
+def _db_claim_next(worker_id: str) -> Optional[Dict[str, Any]]:
+    from src.db.models import IngestJobState
+
+    db = _db_session()
+    try:
+        cutoff = time.time() - _STALE_SECONDS
+        db.query(IngestJobState).filter(
+            IngestJobState.status == "running",
+            IngestJobState.updated_at < cutoff,
+        ).update(
+            {
+                IngestJobState.status: "interrupted",
+                IngestJobState.stage: "interrupted",
+                IngestJobState.error: f"任务超过 {_STALE_SECONDS} 秒无进度更新，执行进程可能已退出",
+                IngestJobState.updated_at: time.time(),
+            },
+            synchronize_session=False,
+        )
+        db.commit()
+        query = (
+            db.query(IngestJobState)
+            .filter(IngestJobState.status == "queued")
+            .order_by(IngestJobState.created_at.asc())
+        )
+        try:
+            row = query.with_for_update(skip_locked=True).first()
+        except Exception:
+            row = query.first()
+        if row is None:
+            return None
+        updated = (
+            db.query(IngestJobState)
+            .filter(IngestJobState.job_id == row.job_id, IngestJobState.status == "queued")
+            .update(
+                {
+                    IngestJobState.status: "running",
+                    IngestJobState.stage: "claimed",
+                    IngestJobState.owner: str(worker_id),
+                    IngestJobState.progress: max(0.01, float(row.progress or 0.0)),
+                    IngestJobState.updated_at: time.time(),
+                },
+                synchronize_session=False,
+            )
+        )
+        db.commit()
+        if updated != 1:
+            return None
+        db.expire_all()
+        claimed = db.query(IngestJobState).filter(IngestJobState.job_id == row.job_id).first()
+        result = _db_row_to_job(claimed) if claimed is not None else None
+        if result:
+            with _JOBS_LOCK:
+                _JOBS[result["job_id"]] = dict(result)
+        return result
+    finally:
+        db.close()
+
+
+def _db_list_jobs(limit: int, status: Optional[str]) -> List[Dict[str, Any]]:
+    from src.db.models import IngestJobState
+
+    db = _db_session()
+    try:
+        query = db.query(IngestJobState)
+        if status:
+            query = query.filter(IngestJobState.status == status)
+        rows = (
+            query.order_by(IngestJobState.created_at.desc())
+            .limit(max(1, min(int(limit), 200)))
+            .all()
+        )
+        return [_db_row_to_job(row) for row in rows]
+    finally:
+        db.close()
+
+
 def execution_mode() -> str:
     """Return ``thread`` or ``worker`` for durable ingestion execution.
 
@@ -76,6 +275,23 @@ def _heartbeat_file() -> Path:
 
 def write_worker_heartbeat(worker_id: str) -> None:
     """Publish a lease for readiness checks of the isolated worker."""
+    if _database_backend():
+        from src.db.models import WorkerLease
+
+        db = _db_session()
+        try:
+            row = db.query(WorkerLease).filter(WorkerLease.worker_id == str(worker_id)).first()
+            if row is None:
+                row = WorkerLease(
+                    worker_id=str(worker_id), kind="ingest", heartbeat_at=time.time()
+                )
+                db.add(row)
+            else:
+                row.heartbeat_at = time.time()
+            db.commit()
+        finally:
+            db.close()
+        return
     path = _heartbeat_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"worker_id": worker_id, "updated_at": time.time()}
@@ -89,6 +305,29 @@ def worker_health(max_age_seconds: float = 30.0) -> Dict[str, Any]:
     mode = execution_mode()
     if mode != "worker":
         return {"status": "not_required", "mode": mode}
+    if _database_backend():
+        from sqlalchemy import func
+
+        from src.db.models import WorkerLease
+
+        db = _db_session()
+        try:
+            latest = (
+                db.query(func.max(WorkerLease.heartbeat_at))
+                .filter(WorkerLease.kind == "ingest")
+                .scalar()
+            )
+            if latest is None:
+                return {"status": "missing", "mode": mode, "state_backend": "database"}
+            age = max(0.0, time.time() - float(latest))
+            return {
+                "status": "healthy" if age <= max(1.0, float(max_age_seconds)) else "stale",
+                "mode": mode,
+                "state_backend": "database",
+                "age_seconds": round(age, 1),
+            }
+        finally:
+            db.close()
     path = _heartbeat_file()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -223,6 +462,8 @@ def _get_executor() -> ThreadPoolExecutor:
 
 
 def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> str:
+    if _database_backend():
+        return _db_create_job(kind, label, meta)
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
     with _state_lock():
@@ -269,6 +510,8 @@ def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> 
 
 
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
+    if _database_backend():
+        return _db_get_job(job_id)
     state = _read_state()
     job = state.get(job_id)
     if job is not None:
@@ -280,6 +523,9 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
 
 def update_job(job_id: str, **fields: Any) -> bool:
     """Update a durable job; exported for the isolated worker process."""
+    if _database_backend():
+        _db_update(job_id, **fields)
+        return _db_get_job(job_id) is not None
     _update(job_id, **fields)
     return get_job(job_id) is not None
 
@@ -290,6 +536,8 @@ def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
     The file lock spans read, status transition and atomic replace, so two
     independently started worker processes cannot execute the same job.
     """
+    if _database_backend():
+        return _db_claim_next(worker_id)
     now = time.time()
     with _state_lock():
         state = _read_state_unlocked()
@@ -323,6 +571,8 @@ def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
 
 def list_jobs(limit: int = 50, status: Optional[str] = None) -> List[Dict[str, Any]]:
     """返回所有 worker 的最近任务快照，时间倒序。"""
+    if _database_backend():
+        return _db_list_jobs(limit, status)
     capped = max(1, min(int(limit), 200))
     state = _read_state()
     jobs = [
@@ -343,6 +593,9 @@ def list_jobs(limit: int = 50, status: Optional[str] = None) -> List[Dict[str, A
 
 
 def _update(job_id: str, **fields: Any) -> None:
+    if _database_backend():
+        _db_update(job_id, **fields)
+        return
     now = time.time()
     with _state_lock():
         state = _read_state_unlocked()
@@ -446,6 +699,35 @@ def shutdown(wait: bool = False) -> None:
         if not fut.done():
             fut.cancel()
 
+    if _database_backend():
+        from src.db.models import IngestJobState
+
+        db = _db_session()
+        try:
+            rows = (
+                db.query(IngestJobState)
+                .filter(
+                    IngestJobState.owner == _OWNER_ID,
+                    IngestJobState.status.notin_(list(_TERMINAL)),
+                )
+                .all()
+            )
+            now = time.time()
+            for row in rows:
+                row.status = "interrupted"
+                row.stage = "interrupted"
+                row.error = "服务关闭，任务中断；请重新提交"
+                row.updated_at = now
+            db.commit()
+        finally:
+            db.close()
+        if executor is not None:
+            try:
+                executor.shutdown(wait=wait, cancel_futures=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("入库线程池关闭失败: %s", exc)
+        return
+
     try:
         with _state_lock():
             state = _read_state_unlocked()
@@ -476,6 +758,30 @@ def shutdown(wait: bool = False) -> None:
 
 
 def stats() -> Dict[str, Any]:
+    if _database_backend():
+        from sqlalchemy import func
+
+        from src.db.models import IngestJobState
+
+        db = _db_session()
+        try:
+            statuses = {
+                str(status): int(count)
+                for status, count in db.query(
+                    IngestJobState.status, func.count(IngestJobState.job_id)
+                ).group_by(IngestJobState.status)
+            }
+            total = sum(statuses.values())
+            pending = sum(count for status, count in statuses.items() if status not in _TERMINAL)
+        finally:
+            db.close()
+        try:
+            from src.monitoring.metrics import metrics_collector
+
+            metrics_collector.update_ingest_queue(statuses)
+        except Exception:
+            pass
+        return {"total": total, "pending": pending, "by_status": statuses, "backend": "database"}
     state = _read_state()
     statuses: Dict[str, int] = {}
     for job in state.values():
@@ -497,6 +803,8 @@ def stats() -> Dict[str, Any]:
 
 def _recover() -> None:
     """启动时读取共享任务表；只中断超过租约时限的遗留任务。"""
+    if _database_backend():
+        return
     try:
         state = _read_state()
         with _JOBS_LOCK:

@@ -41,6 +41,15 @@
       "class": "local-template",
       "ci_role": "schema validation",
       "representativeness": "用于建立客户自有金标集的字段模板"
+    },
+    {
+      "name": "decision_benchmark",
+      "path": "decision_benchmark_v1.jsonl",
+      "minimum_samples": 12,
+      "kind": "decision",
+      "class": "decision-operations",
+      "ci_role": "schema validation and outcome metric calibration",
+      "representativeness": "企业常见决策场景模板；客户应替换为自身制度和真实结果"
     }
   ]
 }

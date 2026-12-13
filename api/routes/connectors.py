@@ -1,7 +1,6 @@
 """Incremental source connector management and sync routes."""
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
@@ -29,6 +28,7 @@ from src.kb_service import KBError, get_accessible_kb
 from src.middleware.identity import get_current_user
 from src.middleware.audit import AuditAction, get_audit_logger
 from src.team_auth import require_editor
+from src.utils import utcnow
 
 
 router = APIRouter()
@@ -232,7 +232,7 @@ async def receive_connector_webhook(
         .update(
             {
                 SourceConnector.sync_status: "syncing",
-                SourceConnector.webhook_last_received_at: datetime.utcnow(),
+                SourceConnector.webhook_last_received_at: utcnow(),
                 SourceConnector.webhook_received_count: SourceConnector.webhook_received_count + 1,
             },
             synchronize_session=False,

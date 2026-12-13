@@ -51,6 +51,7 @@ class ChatApp {
         this.currentVersions = [];
         this.governanceReminders = [];
         this.governanceDetail = null;
+        this.decisionData = null;
         this.el = {};
         this.capabilities = null;
         this.aclTemplates = [];
@@ -106,6 +107,7 @@ class ChatApp {
             "auth-bootstrap-form", "auth-bootstrap-name", "auth-bootstrap-email",
             "auth-bootstrap-password", "auth-bootstrap-token", "auth-bootstrap-token-row",
             "auth-bootstrap-result", "feedback-modal", "feedback-form", "feedback-type",
+            "auth-oidc-login",
             "feedback-correction", "feedback-citation", "feedback-missing", "feedback-result",
             "feedback-submit", "admin-modal", "admin-tabs", "admin-content", "admin-open",
             "team-logout", "account-summary",
@@ -113,6 +115,7 @@ class ChatApp {
             "connector-id", "connector-name", "connector-kind", "connector-kb",
             "connector-config", "connector-enabled", "connector-form-result",
             "connector-reset", "connector-save",
+            "decision-btn", "decisions-modal", "decisions-content",
         ];
         ids.forEach((id) => { this.el[id] = document.getElementById(id); });
     }
@@ -170,6 +173,7 @@ class ChatApp {
         });
         this.el["admin-open"]?.addEventListener("click", () => this.openAdmin());
         this.el["connectors-open"]?.addEventListener("click", () => this.openConnectors());
+        this.el["decision-btn"]?.addEventListener("click", () => this.openDecisions());
         this.el["connector-kind"]?.addEventListener("change", () => this.fillConnectorTemplate());
         this.el["connector-reset"]?.addEventListener("click", () => this.resetConnectorForm());
         this.el["connector-form"]?.addEventListener("submit", (event) => {
@@ -355,6 +359,11 @@ class ChatApp {
         this.el["auth-login-form"].hidden = bootstrap;
         this.el["auth-bootstrap-form"].hidden = !bootstrap;
         this.el["auth-bootstrap-token-row"].hidden = !this.authStatus.bootstrap_token_required;
+        this.api("/auth/oidc/capabilities").then((data) => {
+            if (this.el["auth-oidc-login"]) this.el["auth-oidc-login"].hidden = !data.enabled;
+        }).catch(() => {
+            if (this.el["auth-oidc-login"]) this.el["auth-oidc-login"].hidden = true;
+        });
         requestAnimationFrame(() => {
             (bootstrap ? this.el["auth-bootstrap-name"] : this.el["auth-login"]).focus();
         });
@@ -2434,6 +2443,188 @@ class ChatApp {
             }
         }));
         return results.flat();
+    }
+
+    async openDecisions() {
+        this.openModalElement(this.el["decisions-modal"]);
+        await this.loadDecisions();
+    }
+
+    async loadDecisions() {
+        const content = this.el["decisions-content"];
+        if (!content) return;
+        content.innerHTML = '<div class="admin-empty">正在加载决策工作台</div>';
+        try {
+            const [list, summary, metrics, adapters, agents] = await Promise.all([
+                this.api("/decision-cases?limit=100"),
+                this.api("/decision-cases/summary"),
+                this.api("/decision-cases/metrics"),
+                this.api("/decision-cases/execution/adapters").catch(() => ({ adapters: [] })),
+                this.api("/agents").catch(() => ({ agents: [] })),
+            ]);
+            this.decisionData = {
+                items: list.items || [], summary, metrics, adapters: adapters.adapters || [],
+                agents: agents.agents || [],
+            };
+            this.renderDecisions();
+        } catch (error) {
+            content.innerHTML = `<div class="admin-empty">加载失败：${this.esc(error.message)}</div>`;
+        }
+    }
+
+    renderDecisions() {
+        const content = this.el["decisions-content"];
+        const data = this.decisionData || {};
+        const summary = data.summary || {};
+        const metrics = data.metrics || {};
+        const kbOptions = (this.knowledgeBases || []).map((kb) => `<option value="${this.esc(kb.id)}">${this.esc(kb.name)}</option>`).join("");
+        const agentOptions = (data.agents || []).map((agent) => `<option value="${this.esc(agent.id)}">${this.esc(agent.name)} · ${this.esc(agent.role_code || "general")}</option>`).join("");
+        const adapterOptions = (data.adapters || []).map((name) => `<option value="${this.esc(name)}">${this.esc(name)}</option>`).join("");
+        const cards = (data.items || []).map((item) => this.renderDecisionCase(item, adapterOptions)).join("");
+        content.innerHTML = `
+            <section class="admin-section">
+                ${this.adminHeading("智能组织指标", "从建议采纳到业务结果的完整运营口径")}
+                <div class="metric-grid">
+                    ${this.adminMetric("案例", summary.total ?? 0)}
+                    ${this.adminMetric("待复核", summary.pending_review ?? 0)}
+                    ${this.adminMetric("SLA 超期", summary.overdue ?? 0)}
+                    ${this.adminMetric("结果成功率", metrics.outcome_success_rate == null ? "—" : `${Math.round(metrics.outcome_success_rate * 100)}%`)}
+                    ${this.adminMetric("人工改写率", metrics.human_rewrite_rate == null ? "—" : `${Math.round(metrics.human_rewrite_rate * 100)}%`)}
+                    ${this.adminMetric("决策时延", metrics.median_decision_latency_minutes == null ? "—" : `${metrics.median_decision_latency_minutes} 分`)}
+                </div>
+            </section>
+            <section class="admin-section">
+                ${this.adminHeading("从业务事件创建", "自动检索知识库、生成证据和建议，并进入审批链")}
+                <form id="decision-intake-form" class="stack-form">
+                    <label class="form-label" for="decision-event-summary">业务事件</label>
+                    <textarea id="decision-event-summary" class="form-control" rows="3" required></textarea>
+                    <label class="form-label" for="decision-question">需要决策的问题</label>
+                    <textarea id="decision-question" class="form-control" rows="2" required></textarea>
+                    <div class="form-grid">
+                        <label>决策类型<input id="decision-type" class="form-control" value="business_event"></label>
+                        <label>金额<input id="decision-amount" class="form-control" type="number" min="0" step="0.01"></label>
+                        <label>执行方式<select id="decision-action-mode" class="form-control"><option value="assisted">辅助人工</option><option value="manual">人工</option><option value="auto">自动执行</option><option value="blocked">阻断</option></select></label>
+                        <label>知识库<select id="decision-kb" class="form-control"><option value="">不绑定</option>${kbOptions}</select></label>
+                        <label>数字员工<select id="decision-agent" class="form-control"><option value="">不绑定</option>${agentOptions}</select></label>
+                        <label>可见范围<select id="decision-visibility" class="form-control"><option value="knowledge_base">知识库成员</option><option value="private">私有</option><option value="department">部门</option><option value="organization">全组织</option></select></label>
+                    </div>
+                    <label class="check-row"><input id="decision-collaborate" type="checkbox"> 启用最多 3 个数字员工的协作与冲突检查</label>
+                    <div id="decision-form-result" class="settings-result" aria-live="polite"></div>
+                    <button class="btn btn-primary" type="submit">检索并创建案例</button>
+                </form>
+            </section>
+            <section class="admin-section">
+                ${this.adminHeading("案例队列", "审批、执行、结果和事件历史")}
+                <div class="decision-list">${cards || '<div class="admin-empty">还没有决策案例</div>'}</div>
+            </section>`;
+
+        content.querySelector("#decision-intake-form")?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            this.createDecisionFromEvent();
+        });
+        content.querySelectorAll("[data-decision-review]").forEach((button) => {
+            button.addEventListener("click", () => this.reviewDecision(button.dataset.decisionReview, button.dataset.action));
+        });
+        content.querySelectorAll("[data-decision-execute]").forEach((button) => {
+            button.addEventListener("click", () => this.executeDecision(button.dataset.decisionExecute));
+        });
+        content.querySelectorAll("form[data-decision-outcome]").forEach((form) => {
+            form.addEventListener("submit", (event) => {
+                event.preventDefault();
+                this.recordDecisionOutcome(form.dataset.decisionOutcome, form);
+            });
+        });
+    }
+
+    renderDecisionCase(item, adapterOptions) {
+        const evidence = (item.evidence || []).slice(0, 4).map((row) => `<li>${this.esc(row.source || row.citation || "来源")}：${this.esc((row.quote || row.snippet || "").slice(0, 260))}</li>`).join("");
+        const canReview = ["pending_review", "changes_requested"].includes(item.status);
+        const canExecute = item.status === "approved" && ["auto", "manual"].includes(item.action_mode);
+        const canOutcome = ["approved", "executing", "failed"].includes(item.status);
+        return `<details class="admin-row decision-case">
+            <summary><strong>${this.esc(item.title)}</strong><span class="status-chip ${this.esc(item.status)}">${this.esc(item.status)}</span><span>${this.esc(item.risk_level)}</span><span>${this.esc(item.sla_due_at || "无 SLA")}</span></summary>
+            <div class="admin-row-meta">${this.esc(item.question)}</div>
+            <p><strong>建议：</strong>${this.esc(item.recommendation || "—")}</p>
+            ${evidence ? `<ul>${evidence}</ul>` : '<p class="admin-row-meta">未检索到可引用证据</p>'}
+            ${canReview ? `<div class="settings-action-row"><button class="btn btn-primary btn-sm" type="button" data-decision-review="${this.esc(item.id)}" data-action="approve">批准</button><button class="btn btn-secondary btn-sm" type="button" data-decision-review="${this.esc(item.id)}" data-action="request_changes">要求补充</button><button class="btn btn-ghost btn-sm" type="button" data-decision-review="${this.esc(item.id)}" data-action="reject">拒绝</button></div>` : ""}
+            ${canExecute && adapterOptions ? `<div class="settings-action-row"><select id="decision-adapter-${this.esc(item.id)}" class="form-control">${adapterOptions}</select><button class="btn btn-primary btn-sm" type="button" data-decision-execute="${this.esc(item.id)}">执行业务动作</button></div>` : ""}
+            ${canOutcome ? `<form class="stack-form" data-decision-outcome="${this.esc(item.id)}"><div class="form-grid"><label>结果<select name="status" class="form-control"><option value="succeeded">成功</option><option value="failed">失败</option><option value="inconclusive">无结论</option><option value="reverted">已回滚</option></select></label><label>返工次数<input class="form-control" name="rework" type="number" min="0" value="0"></label></div><label>结果说明<textarea class="form-control" name="summary" rows="2" required></textarea></label><button class="btn btn-secondary btn-sm" type="submit">记录结果并生成复盘</button></form>` : ""}
+        </details>`;
+    }
+
+    async createDecisionFromEvent() {
+        const result = this.el["decisions-content"]?.querySelector("#decision-form-result");
+        const agentId = document.getElementById("decision-agent")?.value || null;
+        const collaborate = Boolean(document.getElementById("decision-collaborate")?.checked && agentId);
+        const payload = {
+            source_event_id: `web-${crypto.randomUUID?.() || Date.now()}`,
+            title: document.getElementById("decision-event-summary")?.value.slice(0, 200),
+            decision_type: document.getElementById("decision-type")?.value || "business_event",
+            question: document.getElementById("decision-question")?.value || "",
+            event_summary: document.getElementById("decision-event-summary")?.value || "",
+            amount: Number(document.getElementById("decision-amount")?.value || 0) || null,
+            action_mode: document.getElementById("decision-action-mode")?.value || "assisted",
+            kb_id: document.getElementById("decision-kb")?.value || null,
+            agent_id: agentId,
+            visibility: document.getElementById("decision-visibility")?.value || "private",
+            collaboration_agent_ids: collaborate ? [agentId] : [],
+            source_channel: "web_event",
+        };
+        if (!payload.question.trim()) {
+            if (result) result.textContent = "决策问题不能为空";
+            return;
+        }
+        if (result) result.textContent = "正在检索知识并生成决策草案";
+        try {
+            await this.api("/decision-cases/intake", { method: "POST", body: payload });
+            await this.loadDecisions();
+            this.showAlert("决策案例已创建", "success");
+        } catch (error) {
+            if (result) result.textContent = error.message;
+        }
+    }
+
+    async reviewDecision(caseId, action) {
+        const note = window.prompt("审批意见（可留空）", "") || "";
+        try {
+            await this.api(`/decision-cases/${encodeURIComponent(caseId)}/review`, {
+                method: "POST", body: { action, note },
+            });
+            await this.loadDecisions();
+            this.showAlert("审批已记录", "success");
+        } catch (error) {
+            this.showAlert(error.message, "error");
+        }
+    }
+
+    async executeDecision(caseId) {
+        const adapter = document.getElementById(`decision-adapter-${caseId}`)?.value || null;
+        try {
+            await this.api(`/decision-cases/${encodeURIComponent(caseId)}/execute`, {
+                method: "POST", body: { adapter, async_execute: false },
+            });
+            await this.loadDecisions();
+            this.showAlert("业务执行已记录", "success");
+        } catch (error) {
+            this.showAlert(error.message, "error");
+        }
+    }
+
+    async recordDecisionOutcome(caseId, form) {
+        try {
+            await this.api(`/decision-cases/${encodeURIComponent(caseId)}/outcome`, {
+                method: "POST",
+                body: {
+                    outcome_status: form.elements.status.value,
+                    summary: form.elements.summary.value,
+                    metrics: { rework_count: Number(form.elements.rework.value || 0) },
+                },
+            });
+            await this.loadDecisions();
+            this.showAlert("结果与组织学习样本已保存", "success");
+        } catch (error) {
+            this.showAlert(error.message, "error");
+        }
     }
 
     async openAdmin() {

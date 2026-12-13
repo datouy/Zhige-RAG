@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from src.db.models import DocumentRecord, DocumentVersion
 from src.text_splitter import Chunk
-from src.utils import get_logger
+from src.utils import get_logger, utcnow
 
 logger = get_logger("version_service")
 
@@ -268,7 +268,7 @@ def create_version_snapshot(
         summary_json=json.dumps(diff["summary"], ensure_ascii=False),
         chunks_json=serialize_chunks(chunk_list),
         sidecar_json=json.dumps(sidecar or {}, ensure_ascii=False, default=_json_default),
-        published_at=datetime.utcnow() if status == "published" else None,
+        published_at=utcnow() if status == "published" else None,
     )
     db.add(version)
     db.flush()

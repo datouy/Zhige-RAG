@@ -18,7 +18,6 @@ import asyncio
 import hashlib
 import time
 import uuid
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -70,7 +69,7 @@ from src.monitoring.metrics import metrics_collector
 from src.rag_pipeline import RAGPipeline
 from src.rate_limit import limiter
 from src.team_auth import require_editor
-from src.utils import SUPPORTED_EXTENSIONS, ensure_dir, get_logger, resolve_path
+from src.utils import SUPPORTED_EXTENSIONS, ensure_dir, get_logger, resolve_path, utcnow
 
 logger = get_logger("api.routes.chat")
 
@@ -439,7 +438,7 @@ def _register_documents(
             "content_hash": content_hash,
             "updated_at_source": _parse_datetime_safe(metadata.get("updated_at")),
             "index_status": "indexed",
-            "last_indexed_at": datetime.utcnow(),
+            "last_indexed_at": utcnow(),
             "last_index_error": None,
         }
         governance_values: Dict[str, Any] = {}

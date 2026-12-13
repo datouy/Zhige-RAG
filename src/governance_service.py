@@ -7,7 +7,7 @@ from typing import Any, Dict, Iterable, List, Optional
 from sqlalchemy.orm import Session
 
 from src.db.models import DocumentRecord, GovernanceReminder, User
-from src.utils import get_logger
+from src.utils import get_logger, utcnow
 
 logger = get_logger("governance_service")
 
@@ -76,7 +76,7 @@ def sync_reminders(
     are upserted. Acknowledged reminders stay acknowledged until the underlying
     due date changes, avoiding a notification loop on every page refresh.
     """
-    now = now or datetime.utcnow()
+    now = now or utcnow()
     active: List[GovernanceReminder] = []
     for record in records:
         desired = _desired_reminders(record, now=now, warning_days=warning_days)
@@ -163,7 +163,7 @@ def available_responsible_users(db: Session, record: DocumentRecord) -> List[Dic
 
 
 def governance_summary(reminders: Iterable[GovernanceReminder], now: Optional[datetime] = None) -> Dict[str, Any]:
-    now = now or datetime.utcnow()
+    now = now or utcnow()
     rows = list(reminders)
     counts = {kind: 0 for kind in REMINDER_LABELS}
     overdue = 0
@@ -191,7 +191,7 @@ def sync_governance_once(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, int]
     from src.factories import TenantAwareFactory
 
     cfg = cfg or {}
-    now = datetime.utcnow()
+    now = utcnow()
     warning_days = int((cfg.get("governance") or {}).get("expiry_warning_days", 30) or 30)
     db = SessionLocal()
     expired = 0

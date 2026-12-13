@@ -289,11 +289,12 @@ def test_web_loader_rejects_private_and_non_http_and_extracts_main_text():
 def test_eval_manifest_has_unique_cases_and_holdout_coverage():
     report = audit_manifest()
     suites = {item["name"]: item for item in report["suites"]}
-    assert report["unique_sample_ids"] == 280
+    assert report["unique_sample_ids"] == 292
     assert suites["local_readiness"]["samples"] == 42
     assert suites["local_holdout"]["samples"] == 16
     assert suites["public_enterprise_development"]["samples"] == 150
     assert suites["public_enterprise_holdout"]["samples"] == 50
+    assert suites["decision_benchmark"]["samples"] == 12
 
 
 def test_restore_restart_is_opt_in(monkeypatch):

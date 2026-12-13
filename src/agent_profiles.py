@@ -38,6 +38,12 @@ def agent_allowed_tools(agent: SavedAgent) -> List[str]:
 
 
 def saved_agent_dict(agent: SavedAgent) -> Dict[str, Any]:
+    def load(raw: Optional[str], default: Any) -> Any:
+        try:
+            return json.loads(raw or "")
+        except (TypeError, ValueError):
+            return default
+
     return {
         "id": agent.id,
         "name": agent.name,
@@ -45,6 +51,14 @@ def saved_agent_dict(agent: SavedAgent) -> Dict[str, Any]:
         "instructions": agent.instructions or "",
         "allowed_tools": agent_allowed_tools(agent),
         "max_steps": int(agent.max_steps or 5),
+        "role_code": agent.role_code,
+        "department": agent.department or "",
+        "scope": load(agent.scope_json, {}),
+        "sla": load(agent.sla_json, {}),
+        "cost_budget": load(agent.cost_budget_json, {}),
+        "shift": load(agent.shift_json, {}),
+        "escalation": load(agent.escalation_json, []),
+        "status": agent.status or "active",
         "created_at": agent.created_at.isoformat() if agent.created_at else None,
         "updated_at": agent.updated_at.isoformat() if agent.updated_at else None,
     }
@@ -80,8 +94,23 @@ def saved_agent_runtime(db: Session, user_id: str, agent_id: str) -> Dict[str, A
         "instructions": agent.instructions or "",
         "allowed_tools": agent_allowed_tools(agent),
         "max_steps": int(agent.max_steps or 5),
+        "role_code": agent.role_code,
+        "department": agent.department or user.department,
+        "scope": _json_load(agent.scope_json, {}),
+        "sla": _json_load(agent.sla_json, {}),
+        "cost_budget": _json_load(agent.cost_budget_json, {}),
+        "shift": _json_load(agent.shift_json, {}),
+        "escalation": _json_load(agent.escalation_json, []),
+        "status": agent.status or "active",
         "updated_at": agent.updated_at.isoformat() if agent.updated_at else "",
     }
+
+
+def _json_load(raw: Optional[str], default: Any) -> Any:
+    try:
+        return json.loads(raw or "")
+    except (TypeError, ValueError):
+        return default
 
 
 __all__ = [

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import create_engine
@@ -16,6 +16,7 @@ from src.decision_cases import (
     review_decision_case,
     visible_decision_cases,
 )
+from src.utils import utcnow
 
 
 @pytest.fixture()
@@ -43,7 +44,7 @@ def _user(user_id: str, role: str = "editor", admin: bool = False) -> User:
 def test_decision_case_forces_high_risk_review_and_serializes_evidence(db_session):
     db_session.add(_user("owner"))
     db_session.commit()
-    due_at = datetime.utcnow() - timedelta(hours=1)
+    due_at = utcnow() - timedelta(hours=1)
 
     row = create_decision_case(
         db_session,

@@ -10,14 +10,14 @@ import hashlib
 import hmac
 import os
 import secrets
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Iterable, Optional
 
 from fastapi import Depends, HTTPException, Request, WebSocket
 from sqlalchemy.orm import Session
 
 from src.db.models import AuthSession, User
-from src.utils import get_logger
+from src.utils import get_logger, utcnow
 
 logger = get_logger("team_auth")
 
@@ -98,7 +98,7 @@ def create_auth_session(
         user_id=user.id,
         token_hash=_token_hash(raw),
         user_agent=(user_agent or "")[:255] or None,
-        expires_at=datetime.utcnow() + timedelta(days=SESSION_DAYS),
+        expires_at=utcnow() + timedelta(days=SESSION_DAYS),
     )
     db.add(row)
     db.commit()
@@ -109,7 +109,7 @@ def create_auth_session(
 def revoke_session(db: Session, raw_token: Optional[str]) -> int:
     if not raw_token:
         return 0
-    now = datetime.utcnow()
+    now = utcnow()
     count = (
         db.query(AuthSession)
         .filter(AuthSession.token_hash == _token_hash(raw_token), AuthSession.revoked_at.is_(None))
@@ -121,7 +121,7 @@ def revoke_session(db: Session, raw_token: Optional[str]) -> int:
 
 def revoke_user_sessions(db: Session, user_id: str) -> int:
     """吊销一个用户的全部活动会话，用于停用账号或更换口令。"""
-    now = datetime.utcnow()
+    now = utcnow()
     count = (
         db.query(AuthSession)
         .filter(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
@@ -134,7 +134,7 @@ def revoke_user_sessions(db: Session, user_id: str) -> int:
 def user_from_token(db: Session, raw_token: Optional[str]) -> Optional[User]:
     if not raw_token:
         return None
-    now = datetime.utcnow()
+    now = utcnow()
     session = (
         db.query(AuthSession)
         .filter(
@@ -187,7 +187,7 @@ def account_locked(user: User) -> bool:
         return False
     if locked_until.tzinfo is not None:
         locked_until = locked_until.replace(tzinfo=None)
-    return datetime.utcnow() < locked_until
+    return utcnow() < locked_until
 
 
 def record_login_failure(db: Session, user: User) -> None:
@@ -195,7 +195,7 @@ def record_login_failure(db: Session, user: User) -> None:
     attempts = (getattr(user, "failed_login_attempts", 0) or 0) + 1
     user.failed_login_attempts = attempts
     if attempts >= LOGIN_MAX_ATTEMPTS:
-        user.locked_until = datetime.utcnow() + timedelta(minutes=LOGIN_LOCKOUT_MINUTES)
+        user.locked_until = utcnow() + timedelta(minutes=LOGIN_LOCKOUT_MINUTES)
         user.failed_login_attempts = 0
         logger.warning(
             "账号 %s 连续登录失败 %d 次，已锁定 %d 分钟",
@@ -260,6 +260,7 @@ def role_dependency(minimum: str):
 
 
 require_editor = role_dependency("editor")
+require_viewer = role_dependency("viewer")
 require_admin_user = role_dependency("admin")
 
 

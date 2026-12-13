@@ -1,0 +1,531 @@
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from src.agent_runs import (
+    AgentPolicyError,
+    agent_run_metrics,
+    enforce_agent_budget,
+    finish_agent_run,
+    start_agent_run,
+)
+from src.agent_orchestration import collaborate_on_decision
+from src.db.models import (
+    Base,
+    CostLedger,
+    DecisionEvent,
+    DecisionShare,
+    KnowledgeBase,
+    KnowledgeBaseMember,
+    OrganizationLearning,
+    SavedAgent,
+    User,
+    WorkflowTask,
+)
+from src.decision_auto import create_decision_from_event
+from src.decision_cases import (
+    DecisionCaseError,
+    create_decision_case,
+    decision_case_events,
+    resubmit_decision_case,
+    review_decision_case,
+    update_decision_case,
+    visible_decision_cases,
+)
+from src.decision_execution import compensate_decision_case, execute_decision_case
+from src.decision_sla import scan_decision_slas_once
+from src.organization_memory import capture_decision_learning
+from src.utils import utcnow
+from src.workflow_engine import enqueue_task, process_due_tasks, register_handler
+
+
+@pytest.fixture()
+def db_session():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def _user(user_id: str, *, role: str = "editor", department: str = "") -> User:
+    return User(
+        id=user_id,
+        username=user_id,
+        email=f"{user_id}@example.com",
+        role=role,
+        department=department,
+        is_admin=role == "admin",
+        is_active=True,
+    )
+
+
+def test_multi_level_approval_sod_request_changes_and_event_ledger(db_session, monkeypatch):
+    monkeypatch.setenv("ZHIGE_AUTH_MODE", "team")
+    owner = _user("owner", department="ops")
+    reviewer = _user("reviewer", department="risk")
+    admin = _user("admin", role="admin", department="risk")
+    db_session.add_all([owner, reviewer, admin])
+    db_session.commit()
+    row = create_decision_case(
+        db_session,
+        created_by=owner.id,
+        title="生产迁移窗口",
+        decision_type="production_change",
+        question="是否在高峰期前执行数据库迁移？",
+        risk_level="high",
+        action_mode="blocked",
+        amount=120000,
+        approval_chain=[
+            {"required_role": "editor", "label": "业务复核"},
+            {"required_role": "admin", "label": "管理员终审"},
+        ],
+    )
+    assert row.status == "pending_review"
+    chain = json.loads(row.approval_chain_json)
+    assert len(chain) >= 2
+    assert chain[-1]["required_role"] == "admin"
+
+    with pytest.raises(DecisionCaseError, match="职责分离"):
+        review_decision_case(
+            db_session, row=row, reviewer=owner, action="approve"
+        )
+    row = review_decision_case(
+        db_session,
+        row=row,
+        reviewer=reviewer,
+        action="request_changes",
+        note="缺少回滚预案",
+    )
+    assert row.status == "changes_requested"
+    row = update_decision_case(
+        db_session,
+        row=row,
+        actor=owner,
+        changes={"evidence": [{"source": "变更制度", "quote": "必须有回滚预案"}]},
+        note="补充回滚预案",
+    )
+    row = resubmit_decision_case(db_session, row=row, actor=owner, note="已补充")
+    row = review_decision_case(
+        db_session, row=row, reviewer=reviewer, action="approve", note="风险复核通过"
+    )
+    assert row.status == "pending_review"
+    row = review_decision_case(
+        db_session, row=row, reviewer=admin, action="approve", note="管理员终审通过"
+    )
+    assert row.status == "approved"
+
+    events = decision_case_events(db_session, row.id)
+    assert [item["sequence"] for item in events] == list(range(1, len(events) + 1))
+    assert any(item["event_type"] == "approval.request_changes" for item in events)
+    assert any(item["event_type"] == "case.resubmitted" for item in events)
+    assert any(item["event_type"] == "approval.approve" for item in events)
+
+
+def test_visibility_by_kb_department_and_explicit_share(db_session, monkeypatch):
+    monkeypatch.setenv("ZHIGE_AUTH_MODE", "team")
+    owner = _user("owner", department="sales")
+    kb_viewer = _user("kbviewer", role="viewer", department="legal")
+    teammate = _user("teammate", role="viewer", department="sales")
+    outsider = _user("outsider", role="viewer", department="support")
+    db_session.add_all([owner, kb_viewer, teammate, outsider])
+    kb = KnowledgeBase(
+        user_id=owner.id,
+        name="合同库",
+        collection_name="contracts",
+        is_default=False,
+    )
+    db_session.add(kb)
+    db_session.flush()
+    db_session.add(
+        KnowledgeBaseMember(kb_id=kb.id, user_id=kb_viewer.id, role="viewer")
+    )
+    db_session.commit()
+
+    kb_case = create_decision_case(
+        db_session,
+        created_by=owner.id,
+        title="合同例外",
+        decision_type="contract_exception",
+        question="是否接受例外条款？",
+        kb_id=kb.id,
+        visibility="knowledge_base",
+        department="sales",
+    )
+    dept_case = create_decision_case(
+        db_session,
+        created_by=owner.id,
+        title="部门折扣",
+        decision_type="discount",
+        question="是否批准部门折扣？",
+        visibility="department",
+        department="sales",
+    )
+    shared_case = create_decision_case(
+        db_session,
+        created_by=owner.id,
+        title="共享案例",
+        decision_type="exception",
+        question="是否共享？",
+        visibility="private",
+        department="sales",
+    )
+    db_session.add(
+        DecisionShare(
+            case_id=shared_case.id,
+            subject_type="user",
+            subject_id=outsider.id,
+            access="viewer",
+            created_by=owner.id,
+        )
+    )
+    db_session.commit()
+
+    assert {row.id for row in visible_decision_cases(db_session, kb_viewer).all()} == {kb_case.id}
+    assert {row.id for row in visible_decision_cases(db_session, teammate).all()} == {
+        dept_case.id
+    }
+    assert {row.id for row in visible_decision_cases(db_session, outsider).all()} == {
+        shared_case.id
+    }
+
+
+def test_rag_intake_creates_grounded_case(db_session):
+    user = _user("owner", department="procurement")
+    db_session.add(user)
+    db_session.commit()
+
+    class Pipeline:
+        def answer(self, *args, **kwargs):
+            return SimpleNamespace(
+                answer="建议补充担保条款后批准，并执行管理员审批。",
+                sources=[
+                    {
+                        "source": "采购制度.md",
+                        "cite": "采购制度.md#第3条",
+                        "snippet": "预付款原则上不超过30%。",
+                        "score": 0.91,
+                    }
+                ],
+            )
+
+    row = create_decision_from_event(
+        db_session,
+        user=user,
+        pipeline=Pipeline(),
+        body={
+            "source_event_id": "evt-001",
+            "title": "供应商预付款例外",
+            "decision_type": "contract_exception",
+            "question": "是否把预付款从30%提高到50%？",
+            "event_summary": "供应商要求提高预付款",
+            "amount": 120000,
+            "action_mode": "assisted",
+            "source_channel": "test",
+        },
+    )
+    assert row.auto_generated is True
+    assert row.risk_level == "high"
+    assert "采购制度" in row.evidence_json
+    assert "担保" in row.recommendation
+    assert db_session.query(DecisionEvent).filter_by(case_id=row.id).count() == 1
+
+    duplicate = create_decision_from_event(
+        db_session,
+        user=user,
+        pipeline=Pipeline(),
+        body={
+            "source_event_id": "evt-001",
+            "title": "重复事件",
+            "decision_type": "other",
+            "question": "重复？",
+        },
+    )
+    assert duplicate.id == row.id
+
+
+def test_multi_agent_collaboration_records_delegations_and_conflicts(db_session):
+    user = _user("owner", department="sales")
+    risk_agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-1",
+        name="风险员工",
+        role_code="risk-reviewer",
+        instructions="检查风险和交付约束",
+        max_steps=5,
+        department="risk",
+    )
+    ops_agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-1",
+        name="运营员工",
+        role_code="operations",
+        instructions="检查产能和执行路径",
+        max_steps=5,
+        department="ops",
+    )
+    db_session.add_all([user, risk_agent, ops_agent])
+    db_session.commit()
+
+    class Pipeline:
+        def answer(self, *args, **kwargs):
+            return SimpleNamespace(
+                answer="风险过高，建议拒绝自动承诺，必须转人工确认产能。",
+                sources=[{"source": "产能制度.md", "snippet": "交付前必须确认产能。"}],
+            )
+
+    result = collaborate_on_decision(
+        db_session,
+        user=user,
+        question="是否向客户承诺两周交付？",
+        event_summary="销售要求确认交付日期",
+        decision_type="delivery_commitment",
+        explicit_agent_ids=[risk_agent.id, ops_agent.id],
+        pipeline=Pipeline(),
+    )
+    assert len(result.delegations) == 2
+    assert all(item.status == "succeeded" for item in result.delegations)
+    assert result.conflicts
+    assert result.draft.risk_level == "high"
+    assert "协作意见" in result.draft.recommendation
+
+
+def test_execution_idempotency_receipt_and_compensation(db_session, monkeypatch):
+    user = _user("owner", role="admin")
+    db_session.add(user)
+    db_session.commit()
+    row = create_decision_case(
+        db_session,
+        created_by=user.id,
+        title="自动续约",
+        decision_type="renewal",
+        question="是否提交续约订单？",
+        risk_level="low",
+        action_mode="auto",
+        requires_approval=False,
+        execution_payload={"order_id": "A-100"},
+    )
+    monkeypatch.setattr(
+        "src.decision_execution._config",
+        lambda: {
+            "default_adapter": "crm",
+            "adapters": {
+                "crm": {
+                    "url": "https://crm.example/api/actions",
+                    "method": "POST",
+                    "compensation_url": "https://crm.example/api/compensate",
+                }
+            },
+        },
+    )
+    calls = []
+
+    class Response:
+        status_code = 200
+        text = '{"receipt":"R-1"}'
+
+        def json(self):
+            return {"receipt": "R-1"}
+
+    def transport(method, url, **kwargs):
+        calls.append((method, url, kwargs))
+        return Response()
+
+    row = execute_decision_case(db_session, row=row, actor_id=user.id, transport=transport)
+    assert row.execution_status == "succeeded"
+    assert row.execution_attempts == 1
+    assert calls[0][2]["headers"]["Idempotency-Key"] == row.execution_idempotency_key
+    assert "R-1" in row.execution_receipt_json
+
+    row = compensate_decision_case(
+        db_session, row=row, actor_id=user.id, reason="客户取消", transport=transport
+    )
+    assert row.compensated_at is not None
+    assert calls[-1][1].endswith("/compensate")
+
+
+def test_agent_budget_blocks_run_after_monthly_limit(db_session):
+    user = _user("owner")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-1",
+        name="采购员工",
+        instructions="按制度处理采购例外",
+        max_steps=5,
+        cost_budget_json='{"monthly":{"token_limit":100},"max_cost_per_run":1.5}',
+    )
+    db_session.add_all([user, agent])
+    db_session.commit()
+    db_session.add(
+        CostLedger(
+            agent_id=agent.id,
+            user_id=user.id,
+            kind="agent_run",
+            total_tokens=100,
+            cost_amount=0.2,
+            created_at=utcnow(),
+        )
+    )
+    db_session.commit()
+    with pytest.raises(AgentPolicyError, match="预算"):
+        enforce_agent_budget(db_session, agent, user)
+
+
+def test_agent_run_records_tools_tokens_cost_and_metrics(db_session):
+    user = _user("owner", department="procurement")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-1",
+        name="采购员工",
+        instructions="处理采购问题",
+        max_steps=5,
+        department="procurement",
+        cost_budget_json='{"input_cost_per_1k":0.2,"output_cost_per_1k":0.8,"daily":{"token_limit":10000}}',
+    )
+    db_session.add_all([user, agent])
+    db_session.commit()
+    run = start_agent_run(
+        db_session,
+        user=user,
+        agent=agent,
+        kb_id="kb-1",
+        input_text="查询采购制度并给出建议",
+    )
+    run = finish_agent_run(
+        db_session,
+        run=run,
+        events=[
+            {"event": "action", "data": {"tool": "search_documents"}},
+            {"event": "observation", "data": {"latency_ms": 12.5, "ok": True}},
+            {"event": "done", "data": {"answer": "建议补充三家比价。"}},
+        ],
+        answer="建议补充三家比价。",
+        status="succeeded",
+        model_name="test-model",
+    )
+    assert run.status == "succeeded"
+    assert "search_documents" in run.tool_calls_json
+    usage = json.loads(run.token_usage_json)
+    assert usage["total_tokens"] > 0
+    assert run.cost_amount > 0
+    metrics = agent_run_metrics(db_session, agent_id=agent.id, user_id=user.id)
+    assert metrics["runs"] == 1
+    assert metrics["success_rate"] == 1.0
+    assert metrics["total_cost"] > 0
+
+
+def test_outcome_creates_retrospective_eval_and_knowledge_gap(db_session):
+    user = _user("owner")
+    db_session.add(user)
+    db_session.commit()
+    row = create_decision_case(
+        db_session,
+        created_by=user.id,
+        title="返修时限例外",
+        decision_type="after_sales",
+        question="是否延长返修时限？",
+        risk_level="medium",
+        action_mode="manual",
+        requires_approval=False,
+    )
+    row.outcome_status = "inconclusive"
+    row.outcome_summary = "缺少制度依据，未执行"
+    row.executed_at = utcnow()
+    db_session.commit()
+    result = capture_decision_learning(db_session, row=row)
+    assert result["created"] >= 3
+    kinds = {
+        item.kind
+        for item in db_session.query(OrganizationLearning).filter_by(case_id=row.id).all()
+    }
+    assert kinds == {"retrospective", "eval_sample", "rule_revision"}
+
+
+def test_workflow_queue_is_durable_idempotent_and_retryable(db_session, monkeypatch):
+    engine = db_session.get_bind()
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr("src.workflow_engine.SessionLocal", factory)
+    seen = []
+
+    def handler(session, payload, worker_id):
+        seen.append((payload["value"], worker_id))
+        return {"ok": True}
+
+    register_handler("test.noop", handler)
+    first = enqueue_task(
+        db_session,
+        task_type="test.noop",
+        payload={"value": 7},
+        dedupe_key="test:noop:7",
+    )
+    second = enqueue_task(
+        db_session,
+        task_type="test.noop",
+        payload={"value": 8},
+        dedupe_key="test:noop:7",
+    )
+    assert first.id == second.id
+    assert process_due_tasks(limit=5, worker_id="test-worker") == 1
+    db_session.expire_all()
+    task = db_session.query(WorkflowTask).filter_by(id=first.id).one()
+    assert task.status == "completed"
+    assert seen[0][0] == 7
+
+
+def test_sla_scan_escalates_idempotently_and_can_auto_close(db_session, monkeypatch):
+    admin = _user("admin", role="admin")
+    db_session.add(admin)
+    db_session.commit()
+    row = create_decision_case(
+        db_session,
+        created_by=admin.id,
+        title="逾期采购决策",
+        decision_type="purchase",
+        question="是否批准紧急采购？",
+        risk_level="medium",
+        action_mode="auto",
+        requires_approval=False,
+        sla_due_at=utcnow() - timedelta(hours=2),
+    )
+    engine = db_session.get_bind()
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr("src.decision_sla.SessionLocal", factory)
+    cfg = {
+        "enabled": True,
+        "reminder_minutes": 60,
+        "escalation_minutes": 60,
+        "max_escalation_level": 3,
+        "manual_after_level": 1,
+        "auto_close_after_hours": 0,
+    }
+    first = scan_decision_slas_once(cfg=cfg, now=utcnow())
+    second = scan_decision_slas_once(cfg=cfg, now=utcnow())
+    assert first["escalated"] == 1
+    assert second["escalated"] == 0
+    db_session.expire_all()
+    escalated = db_session.query(type(row)).filter_by(id=row.id).one()
+    assert escalated.sla_escalation_level >= 2
+    assert escalated.action_mode == "manual"
+    assert escalated.assigned_to == admin.id
+
+    closed = scan_decision_slas_once(
+        cfg={**cfg, "auto_close_after_hours": 1}, now=utcnow()
+    )
+    assert closed["auto_closed"] == 1
+    db_session.expire_all()
+    row = db_session.query(type(row)).filter_by(id=row.id).one()
+    assert row.outcome_status == "inconclusive"
+

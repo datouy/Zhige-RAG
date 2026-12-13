@@ -4,7 +4,6 @@ from __future__ import annotations
 import hmac
 import os
 from contextlib import contextmanager
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -37,7 +36,7 @@ from src.team_auth import (
     user_dict,
     user_from_token,
 )
-from src.utils import get_logger
+from src.utils import get_logger, utcnow
 
 logger = get_logger("api.routes.team")
 router = APIRouter()
@@ -510,7 +509,7 @@ def decide_mcp_server(
         raise HTTPException(status_code=404, detail="MCP 服务不存在")
     row.approval_status = body.decision
     row.approved_by = current_user.id
-    row.approved_at = datetime.utcnow()
+    row.approved_at = utcnow()
     if body.decision == "rejected":
         row.enabled = False
         row.last_error = body.reason.strip()[:1000] or "管理员已拒绝"

@@ -16,7 +16,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from src.db.database import get_db
-from src.db.models import User
+from src.db.models import (
+    GroupKnowledgeAccess,
+    KnowledgeBase,
+    KnowledgeBaseMember,
+    OrganizationGroup,
+    User,
+)
 from src.middleware.audit import AuditAction, get_audit_logger
 from src.team_auth import (
     effective_role,
@@ -51,6 +57,25 @@ class SCIMUserBody(BaseModel):
     active: bool = True
     department: str = Field("", max_length=100)
     role: str = Field("viewer", pattern="^(viewer|editor|admin)$")
+
+
+class SCIMMember(BaseModel):
+    value: str
+    display: Optional[str] = None
+
+
+class SCIMKnowledgeRole(BaseModel):
+    kbId: str = Field(..., min_length=1, max_length=36)
+    access: str = Field("viewer", pattern="^(viewer|editor)$")
+
+
+class SCIMGroupBody(BaseModel):
+    schemas: List[str] = Field(default_factory=lambda: ["urn:ietf:params:scim:schemas:core:2.0:Group"])
+    externalId: Optional[str] = Field(None, max_length=160)
+    displayName: str = Field(..., min_length=1, max_length=160)
+    members: List[SCIMMember] = Field(default_factory=list, max_length=5000)
+    active: bool = True
+    knowledgeBaseRoles: List[SCIMKnowledgeRole] = Field(default_factory=list, max_length=100)
 
 
 class SCIMPatchOperation(BaseModel):
@@ -98,6 +123,111 @@ def _user_resource(user: User) -> Dict[str, Any]:
             "lastModified": user.updated_at.isoformat() if user.updated_at else None,
         },
     }
+
+
+def _group_members(db: Session, group: OrganizationGroup) -> List[User]:
+    try:
+        values = __import__("json").loads(group.members_json or "[]")
+    except Exception:
+        values = []
+    ids = [str(item) for item in values if str(item).strip()]
+    if not ids:
+        return []
+    return db.query(User).filter(User.id.in_(ids)).all()
+
+
+def _group_resource(db: Session, group: OrganizationGroup) -> Dict[str, Any]:
+    members = _group_members(db, group)
+    mappings = (
+        db.query(GroupKnowledgeAccess)
+        .filter(GroupKnowledgeAccess.group_id == group.id)
+        .all()
+    )
+    return {
+        "schemas": [
+            "urn:ietf:params:scim:schemas:core:2.0:Group",
+            "urn:ietf:params:scim:schemas:extension:zhige:2.0:Group",
+        ],
+        "id": group.id,
+        "externalId": group.external_id,
+        "displayName": group.display_name,
+        "active": bool(group.active),
+        "members": [
+            {"value": item.id, "display": item.username}
+            for item in members
+        ],
+        "knowledgeBaseRoles": [
+            {"kbId": item.kb_id, "access": item.access}
+            for item in mappings
+        ],
+        "meta": {
+            "resourceType": "Group",
+            "created": group.created_at.isoformat() if group.created_at else None,
+            "lastModified": group.updated_at.isoformat() if group.updated_at else None,
+        },
+    }
+
+
+def _sync_group(
+    db: Session,
+    *,
+    group: OrganizationGroup,
+    members: List[SCIMMember],
+    mappings: List[SCIMKnowledgeRole],
+) -> None:
+    users: List[User] = []
+    for member in members:
+        value = member.value.strip()
+        user = (
+            db.query(User)
+            .filter((User.id == value) | (User.username == value), User.is_active.is_(True))
+            .first()
+        )
+        if user is not None and user not in users:
+            users.append(user)
+    group.members_json = __import__("json").dumps([user.id for user in users])
+    db.query(GroupKnowledgeAccess).filter(
+        GroupKnowledgeAccess.group_id == group.id
+    ).delete(synchronize_session=False)
+    for item in mappings:
+        kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == item.kbId).first()
+        if kb is None:
+            continue
+        db.add(
+            GroupKnowledgeAccess(
+                group_id=group.id,
+                kb_id=item.kbId,
+                access=item.access,
+            )
+        )
+    # Group-managed memberships are tagged so a later group removal cannot
+    # delete a direct membership created by a knowledge-base owner.
+    db.query(KnowledgeBaseMember).filter(
+        KnowledgeBaseMember.source_group_id == group.id
+    ).delete(synchronize_session=False)
+    if group.active:
+        for item in mappings:
+            for user in users:
+                existing = (
+                    db.query(KnowledgeBaseMember)
+                    .filter(
+                        KnowledgeBaseMember.kb_id == item.kbId,
+                        KnowledgeBaseMember.user_id == user.id,
+                    )
+                    .first()
+                )
+                if existing is not None:
+                    if existing.source_group_id == group.id:
+                        existing.role = item.access
+                    continue
+                db.add(
+                    KnowledgeBaseMember(
+                        kb_id=item.kbId,
+                        user_id=user.id,
+                        role=item.access,
+                        source_group_id=group.id,
+                    )
+                )
 
 
 def _email(body: SCIMUserBody) -> str:
@@ -299,15 +429,156 @@ def deactivate_scim_user(user_id: str, db: Session = Depends(get_db)) -> Respons
 
 
 @router.get("/scim/v2/Groups", dependencies=[Depends(require_scim_token)])
-def list_scim_groups() -> Dict[str, Any]:
+def list_scim_groups(
+    startIndex: int = Query(1, ge=1),
+    count: int = Query(100, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    query = db.query(OrganizationGroup).order_by(OrganizationGroup.created_at.asc())
+    total = query.count()
+    rows = query.offset(startIndex - 1).limit(count).all()
     return {
         "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-        "totalResults": 0,
-        "startIndex": 1,
-        "itemsPerPage": 0,
-        "Resources": [],
-        "detail": "当前仅同步用户；知识库共享仍通过团队成员/角色接口显式配置。",
+        "totalResults": total,
+        "startIndex": startIndex,
+        "itemsPerPage": len(rows),
+        "Resources": [_group_resource(db, row) for row in rows],
     }
+
+
+@router.post(
+    "/scim/v2/Groups",
+    status_code=201,
+    dependencies=[Depends(require_scim_token)],
+)
+def create_scim_group(body: SCIMGroupBody, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    if body.externalId and (
+        db.query(OrganizationGroup)
+        .filter(OrganizationGroup.external_id == body.externalId)
+        .first()
+    ):
+        raise HTTPException(status_code=409, detail="SCIM 组已存在")
+    group = OrganizationGroup(
+        external_id=body.externalId,
+        display_name=body.displayName.strip(),
+        active=body.active,
+    )
+    db.add(group)
+    db.flush()
+    _sync_group(db, group=group, members=body.members, mappings=body.knowledgeBaseRoles)
+    db.commit()
+    db.refresh(group)
+    _audit(db, f"scim:group:{group.id}", {"operation": "create"})
+    return _group_resource(db, group)
+
+
+@router.get(
+    "/scim/v2/Groups/{group_id}",
+    dependencies=[Depends(require_scim_token)],
+)
+def get_scim_group(group_id: str, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    group = db.query(OrganizationGroup).filter(OrganizationGroup.id == group_id).first()
+    if group is None:
+        raise HTTPException(status_code=404, detail="SCIM 组不存在")
+    return _group_resource(db, group)
+
+
+@router.put(
+    "/scim/v2/Groups/{group_id}",
+    dependencies=[Depends(require_scim_token)],
+)
+def replace_scim_group(
+    group_id: str,
+    body: SCIMGroupBody,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    group = db.query(OrganizationGroup).filter(OrganizationGroup.id == group_id).first()
+    if group is None:
+        raise HTTPException(status_code=404, detail="SCIM 组不存在")
+    group.external_id = body.externalId
+    group.display_name = body.displayName.strip()
+    group.active = body.active
+    _sync_group(db, group=group, members=body.members, mappings=body.knowledgeBaseRoles)
+    db.commit()
+    db.refresh(group)
+    _audit(db, f"scim:group:{group.id}", {"operation": "replace"})
+    return _group_resource(db, group)
+
+
+@router.patch(
+    "/scim/v2/Groups/{group_id}",
+    dependencies=[Depends(require_scim_token)],
+)
+def patch_scim_group(
+    group_id: str,
+    body: SCIMPatchBody,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    group = db.query(OrganizationGroup).filter(OrganizationGroup.id == group_id).first()
+    if group is None:
+        raise HTTPException(status_code=404, detail="SCIM 组不存在")
+    current = _group_resource(db, group)
+    members = [SCIMMember(**item) for item in current["members"]]
+    mappings = [SCIMKnowledgeRole(**item) for item in current["knowledgeBaseRoles"]]
+    active = bool(group.active)
+    for operation in body.Operations:
+        path = (operation.path or "").lower()
+        if operation.op.lower() not in {"add", "replace", "remove"}:
+            raise HTTPException(status_code=400, detail="SCIM Group PATCH 仅支持 add/replace/remove")
+        if path in {"members", "urn:ietf:params:scim:schemas:core:2.0:group:members"}:
+            if operation.op.lower() == "remove":
+                member_values = {
+                    str((item or {}).get("value") or "")
+                    for item in (operation.value or [])
+                    if isinstance(item, dict)
+                }
+                members = [item for item in members if item.value not in member_values]
+            else:
+                values = operation.value if isinstance(operation.value, list) else [operation.value]
+                for item in values:
+                    if isinstance(item, dict) and item.get("value"):
+                        candidate = SCIMMember(**item)
+                        members = [old for old in members if old.value != candidate.value] + [candidate]
+        elif path in {
+            "knowledgebaseroles",
+            "urn:ietf:params:scim:schemas:extension:zhige:2.0:group:knowledgebaseroles",
+        }:
+            values = operation.value if isinstance(operation.value, list) else [operation.value]
+            if operation.op.lower() == "remove":
+                remove_ids = {str((item or {}).get("kbId") or "") for item in values if isinstance(item, dict)}
+                mappings = [item for item in mappings if item.kbId not in remove_ids]
+            else:
+                for item in values:
+                    if isinstance(item, dict) and item.get("kbId"):
+                        candidate = SCIMKnowledgeRole(**item)
+                        mappings = [old for old in mappings if old.kbId != candidate.kbId] + [candidate]
+        elif path == "active" or (not path and isinstance(operation.value, dict) and "active" in operation.value):
+            value = operation.value.get("active") if isinstance(operation.value, dict) else operation.value
+            active = bool(value)
+        elif path == "displayname":
+            group.display_name = str(operation.value or group.display_name)[:160]
+    group.active = active
+    _sync_group(db, group=group, members=members, mappings=mappings)
+    db.commit()
+    db.refresh(group)
+    _audit(db, f"scim:group:{group.id}", {"operation": "patch"})
+    return _group_resource(db, group)
+
+
+@router.delete(
+    "/scim/v2/Groups/{group_id}",
+    status_code=204,
+    dependencies=[Depends(require_scim_token)],
+)
+def delete_scim_group(group_id: str, db: Session = Depends(get_db)) -> Response:
+    group = db.query(OrganizationGroup).filter(OrganizationGroup.id == group_id).first()
+    if group is None:
+        raise HTTPException(status_code=404, detail="SCIM 组不存在")
+    group.active = False
+    _sync_group(db, group=group, members=[], mappings=[])
+    db.commit()
+    _audit(db, f"scim:group:{group.id}", {"operation": "deactivate"})
+    return Response(status_code=204)
 
 
 __all__ = ["require_scim_token", "router"]

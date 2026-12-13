@@ -38,6 +38,7 @@ from .kb import router as kb_router
 from .kg import router as kg_router
 from .mcp import router as mcp_router
 from .onboarding import router as onboarding_router
+from .oidc import router as oidc_router
 from .saved_agents import router as saved_agents_router
 from .scim import router as scim_router
 from .settings import router as settings_router
@@ -60,6 +61,7 @@ __all__ = [
     "kg_router",
     "mcp_router",
     "onboarding_router",
+    "oidc_router",
     "saved_agents_router",
     "scim_router",
     "settings_router",

@@ -67,7 +67,7 @@ jobs:
           set -o pipefail
           mkdir -p test-results
           python -m pytest tests -q --disable-warnings --maxfail=1 \
-            --cov=src --cov=api --cov-report=term --cov-fail-under=36 \
+            --cov=src --cov=api --cov-report=term --cov-fail-under=39 \
             --junitxml=test-results/pytest.xml 2>&1 | tee pytest.log
 
       - name: Annotate Python test failure
@@ -84,6 +84,14 @@ jobs:
 
       - name: Audit evaluation datasets
         run: python scripts/audit_eval_datasets.py
+
+      - name: Decision operations metrics smoke
+        env:
+          DB_PATH: ${{ runner.temp }}/zhige-decision/users.db
+        run: |
+          mkdir -p "$(dirname "$DB_PATH")"
+          alembic upgrade head
+          python scripts/evaluate_decisions.py --output test-results/decision_metrics.json
 
       - name: Eval regression gate (retrieval-only, 0.8/0.7/1500ms)
         env:

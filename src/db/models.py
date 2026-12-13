@@ -17,11 +17,26 @@
 """
 from __future__ import annotations
 import uuid
-from datetime import datetime
-from sqlalchemy import Column, String, Boolean, DateTime, Integer, Text, UniqueConstraint, Index
+from datetime import datetime, timezone
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
+
+
+def utcnow() -> datetime:
+    """Naive UTC timestamp without the deprecated ``datetime.utcnow`` API."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 # ======================== 数据模型 ========================
 
@@ -46,8 +61,8 @@ class User(Base):
     # 登录失败锁定：连续失败达到阈值后锁定账号一段时间，防止口令爆破。
     failed_login_attempts = Column(Integer, default=0, nullable=False)
     locked_until = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class UsageLog(Base):
@@ -65,7 +80,7 @@ class UsageLog(Base):
     resource = Column(String(512), nullable=True)
     details_json = Column(Text, nullable=True)
     error_message = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
 
 
 # ======================== 数据层：文档登记表 ========================
@@ -110,8 +125,8 @@ class DocumentRecord(Base):
     last_reviewed_at = Column(DateTime, nullable=True)
     # 指向最后一次已发布版本的快照；恢复旧版本时也会更新到这里。
     current_version_id = Column(String(36), nullable=True, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint(
@@ -132,8 +147,8 @@ class ACLTemplate(Base):
     acl = Column(String(512), nullable=False)
     department = Column(String(100), nullable=True)
     description = Column(String(500), default="", nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint("user_id", "kb_id", "name", name="uq_acl_template_name"),
@@ -166,7 +181,7 @@ class DocumentVersion(Base):
     chunks_json = Column(Text, nullable=False)
     # 表格行与图片区域等“分块外”资产快照；恢复时一并回滚。
     sidecar_json = Column(Text, default="{}", nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
     published_at = Column(DateTime, nullable=True, index=True)
 
     __table_args__ = (
@@ -193,8 +208,8 @@ class DocumentTable(Base):
     headers_json = Column(Text, default="[]", nullable=False)
     rows_json = Column(Text, default="[]", nullable=False)
     bbox_json = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint(
@@ -224,7 +239,7 @@ class DocumentAsset(Base):
     bbox_json = Column(Text, nullable=True)
     caption = Column(Text, nullable=True)
     metadata_json = Column(Text, default="{}", nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
 
     __table_args__ = (
         UniqueConstraint(
@@ -247,8 +262,8 @@ class GovernanceReminder(Base):
     status = Column(String(20), default="open", nullable=False, index=True)
     due_at = Column(DateTime, nullable=True, index=True)
     message = Column(Text, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     acknowledged_at = Column(DateTime, nullable=True)
 
     __table_args__ = (
@@ -277,7 +292,7 @@ class FeedbackRecord(Base):
     resolved = Column(Boolean, default=False, index=True)  # 差评是否已处理
     citation_issue = Column(Boolean, default=False, nullable=False)
     missing_source = Column(Boolean, default=False, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
 
 
 # ======================== 长期记忆 ========================
@@ -296,8 +311,8 @@ class LongTermMemory(Base):
     mem_key = Column(String(200), nullable=False)
     mem_value = Column(Text, nullable=False)
     source = Column(String(50), default="user")  # user / feedback / system
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint("user_id", "mem_key", name="uq_ltm_user_key"),
@@ -330,8 +345,8 @@ class KnowledgeBase(Base):
     chunk_count = Column(Integer, default=0, nullable=False)
     # 每个用户的第一个库标记为默认库：未显式指定 kb_id 的写入/检索都落到这里
     is_default = Column(Boolean, default=False, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_kb_user_name"),
@@ -354,8 +369,8 @@ class ChatSession(Base):
     title = Column(String(200), default="新会话", nullable=False)
     message_count = Column(Integer, default=0, nullable=False)
     last_message_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
 class ChatMessage(Base):
@@ -374,7 +389,7 @@ class ChatMessage(Base):
     sources_json = Column(Text, nullable=True)
     verification_json = Column(Text, nullable=True)
     timings_json = Column(Text, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    created_at = Column(DateTime, default=utcnow, index=True)
 
     __table_args__ = (
         Index("ix_msg_session_created", "session_id", "created_at"),
@@ -402,8 +417,8 @@ class SourceConnector(Base):
     webhook_secret_ciphertext = Column(Text, nullable=True)
     webhook_last_received_at = Column(DateTime, nullable=True)
     webhook_received_count = Column(Integer, default=0, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_source_connector_user_name"),
@@ -427,8 +442,18 @@ class SavedAgent(Base):
     instructions = Column(Text, default="", nullable=False)
     allowed_tools_json = Column(Text, nullable=True)
     max_steps = Column(Integer, default=5, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    # 数字员工岗位配置。业务范围、SLA、预算与升级路径均保存为可版本化 JSON，
+    # 密钥不进入这里。
+    role_code = Column(String(80), nullable=True, index=True)
+    department = Column(String(100), nullable=True, index=True)
+    scope_json = Column(Text, default="{}", nullable=False)
+    sla_json = Column(Text, default="{}", nullable=False)
+    cost_budget_json = Column(Text, default="{}", nullable=False)
+    shift_json = Column(Text, default="{}", nullable=False)
+    escalation_json = Column(Text, default="[]", nullable=False)
+    status = Column(String(20), default="active", nullable=False, index=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_saved_agent_user_name"),
@@ -459,8 +484,8 @@ class MCPServer(Base):
     tool_count = Column(Integer, default=0, nullable=False)
     last_error = Column(Text, nullable=True)
     last_checked_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_mcp_server_user_name"),
@@ -480,8 +505,8 @@ class AuthSession(Base):
     user_agent = Column(String(255), nullable=True)
     expires_at = Column(DateTime, nullable=False, index=True)
     revoked_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    last_seen_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow)
+    last_seen_at = Column(DateTime, default=utcnow)
 
 
 class KnowledgeBaseMember(Base):
@@ -493,7 +518,8 @@ class KnowledgeBaseMember(Base):
     kb_id = Column(String(36), nullable=False, index=True)
     user_id = Column(String(36), nullable=False, index=True)
     role = Column(String(20), default="viewer", nullable=False)  # viewer/editor
-    created_at = Column(DateTime, default=datetime.utcnow)
+    source_group_id = Column(String(36), nullable=True, index=True)
+    created_at = Column(DateTime, default=utcnow)
 
     __table_args__ = (
         UniqueConstraint("kb_id", "user_id", name="uq_kb_member_user"),
@@ -517,8 +543,8 @@ class KnowledgeGap(Base):
     status = Column(String(20), default="open", nullable=False, index=True)
     resolution = Column(Text, nullable=True)
     assigned_to = Column(String(36), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (
         Index("ix_gap_status_updated", "status", "updated_at"),
@@ -555,17 +581,298 @@ class DecisionCase(Base):
     decision_basis = Column(Text, nullable=True)
     requires_approval = Column(Boolean, default=True, nullable=False)
     sla_due_at = Column(DateTime, nullable=True, index=True)
+    # 可见范围：private / knowledge_base / department / organization。
+    visibility = Column(String(24), default="private", nullable=False, index=True)
+    department = Column(String(100), nullable=True, index=True)
+    amount = Column(Float, nullable=True)
+    currency = Column(String(8), default="CNY", nullable=False)
+    cost_budget_amount = Column(Float, nullable=True)
+    cost_amount = Column(Float, default=0.0, nullable=False)
+    token_usage_json = Column(Text, default="{}", nullable=False)
+    source_event_id = Column(String(128), nullable=True, unique=True, index=True)
+    source_channel = Column(String(40), default="manual", nullable=False, index=True)
+    auto_generated = Column(Boolean, default=False, nullable=False)
+    # 审批链是创建时的快照。后续修改规则不能改变已经开始的审批。
+    approval_chain_json = Column(Text, default="[]", nullable=False)
+    approval_snapshot_json = Column(Text, default="{}", nullable=False)
+    current_approval_step = Column(Integer, default=0, nullable=False)
     reviewed_by = Column(String(36), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
     review_note = Column(Text, nullable=True)
+    # 执行层：密钥不进入本表，只保存适配器名、业务载荷与去敏回执。
+    execution_adapter = Column(String(80), nullable=True, index=True)
+    execution_payload_json = Column(Text, default="{}", nullable=False)
+    execution_idempotency_key = Column(String(128), nullable=True, unique=True, index=True)
+    execution_status = Column(String(24), nullable=True, index=True)
+    execution_attempts = Column(Integer, default=0, nullable=False)
+    execution_receipt_json = Column(Text, default="{}", nullable=False)
+    execution_last_error = Column(Text, nullable=True)
+    execution_next_retry_at = Column(DateTime, nullable=True, index=True)
+    compensation_receipt_json = Column(Text, default="{}", nullable=False)
+    compensated_at = Column(DateTime, nullable=True)
+    sla_last_notified_at = Column(DateTime, nullable=True)
+    sla_escalation_level = Column(Integer, default=0, nullable=False)
     executed_at = Column(DateTime, nullable=True)
     outcome_status = Column(String(24), nullable=True, index=True)
     outcome_summary = Column(Text, nullable=True)
     outcome_metrics_json = Column(Text, default="{}", nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow, index=True)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = Column(DateTime, default=utcnow, index=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    version = Column(Integer, default=1, nullable=False)
 
     __table_args__ = (
         Index("ix_decision_case_status_due", "status", "sla_due_at"),
         Index("ix_decision_case_owner_created", "created_by", "created_at"),
+        Index("ix_decision_case_visibility_due", "visibility", "sla_due_at"),
     )
+
+
+class DecisionEvent(Base):
+    """不可变的决策案例事件账本，用于还原每次状态与内容变化。"""
+
+    __tablename__ = "decision_events"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String(36), nullable=False, index=True)
+    sequence = Column(Integer, nullable=False)
+    event_type = Column(String(80), nullable=False, index=True)
+    actor_id = Column(String(36), nullable=True, index=True)
+    actor_type = Column(String(20), default="user", nullable=False)
+    summary = Column(String(500), nullable=False)
+    payload_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("case_id", "sequence", name="uq_decision_event_case_sequence"),
+        Index("ix_decision_event_case_created", "case_id", "created_at"),
+    )
+
+
+class DecisionApproval(Base):
+    """审批链的逐步决策记录。"""
+
+    __tablename__ = "decision_approvals"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String(36), nullable=False, index=True)
+    step_index = Column(Integer, nullable=False)
+    required_role = Column(String(20), default="editor", nullable=False)
+    assigned_to = Column(String(36), nullable=True, index=True)
+    status = Column(String(24), default="pending", nullable=False, index=True)
+    reviewer_id = Column(String(36), nullable=True, index=True)
+    acting_for = Column(String(36), nullable=True)
+    note = Column(Text, nullable=True)
+    decided_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("case_id", "step_index", name="uq_decision_approval_case_step"),
+    )
+
+
+class DecisionShare(Base):
+    """用户或部门的显式案例共享授权。"""
+
+    __tablename__ = "decision_shares"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String(36), nullable=False, index=True)
+    subject_type = Column(String(20), nullable=False, index=True)  # user / department
+    subject_id = Column(String(100), nullable=False, index=True)
+    access = Column(String(20), default="viewer", nullable=False)  # viewer / editor
+    created_by = Column(String(36), nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "case_id", "subject_type", "subject_id", "access",
+            name="uq_decision_share_subject_access",
+        ),
+    )
+
+
+class WorkflowTask(Base):
+    """数据库持久化任务队列；支持去重、租约、重试与死信。"""
+
+    __tablename__ = "workflow_tasks"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    task_type = Column(String(80), nullable=False, index=True)
+    dedupe_key = Column(String(180), nullable=True, unique=True, index=True)
+    payload_json = Column(Text, default="{}", nullable=False)
+    status = Column(String(24), default="pending", nullable=False, index=True)
+    priority = Column(Integer, default=100, nullable=False, index=True)
+    attempts = Column(Integer, default=0, nullable=False)
+    max_attempts = Column(Integer, default=3, nullable=False)
+    available_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+    locked_by = Column(String(100), nullable=True, index=True)
+    locked_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+    result_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        Index("ix_workflow_task_due", "status", "available_at", "priority"),
+    )
+
+
+class AgentRun(Base):
+    """One auditable digital-employee execution."""
+
+    __tablename__ = "agent_runs"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    agent_id = Column(String(36), nullable=True, index=True)
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=True, index=True)
+    session_id = Column(String(36), nullable=True, index=True)
+    trigger_type = Column(String(40), default="chat", nullable=False, index=True)
+    trigger_ref = Column(String(128), nullable=True, index=True)
+    status = Column(String(24), default="running", nullable=False, index=True)
+    input_text = Column(Text, nullable=False)
+    output_text = Column(Text, nullable=True)
+    evidence_json = Column(Text, default="[]", nullable=False)
+    tool_calls_json = Column(Text, default="[]", nullable=False)
+    timings_json = Column(Text, default="{}", nullable=False)
+    token_usage_json = Column(Text, default="{}", nullable=False)
+    model_name = Column(String(160), nullable=True)
+    cost_amount = Column(Float, default=0.0, nullable=False)
+    currency = Column(String(8), default="CNY", nullable=False)
+    error_code = Column(String(80), nullable=True)
+    error_summary = Column(Text, nullable=True)
+    human_takeover = Column(Boolean, default=False, nullable=False)
+    metadata_json = Column(Text, default="{}", nullable=False)
+    started_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+    finished_at = Column(DateTime, nullable=True, index=True)
+
+    __table_args__ = (
+        Index("ix_agent_run_agent_started", "agent_id", "started_at"),
+        Index("ix_agent_run_status_started", "status", "started_at"),
+    )
+
+
+class CostLedger(Base):
+    """Per-run token and cost accounting for budgets and chargeback."""
+
+    __tablename__ = "cost_ledger"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    run_id = Column(String(36), nullable=True, index=True)
+    case_id = Column(String(36), nullable=True, index=True)
+    agent_id = Column(String(36), nullable=True, index=True)
+    user_id = Column(String(36), nullable=True, index=True)
+    department = Column(String(100), nullable=True, index=True)
+    kind = Column(String(40), default="agent_run", nullable=False, index=True)
+    input_tokens = Column(Integer, default=0, nullable=False)
+    output_tokens = Column(Integer, default=0, nullable=False)
+    total_tokens = Column(Integer, default=0, nullable=False)
+    cost_amount = Column(Float, default=0.0, nullable=False)
+    currency = Column(String(8), default="CNY", nullable=False)
+    details_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+
+    __table_args__ = (
+        Index("ix_cost_ledger_scope_created", "user_id", "department", "created_at"),
+    )
+
+
+class AgentDelegation(Base):
+    """A durable sub-task delegated from one digital employee to another."""
+
+    __tablename__ = "agent_delegations"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    parent_run_id = Column(String(36), nullable=True, index=True)
+    case_id = Column(String(36), nullable=True, index=True)
+    from_agent_id = Column(String(36), nullable=True, index=True)
+    to_agent_id = Column(String(36), nullable=True, index=True)
+    department = Column(String(100), nullable=True, index=True)
+    task = Column(Text, nullable=False)
+    status = Column(String(24), default="pending", nullable=False, index=True)
+    output_text = Column(Text, nullable=True)
+    error_summary = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+    completed_at = Column(DateTime, nullable=True)
+
+
+class OrganizationLearning(Base):
+    """Outcome-derived retrospective, sample, rule and knowledge-gap artifact."""
+
+    __tablename__ = "organization_learning"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    case_id = Column(String(36), nullable=False, index=True)
+    kind = Column(String(40), nullable=False, index=True)
+    title = Column(String(240), nullable=False)
+    content = Column(Text, nullable=False)
+    status = Column(String(24), default="proposed", nullable=False, index=True)
+    payload_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+
+    __table_args__ = (
+        UniqueConstraint("case_id", "kind", name="uq_org_learning_case_kind"),
+    )
+
+
+class OrganizationGroup(Base):
+    """SCIM-managed organization group and its members."""
+
+    __tablename__ = "organization_groups"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    external_id = Column(String(160), nullable=True, unique=True, index=True)
+    display_name = Column(String(160), nullable=False, index=True)
+    members_json = Column(Text, default="[]", nullable=False)
+    active = Column(Boolean, default=True, nullable=False, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class GroupKnowledgeAccess(Base):
+    """Mapping from a SCIM organization group to a knowledge base role."""
+
+    __tablename__ = "group_knowledge_access"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    group_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    access = Column(String(20), default="viewer", nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("group_id", "kb_id", name="uq_group_knowledge_access"),
+    )
+
+
+class IngestJobState(Base):
+    """Centralized ingestion job state for multi-replica deployments."""
+
+    __tablename__ = "ingest_job_state"
+
+    job_id = Column(String(36), primary_key=True)
+    kind = Column(String(40), nullable=False, index=True)
+    label = Column(String(240), nullable=False)
+    meta_json = Column(Text, default="{}", nullable=False)
+    owner = Column(String(160), nullable=True, index=True)
+    status = Column(String(24), default="queued", nullable=False, index=True)
+    progress = Column(Float, default=0.0, nullable=False)
+    stage = Column(String(80), default="queued", nullable=False)
+    result_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(Float, nullable=False, index=True)
+    updated_at = Column(Float, nullable=False, index=True)
+
+    __table_args__ = (
+        Index("ix_ingest_job_status_created", "status", "created_at"),
+    )
+
+
+class WorkerLease(Base):
+    """Cross-replica heartbeat for background workers."""
+
+    __tablename__ = "worker_leases"
+
+    worker_id = Column(String(160), primary_key=True)
+    kind = Column(String(40), nullable=False, index=True)
+    heartbeat_at = Column(Float, nullable=False, index=True)

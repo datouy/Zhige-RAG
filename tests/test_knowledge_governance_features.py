@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import create_engine
@@ -33,6 +33,7 @@ from src.version_service import (
     create_version_snapshot,
     version_diff,
 )
+from src.utils import utcnow
 
 
 @pytest.fixture()
@@ -113,7 +114,7 @@ def test_version_snapshot_and_chunk_diff(db_session):
 
 
 def test_governance_reminders_cover_expiry_review_and_index_failure(db_session):
-    now = datetime.utcnow()
+    now = utcnow()
     record = DocumentRecord(
         id="d1",
         user_id="u1",

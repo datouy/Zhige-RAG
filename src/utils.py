@@ -14,6 +14,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, List, Optional
 
 
+def utcnow() -> datetime:
+    """Return naive UTC for existing database fields, without deprecation warnings."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
 # ----------------------------------------------------------------------
 #  路径处理
 # ----------------------------------------------------------------------

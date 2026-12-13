@@ -38,6 +38,34 @@ def audit_manifest(manifest_path: Path = DEFAULT_MANIFEST) -> Dict[str, Any]:
                 f"{suite['name']} 只有 {len(rows)} 条，低于声明下限 {suite['minimum_samples']}"
             )
         versions = set()
+        if suite.get("kind") == "decision":
+            for index, row in enumerate(rows, 1):
+                sample_id = str(row.get("id") or "").strip()
+                question = str(row.get("question") or row.get("scenario") or "").strip()
+                if not sample_id or not question:
+                    raise ValueError(f"{path.name}:{index} 缺少 id 或 question/scenario")
+                if sample_id in all_ids:
+                    raise ValueError(f"重复样本 ID {sample_id}：{all_ids[sample_id]} / {path.name}")
+                all_ids[sample_id] = path.name
+                versions.add(str(row.get("dataset_version") or ""))
+                if row.get("expected_risk") not in {"low", "medium", "high", "critical"}:
+                    raise ValueError(f"{path.name}:{index} expected_risk 无效")
+                if not row.get("expected_action_contains"):
+                    raise ValueError(f"{path.name}:{index} 缺少 expected_action_contains")
+            reports.append(
+                {
+                    "name": suite["name"],
+                    "path": str(path.relative_to(ROOT)).replace("\\", "/"),
+                    "samples": len(rows),
+                    "answerable": 0,
+                    "refusal": 0,
+                    "hard": sum(1 for row in rows if str(row.get("difficulty")).lower() == "hard"),
+                    "query_types": len({str(row.get("query_type") or "") for row in rows}),
+                    "versions": sorted(versions),
+                    "class": suite.get("class"),
+                }
+            )
+            continue
         answerable = 0
         refusal = 0
         hard = 0

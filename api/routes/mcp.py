@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -23,7 +22,7 @@ from src.mcp_stdio import (
 )
 from src.middleware.identity import get_current_user
 from src.team_auth import has_role
-from src.utils import get_logger
+from src.utils import get_logger, utcnow
 
 logger = get_logger("api.routes.mcp")
 router = APIRouter()
@@ -152,7 +151,7 @@ def create_mcp_server(
         enabled=body.enabled,
         approval_status="approved" if has_role(current_user, "admin") else "pending",
         approved_by=current_user.id if has_role(current_user, "admin") else None,
-        approved_at=datetime.utcnow() if has_role(current_user, "admin") else None,
+        approved_at=utcnow() if has_role(current_user, "admin") else None,
     )
     db.add(server)
     try:
@@ -251,7 +250,7 @@ async def test_mcp_server(
     server = _owned_server(db, current_user.id, server_id)
     if server.approval_status != "approved" and not has_role(current_user, "admin"):
         raise HTTPException(status_code=403, detail="该 MCP 连接仍在等待管理员审批")
-    server.last_checked_at = datetime.utcnow()
+    server.last_checked_at = utcnow()
     try:
         tools = await run_in_threadpool(_discover, server)
     except Exception as exc:  # noqa: BLE001 - 把服务错误转成可操作的界面状态

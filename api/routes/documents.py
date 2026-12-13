@@ -5,7 +5,6 @@ server-rendered PDF evidence images with bbox highlighting.
 """
 from __future__ import annotations
 
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -29,7 +28,7 @@ from src.middleware.audit import AuditAction, get_audit_logger
 from src.middleware.identity import get_current_user
 from src.pdf_layout import parse_bbox, render_pdf_page_png
 from src.team_auth import has_role, require_editor
-from src.utils import get_logger, resolve_path
+from src.utils import get_logger, resolve_path, utcnow
 
 from .chat import (
     _allowed_groups,
@@ -598,7 +597,7 @@ async def reindex_document(
         if current is None:
             raise RuntimeError("索引提交后台账记录丢失")
         current.index_status = "indexed"
-        current.last_indexed_at = datetime.utcnow()
+        current.last_indexed_at = utcnow()
         current.last_index_error = None
         db.commit()
         refresh_kb_stats(db, record.user_id, kb["id"])

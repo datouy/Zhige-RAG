@@ -78,12 +78,21 @@ def _validated_command_name(command: str) -> str:
 
 
 def sandbox_mode() -> str:
-    value = os.getenv("MCP_SANDBOX_MODE", "process").strip().lower()
-    return value if value in {"process", "container"} else "process"
+    value = os.getenv("MCP_SANDBOX_MODE", "auto").strip().lower()
+    return value if value in {"auto", "process", "container"} else "auto"
+
+
+def _effective_sandbox_mode() -> str:
+    mode = sandbox_mode()
+    if mode != "auto":
+        return mode
+    if shutil.which("docker") and os.getenv("MCP_SANDBOX_IMAGE", "").strip():
+        return "container"
+    return "process"
 
 
 def sandbox_status() -> Dict[str, Any]:
-    mode = sandbox_mode()
+    mode = _effective_sandbox_mode()
     return {
         "mode": mode,
         "network": os.getenv("MCP_SANDBOX_NETWORK", "none") if mode == "container" else "host",
@@ -124,7 +133,14 @@ def _resource_option(name: str, default: str, pattern: str) -> str:
 
 def resolve_mcp_launch(command: str, args: List[str]) -> tuple[str, List[str]]:
     """Resolve a host process or an isolated container launch specification."""
-    if sandbox_mode() == "process":
+    if _effective_sandbox_mode() == "process":
+        if os.getenv("ZHIGE_AUTH_MODE", "local").strip().lower() == "team" and os.getenv(
+            "MCP_ALLOW_HOST_PROCESS", "0"
+        ).strip().lower() not in {"1", "true", "yes", "on"}:
+            raise MCPError(
+                "团队模式默认禁止 MCP host process；请配置容器沙箱，"
+                "或显式设置 MCP_ALLOW_HOST_PROCESS=1 承担隔离风险"
+            )
         return resolve_mcp_command(command), [str(item) for item in args]
 
     raw_command = _validated_command_name(command)

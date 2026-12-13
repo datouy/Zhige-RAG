@@ -75,6 +75,13 @@ class SavedAgentCreate(BaseModel):
     instructions: str = Field("", max_length=4000)
     allowed_tools: List[str] = Field(default_factory=list, max_length=40)
     max_steps: int = Field(5, ge=1, le=20)
+    role_code: Optional[str] = Field(None, max_length=80)
+    department: Optional[str] = Field(None, max_length=100)
+    scope: Dict[str, Any] = Field(default_factory=dict)
+    sla: Dict[str, Any] = Field(default_factory=dict)
+    cost_budget: Dict[str, Any] = Field(default_factory=dict)
+    shift: Dict[str, Any] = Field(default_factory=dict)
+    escalation: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
 
 
 class SavedAgentUpdate(BaseModel):
@@ -83,6 +90,14 @@ class SavedAgentUpdate(BaseModel):
     instructions: Optional[str] = Field(None, max_length=4000)
     allowed_tools: Optional[List[str]] = Field(None, max_length=40)
     max_steps: Optional[int] = Field(None, ge=1, le=20)
+    role_code: Optional[str] = Field(None, max_length=80)
+    department: Optional[str] = Field(None, max_length=100)
+    scope: Optional[Dict[str, Any]] = None
+    sla: Optional[Dict[str, Any]] = None
+    cost_budget: Optional[Dict[str, Any]] = None
+    shift: Optional[Dict[str, Any]] = None
+    escalation: Optional[List[Dict[str, Any]]] = Field(None, max_length=20)
+    status: Optional[str] = Field(None, pattern="^(active|paused|retired)$")
 
 
 @router.get("/api/v1/agents", tags=["Agent"])
@@ -119,6 +134,13 @@ def create_saved_agent(
                 normalize_tool_names(body.allowed_tools), ensure_ascii=False
             ),
             max_steps=body.max_steps,
+            role_code=(body.role_code or "").strip() or None,
+            department=(body.department or current_user.department or "").strip() or None,
+            scope_json=json.dumps(body.scope, ensure_ascii=False),
+            sla_json=json.dumps(body.sla, ensure_ascii=False),
+            cost_budget_json=json.dumps(body.cost_budget, ensure_ascii=False),
+            shift_json=json.dumps(body.shift, ensure_ascii=False),
+            escalation_json=json.dumps(body.escalation, ensure_ascii=False),
         )
         db.add(agent)
         db.commit()
@@ -171,6 +193,22 @@ def update_saved_agent(
             )
         if body.max_steps is not None:
             agent.max_steps = body.max_steps
+        if body.role_code is not None:
+            agent.role_code = body.role_code.strip() or None
+        if body.department is not None:
+            agent.department = body.department.strip() or None
+        if body.scope is not None:
+            agent.scope_json = json.dumps(body.scope, ensure_ascii=False)
+        if body.sla is not None:
+            agent.sla_json = json.dumps(body.sla, ensure_ascii=False)
+        if body.cost_budget is not None:
+            agent.cost_budget_json = json.dumps(body.cost_budget, ensure_ascii=False)
+        if body.shift is not None:
+            agent.shift_json = json.dumps(body.shift, ensure_ascii=False)
+        if body.escalation is not None:
+            agent.escalation_json = json.dumps(body.escalation, ensure_ascii=False)
+        if body.status is not None:
+            agent.status = body.status
         db.commit()
         db.refresh(agent)
         from api.routes.agent import reset_agent_cache
@@ -202,6 +240,24 @@ def delete_saved_agent(
 
     reset_agent_cache(current_user.id)
     return {"deleted": agent_id}
+
+
+@router.get("/api/v1/agents/{agent_id}/metrics", tags=["数字员工运营"])
+def saved_agent_metrics(
+    agent_id: str,
+    days: int = 30,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from src.agent_runs import agent_run_metrics
+
+    try:
+        get_saved_agent(db, current_user.id, agent_id)
+    except SavedAgentError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return agent_run_metrics(
+        db, agent_id=agent_id, user_id=current_user.id, days=max(1, min(days, 365))
+    )
 
 
 __all__ = ["router"]

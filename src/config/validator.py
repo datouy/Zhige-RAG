@@ -409,6 +409,7 @@ class ConfigSchema(_StrictModel):
     retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     reranker: RerankerConfig = Field(default_factory=RerankerConfig)
     decision: Dict[str, Any] = Field(default_factory=dict)
+    workflow: Dict[str, Any] = Field(default_factory=dict)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     rag: RAGConfig = Field(default_factory=RAGConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)

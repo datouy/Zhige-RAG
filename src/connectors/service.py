@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import re
 import secrets
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -18,7 +17,7 @@ from src.db.models import ACLTemplate, DocumentRecord, SourceConnector
 from src.document_meta import enrich_file
 from src.factories import TenantAwareFactory
 from src.secret_crypto import decrypt_secret, encrypt_secret
-from src.utils import ensure_dir, get_logger, resolve_path
+from src.utils import ensure_dir, get_logger, resolve_path, utcnow
 
 from .confluence import ConfluenceConnector
 from .feishu import FeishuConnector
@@ -191,7 +190,7 @@ def sync_connector_by_id(
         try:
             result = _sync_connector(db, connector, cfg, force=force)
             connector.sync_status = "idle"
-            connector.last_synced_at = datetime.utcnow()
+            connector.last_synced_at = utcnow()
             connector.last_error = None
             db.commit()
             return result
