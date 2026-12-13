@@ -82,6 +82,7 @@ class SavedAgentCreate(BaseModel):
     cost_budget: Dict[str, Any] = Field(default_factory=dict)
     shift: Dict[str, Any] = Field(default_factory=dict)
     escalation: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
+    status: str = Field("active", pattern="^(active|paused|retired)$")
 
 
 class SavedAgentUpdate(BaseModel):
@@ -141,6 +142,7 @@ def create_saved_agent(
             cost_budget_json=json.dumps(body.cost_budget, ensure_ascii=False),
             shift_json=json.dumps(body.shift, ensure_ascii=False),
             escalation_json=json.dumps(body.escalation, ensure_ascii=False),
+            status=body.status,
         )
         db.add(agent)
         db.commit()

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import queue
@@ -36,6 +37,9 @@ _SAFE_RUNTIME_ENV = {
     "NPM_CONFIG_CACHE",
     "UV_CACHE_DIR",
 }
+
+_MCP_POOL_LOCK = threading.RLock()
+_MCP_SESSION_POOL: Dict[tuple[Any, ...], List[tuple[MCPStdioSession, float]]] = {}
 
 
 class MCPError(RuntimeError):
@@ -355,7 +359,100 @@ class MCPStdioSession:
         return result if isinstance(result, dict) else {"content": result}
 
 
-def discover_mcp_tools(command: str, args: List[str], timeout: float = 20.0) -> List[Dict[str, Any]]:
+class _PooledMCPSession:
+    """Reuse a short-lived stdio process across sequential calls to one tool server."""
+
+    def __init__(self, *, pool_key: str, command: str, args: List[str], timeout: float) -> None:
+        self.pool_key = pool_key
+        self.command = command
+        self.args = args
+        self.timeout = timeout
+        self.session: MCPStdioSession | None = None
+        self.keep = False
+
+    @property
+    def key(self) -> tuple[Any, ...]:
+        return (self.pool_key, self.command, *self.args)
+
+    def __enter__(self) -> MCPStdioSession:
+        enabled = os.getenv("MCP_SESSION_POOL_ENABLED", "1").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        if enabled:
+            ttl = max(5.0, float(os.getenv("MCP_SESSION_POOL_TTL_SECONDS", "120")))
+            now = time.monotonic()
+            with _MCP_POOL_LOCK:
+                available = _MCP_SESSION_POOL.get(self.key, [])
+                while available:
+                    candidate, last_used = available.pop()
+                    if now - last_used > ttl or candidate.process is None or candidate.process.poll() is not None:
+                        try:
+                            candidate.__exit__(None, None, None)
+                        except Exception:
+                            pass
+                        continue
+                    self.session = candidate
+                    return candidate
+        self.session = MCPStdioSession(self.command, self.args, timeout=self.timeout).__enter__()
+        return self.session
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        session = self.session
+        if session is None:
+            return
+        enabled = os.getenv("MCP_SESSION_POOL_ENABLED", "1").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        pool_size = max(0, int(os.getenv("MCP_SESSION_POOL_SIZE", "2")))
+        healthy = session.process is not None and session.process.poll() is None
+        if exc_type is None and enabled and healthy and pool_size > 0:
+            with _MCP_POOL_LOCK:
+                available = _MCP_SESSION_POOL.setdefault(self.key, [])
+                if len(available) < pool_size:
+                    available.append((session, time.monotonic()))
+                    self.keep = True
+        if not self.keep:
+            session.__exit__(exc_type, exc, tb)
+
+
+def close_mcp_session_pool() -> None:
+    with _MCP_POOL_LOCK:
+        sessions = [
+            session
+            for available in _MCP_SESSION_POOL.values()
+            for session, _ in available
+        ]
+        _MCP_SESSION_POOL.clear()
+    for session in sessions:
+        try:
+            session.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+atexit.register(close_mcp_session_pool)
+
+
+def discover_mcp_tools(
+    command: str,
+    args: List[str],
+    timeout: float = 20.0,
+    pool_key: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    if pool_key:
+        with _PooledMCPSession(
+            pool_key=pool_key,
+            command=command,
+            args=args,
+            timeout=timeout,
+        ) as session:
+            return session.list_tools()
     with MCPStdioSession(command, args, timeout=timeout) as session:
         return session.list_tools()
 
@@ -389,7 +486,12 @@ class MCPTool(Tool):
 
     def run(self, **kwargs) -> ToolResult:
         try:
-            with MCPStdioSession(self.command, self.args, timeout=self.timeout) as session:
+            with _PooledMCPSession(
+                pool_key=self.server_id,
+                command=self.command,
+                args=self.args,
+                timeout=self.timeout,
+            ) as session:
                 payload = session.call_tool(self.remote_name, kwargs)
         except MCPError as exc:
             return ToolResult(success=False, content=None, error=str(exc))
@@ -419,6 +521,8 @@ __all__ = [
     "MCPError",
     "MCPStdioSession",
     "MCPTool",
+    "_PooledMCPSession",
+    "close_mcp_session_pool",
     "discover_mcp_tools",
     "mcp_tool_name",
     "mcp_child_env",

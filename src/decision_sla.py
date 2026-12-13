@@ -1,6 +1,7 @@
 """SLA scanning, reminders, escalation and timeout handling for decisions."""
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any, Dict
 
@@ -61,6 +62,43 @@ def _fallback_admin(db: Session) -> User | None:
         .order_by(User.created_at.asc())
         .first()
     )
+
+
+def _escalation_target(
+    db: Session, row: DecisionCase, level: int
+) -> tuple[str | None, Dict[str, Any] | None]:
+    try:
+        chain = json.loads(row.escalation_snapshot_json or "[]")
+    except (TypeError, ValueError):
+        chain = []
+    if not isinstance(chain, list):
+        return None, None
+    eligible = [
+        item
+        for item in chain
+        if isinstance(item, dict) and int(item.get("level") or 0) <= int(level)
+    ]
+    for target in reversed(eligible):
+        assigned_to = str(target.get("assigned_to") or "").strip()
+        if assigned_to:
+            user = (
+                db.query(User)
+                .filter(User.id == assigned_to, User.is_active.is_(True))
+                .first()
+            )
+            if user is not None:
+                return user.id, target
+        department = str(target.get("department") or "").strip()
+        if department:
+            user = (
+                db.query(User)
+                .filter(User.department == department, User.is_active.is_(True))
+                .order_by(User.is_admin.desc(), User.created_at.asc())
+                .first()
+            )
+            if user is not None:
+                return user.id, target
+    return None, None
 
 
 def scan_decision_slas_once(
@@ -125,7 +163,10 @@ def scan_decision_slas_once(
             if level > int(row.sla_escalation_level or 0):
                 row.sla_escalation_level = level
                 row.sla_last_notified_at = now
-                if not row.assigned_to or level >= manual_after_level:
+                target_id, target = _escalation_target(db, row, level)
+                if target_id:
+                    row.assigned_to = target_id
+                elif not row.assigned_to or level >= manual_after_level:
                     admin = _fallback_admin(db)
                     if admin is not None:
                         row.assigned_to = admin.id
@@ -143,6 +184,7 @@ def scan_decision_slas_once(
                         "due_at": row.sla_due_at.isoformat(),
                         "assigned_to": row.assigned_to,
                         "action_mode": row.action_mode,
+                        "escalation_target": target,
                     },
                 )
                 _queue_notification(

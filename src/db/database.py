@@ -127,6 +127,8 @@ _LIGHT_COLUMN_MIGRATIONS = {
         ("auto_generated", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ("approval_chain_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("approval_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("sla_snapshot_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("escalation_snapshot_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("current_approval_step", "INTEGER NOT NULL DEFAULT 0"),
         ("execution_adapter", "VARCHAR(80)"),
         ("execution_payload_json", "TEXT NOT NULL DEFAULT '{}'"),
@@ -151,6 +153,12 @@ _LIGHT_COLUMN_MIGRATIONS = {
         ("shift_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("escalation_json", "TEXT NOT NULL DEFAULT '[]'"),
         ("status", "VARCHAR(20) NOT NULL DEFAULT 'active'"),
+    ],
+    "agent_runs": [
+        ("case_id", "VARCHAR(36)"),
+    ],
+    "agent_delegations": [
+        ("run_id", "VARCHAR(36)"),
     ],
     "knowledge_base_members": [
         ("source_group_id", "VARCHAR(36)"),

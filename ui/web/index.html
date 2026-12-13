@@ -420,6 +420,35 @@
                 <select id="agent-kb" class="form-control" required></select>
                 <label class="form-label" for="agent-instructions">工作说明</label>
                 <textarea id="agent-instructions" class="form-control" rows="4" maxlength="4000"></textarea>
+                <div class="agent-policy-grid">
+                    <label class="form-label" for="agent-role-code">岗位编码
+                        <input id="agent-role-code" class="form-control" maxlength="80" placeholder="例如 purchase-reviewer">
+                    </label>
+                    <label class="form-label" for="agent-department">所属部门
+                        <input id="agent-department" class="form-control" maxlength="100" placeholder="例如 procurement">
+                    </label>
+                    <label class="form-label" for="agent-status">运行状态
+                        <select id="agent-status" class="form-control">
+                            <option value="active">active · 可运行</option>
+                            <option value="paused">paused · 暂停接单</option>
+                            <option value="retired">retired · 已停用</option>
+                        </select>
+                    </label>
+                </div>
+                <details class="agent-policy-details" open>
+                    <summary>岗位边界、SLA、预算、班次与升级路径</summary>
+                    <p class="settings-hint">下列配置使用 JSON；岗位边界支持 departments、decision_types、source_channels、allowed_action_modes、max_amount。</p>
+                    <label class="form-label" for="agent-scope">岗位范围</label>
+                    <textarea id="agent-scope" class="form-control" rows="5" spellcheck="false">{}</textarea>
+                    <label class="form-label" for="agent-sla">员工 SLA</label>
+                    <textarea id="agent-sla" class="form-control" rows="4" spellcheck="false">{"hours_by_risk":{"low":72,"medium":24,"high":8,"critical":2}}</textarea>
+                    <label class="form-label" for="agent-budget">成本与并发预算</label>
+                    <textarea id="agent-budget" class="form-control" rows="5" spellcheck="false">{}</textarea>
+                    <label class="form-label" for="agent-shift">班次</label>
+                    <textarea id="agent-shift" class="form-control" rows="4" spellcheck="false">{}</textarea>
+                    <label class="form-label" for="agent-escalation">升级路径</label>
+                    <textarea id="agent-escalation" class="form-control" rows="5" spellcheck="false">[]</textarea>
+                </details>
                 <fieldset class="agent-tools-fieldset">
                     <legend>工具</legend>
                     <div id="agent-tools" class="agent-tools"></div>

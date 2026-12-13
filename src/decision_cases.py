@@ -129,6 +129,8 @@ def decision_case_to_dict(
         "auto_generated": bool(row.auto_generated),
         "approval_chain": _load_list(row.approval_chain_json),
         "approval_snapshot": _load_dict(row.approval_snapshot_json),
+        "sla_snapshot": _load_dict(row.sla_snapshot_json),
+        "escalation_chain": _load_list(row.escalation_snapshot_json),
         "current_approval_step": int(row.current_approval_step or 0),
         "sla_due_at": _iso(row.sla_due_at),
         "sla_overdue": bool(
@@ -392,6 +394,40 @@ def _normalize_approval_chain(
     return normalized
 
 
+def _normalize_escalation_chain(
+    supplied: Optional[Sequence[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Freeze the employee escalation route at case intake time."""
+    normalized: List[Dict[str, Any]] = []
+    for index, raw in enumerate(supplied or []):
+        if not isinstance(raw, dict):
+            continue
+        try:
+            level = int(raw.get("level") or index + 1)
+        except (TypeError, ValueError):
+            level = index + 1
+        assigned_to = str(raw.get("assigned_to") or raw.get("user_id") or "").strip()
+        department = str(raw.get("department") or "").strip()
+        if not assigned_to and not department:
+            continue
+        role = str(raw.get("required_role") or "editor").strip().lower()
+        if role not in ROLE_LEVEL:
+            role = "editor"
+        normalized.append(
+            {
+                "level": max(1, level),
+                "assigned_to": assigned_to or None,
+                "department": department or None,
+                "required_role": role,
+                "label": str(raw.get("label") or f"第 {max(1, level)} 级升级")[:100],
+            }
+        )
+        if len(normalized) >= 20:
+            break
+    normalized.sort(key=lambda item: (int(item["level"]), str(item.get("department") or "")))
+    return normalized
+
+
 def create_decision_case(
     db: Session,
     *,
@@ -420,6 +456,8 @@ def create_decision_case(
     cost_amount: float = 0.0,
     token_usage: Optional[Dict[str, Any]] = None,
     approval_chain: Optional[Sequence[Dict[str, Any]]] = None,
+    sla_snapshot: Optional[Dict[str, Any]] = None,
+    escalation_chain: Optional[Sequence[Dict[str, Any]]] = None,
     source_event_id: Optional[str] = None,
     source_channel: str = "manual",
     auto_generated: bool = False,
@@ -473,6 +511,7 @@ def create_decision_case(
         if requires_approval
         else []
     )
+    escalation_snapshot = _normalize_escalation_chain(escalation_chain)
     status = "pending_review" if requires_approval else "approved"
     row = DecisionCase(
         created_by=created_by,
@@ -513,6 +552,8 @@ def create_decision_case(
                 "steps": chain,
             }
         ),
+        sla_snapshot_json=_json(sla_snapshot or {}),
+        escalation_snapshot_json=_json(escalation_snapshot),
         current_approval_step=0,
         execution_adapter=(execution_adapter or "").strip()[:80] or None,
         execution_payload_json=_json(execution_payload or {}),
@@ -545,6 +586,8 @@ def create_decision_case(
             "action_mode": action_mode,
             "visibility": visibility,
             "approval_chain": chain,
+            "sla_snapshot": sla_snapshot or {},
+            "escalation_chain": escalation_snapshot,
             "source_channel": row.source_channel,
             "auto_generated": auto_generated,
         },

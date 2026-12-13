@@ -8,6 +8,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from src.agent_runs import (
+    AgentPolicyError,
+    agent_escalation_chain,
+    enforce_agent_request_policy,
+    enforce_digital_employee_policy,
+    fail_running_runs_for_trigger,
+    link_agent_runs_to_case,
+    resolve_agent_sla,
+    run_usage_summary,
+)
 from src.db.database import get_db
 from src.db.models import DecisionCase, DecisionShare, SavedAgent, User, WorkflowTask
 from src.decision_auto import create_decision_from_event
@@ -69,6 +79,7 @@ class DecisionCaseCreate(BaseModel):
     cost_budget_amount: Optional[float] = Field(None, ge=0)
     currency: str = Field("CNY", min_length=3, max_length=8)
     approval_chain: List[Dict[str, Any]] = Field(default_factory=list, max_length=10)
+    escalation_chain: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
     source_event_id: Optional[str] = Field(None, max_length=128)
     source_channel: str = Field("manual", max_length=40)
     execution_adapter: Optional[str] = Field(None, max_length=80)
@@ -97,6 +108,7 @@ class DecisionEventIntake(BaseModel):
     cost_budget_amount: Optional[float] = Field(None, ge=0)
     currency: str = Field("CNY", min_length=3, max_length=8)
     approval_chain: List[Dict[str, Any]] = Field(default_factory=list, max_length=10)
+    escalation_chain: List[Dict[str, Any]] = Field(default_factory=list, max_length=20)
     source_channel: str = Field("event_api", max_length=40)
     top_k: int = Field(8, ge=1, le=30)
     execution_adapter: Optional[str] = Field(None, max_length=80)
@@ -233,6 +245,28 @@ def api_create_decision_case(
         db, current_user, kb_id=body.kb_id, agent_id=body.agent_id, assigned_to=body.assigned_to
     )
     try:
+        agent = (
+            db.query(SavedAgent).filter(SavedAgent.id == body.agent_id).first()
+            if body.agent_id
+            else None
+        )
+        escalation_chain = body.escalation_chain
+        if agent is not None:
+            enforce_digital_employee_policy(agent, current_user)
+            enforce_agent_request_policy(
+                agent,
+                decision_type=body.decision_type,
+                amount=body.amount,
+                action_mode=body.action_mode,
+                source_channel=body.source_channel,
+            )
+            if not escalation_chain:
+                escalation_chain = agent_escalation_chain(agent)
+        sla_due_at, sla_snapshot = resolve_agent_sla(
+            agent,
+            risk_level=body.risk_level,
+            requested_due_at=body.sla_due_at,
+        )
         row = create_decision_case(
             db,
             created_by=current_user.id,
@@ -251,20 +285,22 @@ def api_create_decision_case(
             recommendation=body.recommendation,
             decision_basis=body.decision_basis,
             requires_approval=body.requires_approval,
-            sla_due_at=body.sla_due_at,
+            sla_due_at=sla_due_at,
             visibility=body.visibility,
             department=body.department or current_user.department,
             amount=body.amount,
             currency=body.currency,
             cost_budget_amount=body.cost_budget_amount,
             approval_chain=body.approval_chain,
+            sla_snapshot=sla_snapshot,
+            escalation_chain=escalation_chain,
             source_event_id=body.source_event_id,
             source_channel=body.source_channel,
             execution_adapter=body.execution_adapter,
             execution_payload=body.execution_payload,
             execution_idempotency_key=body.execution_idempotency_key,
         )
-    except DecisionCaseError as exc:
+    except (DecisionCaseError, AgentPolicyError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     _audit(
         db,
@@ -298,34 +334,99 @@ def api_intake_decision_event(
                 event_summary=body.event_summary,
                 amount=body.amount,
                 decision_type=body.decision_type,
+                action_mode=body.action_mode,
+                source_channel=body.source_channel,
+                trigger_ref=body.source_event_id,
                 explicit_agent_ids=body.collaboration_agent_ids,
             )
             draft = result.draft
+            selected_agent_id = (
+                body.agent_id
+                or (result.delegations[0].from_agent_id if result.delegations else None)
+            )
+            selected_agent = (
+                db.query(SavedAgent).filter(SavedAgent.id == selected_agent_id).first()
+                if selected_agent_id
+                else None
+            )
+            case_kb_id = body.kb_id or (selected_agent.kb_id if selected_agent else None)
+            risk_level = body.risk_level or draft.risk_level
+            usage = run_usage_summary(db, result.run_ids)
+            ranked_slas = []
+            member_ids = {
+                str(item.to_agent_id)
+                for item in result.delegations
+                if item.to_agent_id
+            }
+            if selected_agent_id:
+                member_ids.add(str(selected_agent_id))
+            for member_id in member_ids:
+                member = db.query(SavedAgent).filter(SavedAgent.id == member_id).first()
+                if member is None:
+                    continue
+                member_due, member_snapshot = resolve_agent_sla(
+                    member,
+                    risk_level=risk_level,
+                    requested_due_at=body.sla_due_at,
+                )
+                member_snapshot["employee_name"] = member.name
+                ranked_slas.append((member_due, member_snapshot))
+            if ranked_slas:
+                sla_due_at = min(item[0] for item in ranked_slas)
+                sla_snapshot = {
+                    "source": "employee_collaboration",
+                    "risk_level": risk_level,
+                    "due_at": sla_due_at.isoformat(),
+                    "members": [item[1] for item in ranked_slas],
+                }
+            else:
+                sla_due_at, sla_snapshot = resolve_agent_sla(
+                    None,
+                    risk_level=risk_level,
+                    requested_due_at=body.sla_due_at,
+                )
+            action_mode = body.action_mode
+            if (
+                body.cost_budget_amount is not None
+                and float(body.cost_budget_amount) > 0
+                and float(usage["cost_amount"]) > float(body.cost_budget_amount)
+            ):
+                risk_level = "high"
+                action_mode = "manual"
+            escalation_chain = body.escalation_chain or agent_escalation_chain(selected_agent)
             row = create_decision_case(
                 db,
                 created_by=current_user.id,
                 assigned_to=body.assigned_to,
-                kb_id=body.kb_id,
-                agent_id=body.agent_id or result.delegations[0].from_agent_id if result.delegations else body.agent_id,
+                kb_id=case_kb_id,
+                agent_id=selected_agent_id,
                 title=body.title or body.event_summary[:200] or "协作业务决策",
                 decision_type=body.decision_type,
                 question=body.question,
                 event_summary=body.event_summary,
-                risk_level=body.risk_level or draft.risk_level,
-                action_mode=body.action_mode,
+                risk_level=risk_level,
+                action_mode=action_mode,
                 impact=body.impact,
                 evidence=draft.evidence,
                 options=draft.options,
                 recommendation=draft.recommendation,
                 decision_basis=draft.decision_basis,
                 requires_approval=body.requires_approval,
-                sla_due_at=body.sla_due_at,
-                visibility=body.visibility or ("knowledge_base" if body.kb_id else "private"),
+                sla_due_at=sla_due_at,
+                visibility=body.visibility or ("knowledge_base" if case_kb_id else "private"),
                 department=body.department or current_user.department,
                 amount=body.amount,
                 currency=body.currency,
                 cost_budget_amount=body.cost_budget_amount,
+                cost_amount=float(usage["cost_amount"]),
+                token_usage={
+                    "input_tokens": usage["input_tokens"],
+                    "output_tokens": usage["output_tokens"],
+                    "total_tokens": usage["total_tokens"],
+                },
                 approval_chain=body.approval_chain,
+                sla_snapshot=sla_snapshot,
+                escalation_chain=escalation_chain,
                 source_event_id=body.source_event_id,
                 source_channel=body.source_channel,
                 auto_generated=True,
@@ -333,14 +434,41 @@ def api_intake_decision_event(
                 execution_payload=body.execution_payload,
                 execution_idempotency_key=body.idempotency_key,
             )
+            link_agent_runs_to_case(
+                db,
+                run_ids=result.run_ids,
+                case_id=row.id,
+            )
         else:
             payload = body.model_dump()
             payload["risk_level"] = body.risk_level
             payload["visibility"] = body.visibility
             row = create_decision_from_event(db, user=current_user, body=payload)
-    except (DecisionCaseError, ValueError) as exc:
+    except (DecisionCaseError, AgentPolicyError, ValueError) as exc:
+        for trigger_type in ("decision_intake", "decision_collaboration"):
+            try:
+                fail_running_runs_for_trigger(
+                    db,
+                    trigger_type=trigger_type,
+                    trigger_ref=body.source_event_id,
+                    error_code="decision_intake_rejected",
+                    error_summary=str(exc),
+                )
+            except Exception:  # noqa: BLE001 - original request error takes precedence
+                db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
+        for trigger_type in ("decision_intake", "decision_collaboration"):
+            try:
+                fail_running_runs_for_trigger(
+                    db,
+                    trigger_type=trigger_type,
+                    trigger_ref=body.source_event_id,
+                    error_code="decision_intake_failed",
+                    error_summary=f"{type(exc).__name__}: {exc}",
+                )
+            except Exception:  # noqa: BLE001 - preserve the original failure
+                db.rollback()
         raise HTTPException(status_code=503, detail="事件已收到，但决策生成失败，请稍后重试") from exc
     _audit(
         db,

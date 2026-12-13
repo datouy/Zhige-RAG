@@ -278,7 +278,7 @@ class ReActAgent:
         return res
 
     # ------------------------------------------------------------------
-    def _build_system_prompt(self) -> str:
+    def _build_system_prompt(self, suffix: str = "") -> str:
         tool_list = self.tools.list_tools()
         names = self.tools.list_names()
         from datetime import datetime
@@ -290,9 +290,11 @@ class ReActAgent:
         )
         if self.system_prompt:
             prompt += f"\n\n当前 Agent 的额外工作说明：\n{self.system_prompt}"
+        if suffix:
+            prompt += f"\n\n本次请求约束：\n{suffix.strip()}"
         return prompt
 
-    def _build_fc_system_prompt(self) -> str:
+    def _build_fc_system_prompt(self, suffix: str = "") -> str:
         from datetime import datetime
 
         prompt = FC_SYSTEM_PROMPT.format(
@@ -300,18 +302,43 @@ class ReActAgent:
         )
         if self.system_prompt:
             prompt += f"\n\n当前 Agent 的额外工作说明：\n{self.system_prompt}"
+        if suffix:
+            prompt += f"\n\n本次请求约束：\n{suffix.strip()}"
         return prompt
 
     def _supports_function_calling(self) -> bool:
         return callable(getattr(self.llm, "chat_with_tools", None))
 
-    def run(self, query: str, stream: bool = True) -> Iterator[Dict[str, Any]]:
+    def run(
+        self,
+        query: str,
+        stream: bool = True,
+        generation: Optional[Any] = None,
+        prompt_suffix: str = "",
+    ) -> Iterator[Dict[str, Any]]:
+        """Run one request with optional per-request generation and prompt limits."""
         if self._supports_function_calling():
-            yield from self._run_fc(query, stream=stream)
+            yield from self._run_fc(
+                query,
+                stream=stream,
+                generation=generation,
+                prompt_suffix=prompt_suffix,
+            )
         else:
-            yield from self._run_text_react(query, stream=stream)
+            yield from self._run_text_react(
+                query,
+                stream=stream,
+                generation=generation,
+                prompt_suffix=prompt_suffix,
+            )
 
-    def _run_fc(self, query: str, stream: bool = True) -> Iterator[Dict[str, Any]]:
+    def _run_fc(
+        self,
+        query: str,
+        stream: bool = True,
+        generation: Optional[Any] = None,
+        prompt_suffix: str = "",
+    ) -> Iterator[Dict[str, Any]]:
         self.history = []
         tools_used: List[str] = []
         if not query or not isinstance(query, str):
@@ -327,7 +354,7 @@ class ReActAgent:
         tool_names = self.tools.list_names()
         schemas = self.tools.to_openai_schemas()
         msgs: List[Dict[str, Any]] = [
-            {"role": "system", "content": self._build_fc_system_prompt()},
+            {"role": "system", "content": self._build_fc_system_prompt(prompt_suffix)},
             {"role": "user", "content": query.strip()},
         ]
         steps = 0
@@ -335,17 +362,40 @@ class ReActAgent:
             for step_idx in range(self.max_steps):
                 steps = step_idx + 1
                 try:
-                    resp = self.llm.chat_with_tools(msgs, schemas)
+                    llm_started = time.perf_counter()
+                    resp = self.llm.chat_with_tools(msgs, schemas, generation=generation)
+                    llm_ms = round((time.perf_counter() - llm_started) * 1000.0, 2)
                 except Exception as exc:
                     msg = str(exc)
                     if "tool" in msg.lower() or "function" in msg.lower() or "400" in msg or "422" in msg:
                         logger.warning("FC不可用回退文本ReAct: %s", exc)
-                        yield from self._run_text_react(query, stream=stream)
+                        yield from self._run_text_react(
+                            query,
+                            stream=stream,
+                            generation=generation,
+                            prompt_suffix=prompt_suffix,
+                        )
                         return
                     raise
+                yield {
+                    "event": "llm",
+                    "data": {
+                        "step": steps,
+                        "mode": "function_calling",
+                        "latency_ms": llm_ms,
+                        "input_chars": sum(len(str(item.get("content") or "")) for item in msgs),
+                        "output_chars": len(resp.get("content") or "") if isinstance(resp, dict) else len(str(resp)),
+                        "tool_call_count": len((resp.get("tool_calls") or [])) if isinstance(resp, dict) else 0,
+                    },
+                }
                 if isinstance(resp, str):
                     logger.warning("FC返回str回退文本ReAct")
-                    yield from self._run_text_react(query, stream=stream)
+                    yield from self._run_text_react(
+                        query,
+                        stream=stream,
+                        generation=generation,
+                        prompt_suffix=prompt_suffix,
+                    )
                     return
                 content = (resp.get("content") or "").strip()
                 calls = resp.get("tool_calls") or []
@@ -383,7 +433,11 @@ class ReActAgent:
                     msgs.append({"role": "assistant", "content": content or "", "tool_calls": [{"id": tc.get("id", name), "type": "function", "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]})
                     msgs.append({"role": "tool", "tool_call_id": tc.get("id", name), "name": name, "content": obs})
             try:
-                end = self.llm.chat(msgs + [{"role": "user", "content": "请综合以上工具结果，给出最终中文回答。"}], stream=False)
+                end = self.llm.chat(
+                    msgs + [{"role": "user", "content": "请综合以上工具结果，给出最终中文回答。"}],
+                    generation=generation,
+                    stream=False,
+                )
             except Exception:
                 end = "抱歉，Agent 达到最大步数仍未得出最终结论。"
             if not isinstance(end, str):
@@ -394,7 +448,12 @@ class ReActAgent:
             yield {"event": "done", "data": {"steps": steps, "tools_used": tools_used, "answer": end.strip(), "truncated": True}}
         except Exception:
             logger.exception("FC链路失败回退文本ReAct")
-            yield from self._run_text_react(query, stream=stream)
+            yield from self._run_text_react(
+                query,
+                stream=stream,
+                generation=generation,
+                prompt_suffix=prompt_suffix,
+            )
             return
 
     def _ensure_llm_loaded(self) -> None:
@@ -412,7 +471,13 @@ class ReActAgent:
                 pass
 
     # ------------------------------------------------------------------
-    def _run_text_react(self, query: str, stream: bool = True) -> Iterator[Dict[str, Any]]:
+    def _run_text_react(
+        self,
+        query: str,
+        stream: bool = True,
+        generation: Optional[Any] = None,
+        prompt_suffix: str = "",
+    ) -> Iterator[Dict[str, Any]]:
         """文本 ReAct 路线（LocalLLM / 不支持 tools 时的兜底）。"""
         self.history = []
         tools_used: List[str] = []
@@ -440,7 +505,7 @@ class ReActAgent:
         self._ensure_llm_loaded()
 
         tool_names = self.tools.list_names()
-        sys_prompt = self._build_system_prompt()
+        sys_prompt = self._build_system_prompt(prompt_suffix)
         scratchpad = (
             "用户问题："
             + query.strip()
@@ -475,7 +540,9 @@ class ReActAgent:
             ]
 
             try:
-                llm_out = self.llm.chat(messages, stream=False)
+                llm_started = time.perf_counter()
+                llm_out = self.llm.chat(messages, generation=generation, stream=False)
+                llm_ms = round((time.perf_counter() - llm_started) * 1000.0, 2)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("LLM 调用失败")
                 yield {"event": "error", "data": f"LLM 调用失败: {exc}"}
@@ -483,6 +550,17 @@ class ReActAgent:
 
             if not isinstance(llm_out, str):
                 llm_out = str(llm_out)
+
+            yield {
+                "event": "llm",
+                "data": {
+                    "step": steps,
+                    "mode": "text_react",
+                    "latency_ms": llm_ms,
+                    "input_chars": sum(len(str(item.get("content") or "")) for item in messages),
+                    "output_chars": len(llm_out),
+                },
+            }
 
             parsed = _parse_llm_output(llm_out)
 
@@ -578,7 +656,7 @@ class ReActAgent:
 
         # 5) 超过 max_steps 仍未给出 Final Answer → 截断
         try:
-            fallback = self._summarize_fallback(scratchpad, tool_names)
+            fallback = self._summarize_fallback(scratchpad, tool_names, generation=generation)
         except Exception as exc:  # noqa: BLE001
             logger.warning("生成截断 fallback 失败：%s", exc)
             fallback = "抱歉，Agent 达到最大步数仍未得出最终结论。"
@@ -623,7 +701,12 @@ class ReActAgent:
                 return str(content)
         return f"[error] {result.error or '未知错误'}"
 
-    def _summarize_fallback(self, scratchpad: str, tool_names: List[str]) -> str:
+    def _summarize_fallback(
+        self,
+        scratchpad: str,
+        tool_names: List[str],
+        generation: Optional[Any] = None,
+    ) -> str:
         """超过 max_steps 时的兜底：让 LLM 综合已用工具结果给一个简洁回答。"""
         summary_messages = [
             {
@@ -639,7 +722,7 @@ class ReActAgent:
             },
         ]
         try:
-            text = self.llm.chat(summary_messages, stream=False)
+            text = self.llm.chat(summary_messages, generation=generation, stream=False)
         except Exception as exc:  # noqa: BLE001
             logger.warning("fallback LLM 调用失败: %s", exc)
             return "Agent 达到最大步数仍未得出最终结论。"

@@ -94,7 +94,12 @@ def _normalize_args(values: List[str]) -> List[str]:
 
 def _discover(server: MCPServer) -> List[Dict[str, Any]]:
     timeout = float(os.getenv("MCP_TIMEOUT_SECONDS", "20"))
-    return discover_mcp_tools(server.command, _server_args(server), timeout=timeout)
+    return discover_mcp_tools(
+        server.command,
+        _server_args(server),
+        timeout=timeout,
+        pool_key=server.id,
+    )
 
 
 def _public_tools(server: MCPServer, tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

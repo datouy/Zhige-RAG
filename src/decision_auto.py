@@ -1,16 +1,22 @@
 """Turn an inbound business event into a grounded decision draft."""
 from __future__ import annotations
 
-import json
 import os
 import re
 from dataclasses import dataclass
-from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from src.db.models import CostLedger, DecisionCase, KnowledgeBase, SavedAgent, User
+from src.agent_runs import (
+    agent_escalation_chain,
+    enforce_agent_request_policy,
+    estimate_run_cost,
+    finish_agent_run,
+    resolve_agent_sla,
+    start_agent_run,
+)
+from src.db.models import DecisionCase, KnowledgeBase, SavedAgent, User
 from src.decision_cases import create_decision_case
 from src.utils import utcnow
 
@@ -202,40 +208,64 @@ def create_decision_from_event(
 
             enforce_digital_employee_policy(agent, user)
             enforce_agent_budget(db, agent, user)
-    draft = generate_decision_draft(
-        user=user,
-        question=str(body.get("question") or ""),
-        event_summary=str(body.get("event_summary") or ""),
-        kb=kb,
-        agent=agent,
-        amount=body.get("amount"),
-        decision_type=str(body.get("decision_type") or ""),
-        pipeline=pipeline,
-        top_k=int(body.get("top_k") or 8),
-    )
-    risk = str(body.get("risk_level") or draft.risk_level).lower()
-    sla_due_at = body.get("sla_due_at")
-    if sla_due_at is None:
-        hours = {"low": 72, "medium": 24, "high": 8, "critical": 2}.get(risk, 24)
-        sla_due_at = utcnow() + timedelta(hours=hours)
-    visibility = body.get("visibility") or ("knowledge_base" if kb else "private")
-    from src.agent_runs import estimate_tokens
-
-    input_tokens = estimate_tokens(
-        f"{body.get('event_summary') or ''}\n{body.get('question') or ''}"
-    )
-    output_tokens = estimate_tokens(draft.recommendation)
-    agent_budget = {}
+    run = None
     if agent is not None:
-        try:
-            agent_budget = json.loads(agent.cost_budget_json or "{}")
-        except (TypeError, ValueError):
-            agent_budget = {}
-    cost_amount = round(
-        input_tokens / 1000 * float(agent_budget.get("input_cost_per_1k") or 0.0)
-        + output_tokens / 1000 * float(agent_budget.get("output_cost_per_1k") or 0.0),
-        6,
+        enforce_agent_request_policy(
+            agent,
+            decision_type=str(body.get("decision_type") or ""),
+            amount=body.get("amount"),
+            action_mode=str(body.get("action_mode") or "assisted"),
+            source_channel=str(body.get("source_channel") or "event_api"),
+        )
+        run = start_agent_run(
+            db,
+            user=user,
+            agent=agent,
+            kb_id=kb.id if kb else None,
+            input_text=f"{body.get('event_summary') or ''}\n{body.get('question') or ''}",
+            trigger_type="decision_intake",
+            trigger_ref=source_event_id or None,
+            metadata={"decision_type": body.get("decision_type") or "business_event"},
+        )
+    try:
+        draft = generate_decision_draft(
+            user=user,
+            question=str(body.get("question") or ""),
+            event_summary=str(body.get("event_summary") or ""),
+            kb=kb,
+            agent=agent,
+            amount=body.get("amount"),
+            decision_type=str(body.get("decision_type") or ""),
+            pipeline=pipeline,
+            top_k=int(body.get("top_k") or 8),
+        )
+    except Exception as exc:
+        if run is not None:
+            try:
+                finish_agent_run(
+                    db,
+                    run=run,
+                    events=[],
+                    status="failed",
+                    error_code="decision_intake_failed",
+                    error_summary=f"{type(exc).__name__}: {exc}",
+                )
+            except Exception:
+                db.rollback()
+        raise
+    risk = str(body.get("risk_level") or draft.risk_level).lower()
+    sla_due_at, sla_snapshot = resolve_agent_sla(
+        agent,
+        risk_level=risk,
+        requested_due_at=body.get("sla_due_at"),
     )
+    visibility = body.get("visibility") or ("knowledge_base" if kb else "private")
+    input_tokens, output_tokens, cost_amount = estimate_run_cost(
+        agent,
+        f"{body.get('event_summary') or ''}\n{body.get('question') or ''}",
+        draft.recommendation,
+    )
+    requested_action_mode = str(body.get("action_mode") or "assisted")
     cost_budget_amount = body.get("cost_budget_amount")
     if (
         cost_budget_amount is not None
@@ -243,6 +273,13 @@ def create_decision_from_event(
         and cost_amount > float(cost_budget_amount)
     ):
         risk = "high"
+    if agent is not None:
+        from src.agent_runs import _load_dict
+
+        max_cost = float(_load_dict(agent.cost_budget_json).get("max_cost_per_run") or 0.0)
+        if max_cost > 0 and cost_amount > max_cost:
+            risk = "high"
+            requested_action_mode = "manual"
     row = create_decision_case(
         db,
         created_by=user.id,
@@ -257,7 +294,7 @@ def create_decision_from_event(
         action_mode=(
             "manual"
             if cost_budget_amount is not None and float(cost_budget_amount) > 0 and cost_amount > float(cost_budget_amount)
-            else str(body.get("action_mode") or "assisted")
+            else requested_action_mode
         ),
         impact=body.get("impact"),
         evidence=draft.evidence,
@@ -278,6 +315,8 @@ def create_decision_from_event(
             "total_tokens": input_tokens + output_tokens,
         },
         approval_chain=body.get("approval_chain"),
+        sla_snapshot=sla_snapshot,
+        escalation_chain=body.get("escalation_chain") or agent_escalation_chain(agent),
         source_event_id=source_event_id or None,
         source_channel=str(body.get("source_channel") or "event_api"),
         auto_generated=True,
@@ -285,25 +324,30 @@ def create_decision_from_event(
         execution_payload=body.get("execution_payload"),
         execution_idempotency_key=body.get("idempotency_key"),
     )
-    db.add(
-        CostLedger(
+    if run is not None:
+        finished = finish_agent_run(
+            db,
+            run=run,
+            events=[
+                {
+                    "event": "done",
+                    "data": {
+                        "answer": draft.recommendation,
+                        "evidence": draft.evidence,
+                    },
+                }
+            ],
+            answer=draft.recommendation,
+            status="succeeded",
+            evidence=draft.evidence,
+            ledger_kind="decision_intake",
             case_id=row.id,
-            agent_id=agent.id if agent else None,
-            user_id=user.id,
-            department=(agent.department if agent else user.department),
-            kind="decision_intake",
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=input_tokens + output_tokens,
-            cost_amount=cost_amount,
-            details_json=json.dumps(
-                {"decision_type": body.get("decision_type") or "business_event"},
-                ensure_ascii=False,
-            ),
         )
-    )
-    db.commit()
-    db.refresh(row)
+        if finished.status == "blocked":
+            row.risk_level = "high"
+            row.action_mode = "manual"
+            db.commit()
+            db.refresh(row)
     return row
 
 

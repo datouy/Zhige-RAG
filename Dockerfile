@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Install Python dependencies
 COPY requirements.lock.txt .
 RUN pip install --no-cache-dir --user -r requirements.lock.txt
+RUN pip install --no-cache-dir --user "uv>=0.9"
 
 # ---- Stage 2: Runtime ----
 FROM python:3.11-slim
@@ -45,7 +46,11 @@ USER appuser
 # Set Python path
 ENV PATH=/home/appuser/.local/bin:$PATH \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    UV_CACHE_DIR=/home/appuser/.cache/uv
+
+RUN uvx mcp-server-git==2026.12.11 --help >/dev/null \
+    && uvx mcp-server-fetch==2026.12.11 --help >/dev/null
 
 # Expose port
 EXPOSE 8000

@@ -595,6 +595,9 @@ class DecisionCase(Base):
     # 审批链是创建时的快照。后续修改规则不能改变已经开始的审批。
     approval_chain_json = Column(Text, default="[]", nullable=False)
     approval_snapshot_json = Column(Text, default="{}", nullable=False)
+    # 员工 SLA 与升级路径同样在受理时冻结，避免员工配置变更影响在途案例。
+    sla_snapshot_json = Column(Text, default="{}", nullable=False)
+    escalation_snapshot_json = Column(Text, default="[]", nullable=False)
     current_approval_step = Column(Integer, default=0, nullable=False)
     reviewed_by = Column(String(36), nullable=True)
     reviewed_at = Column(DateTime, nullable=True)
@@ -725,6 +728,7 @@ class AgentRun(Base):
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     agent_id = Column(String(36), nullable=True, index=True)
     user_id = Column(String(36), nullable=False, index=True)
+    case_id = Column(String(36), nullable=True, index=True)
     kb_id = Column(String(36), nullable=True, index=True)
     session_id = Column(String(36), nullable=True, index=True)
     trigger_type = Column(String(40), default="chat", nullable=False, index=True)
@@ -748,6 +752,7 @@ class AgentRun(Base):
 
     __table_args__ = (
         Index("ix_agent_run_agent_started", "agent_id", "started_at"),
+        Index("ix_agent_run_case_started", "case_id", "started_at"),
         Index("ix_agent_run_status_started", "status", "started_at"),
     )
 
@@ -783,6 +788,7 @@ class AgentDelegation(Base):
     __tablename__ = "agent_delegations"
 
     id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    run_id = Column(String(36), nullable=True, index=True)
     parent_run_id = Column(String(36), nullable=True, index=True)
     case_id = Column(String(36), nullable=True, index=True)
     from_agent_id = Column(String(36), nullable=True, index=True)

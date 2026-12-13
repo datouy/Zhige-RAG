@@ -12,6 +12,12 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
 
+from src.agent_runs import (
+    enforce_agent_request_policy,
+    enforce_digital_employee_policy,
+    finish_agent_run,
+    start_agent_run,
+)
 from src.db.models import AgentDelegation, SavedAgent, User
 from src.decision_auto import DecisionDraft, generate_decision_draft
 from src.utils import utcnow
@@ -28,6 +34,7 @@ class WorkItem:
 class CollaborationResult:
     draft: DecisionDraft
     delegations: List[AgentDelegation] = field(default_factory=list)
+    run_ids: List[str] = field(default_factory=list)
     conflicts: List[Dict[str, Any]] = field(default_factory=list)
     final_owner: Optional[str] = None
 
@@ -93,6 +100,9 @@ def collaborate_on_decision(
     event_summary: str = "",
     amount: Optional[float] = None,
     decision_type: str = "",
+    action_mode: str = "assisted",
+    source_channel: str = "decision_collaboration",
+    trigger_ref: str = "",
     explicit_agent_ids: Optional[Iterable[str]] = None,
     pipeline: Any = None,
 ) -> CollaborationResult:
@@ -109,33 +119,11 @@ def collaborate_on_decision(
         )
         return CollaborationResult(draft=draft, final_owner=user.id)
 
-    # The first agent produces the grounded base draft. This keeps the fallback
-    # useful even when secondary agents time out.
     primary = plan[0].agent
-    try:
-        # generate_decision_draft resolves the KB through the normal permission
-        # boundary when it is omitted; passing it would require an extra query.
-        draft = generate_decision_draft(
-            user=user,
-            question=f"{question}\n协作要求：{plan[0].task}",
-            event_summary=event_summary,
-            agent=primary,
-            amount=amount,
-            decision_type=decision_type,
-            pipeline=pipeline,
-        )
-    except Exception as exc:  # noqa: BLE001
-        draft = DecisionDraft(
-            evidence=[],
-            options=[],
-            recommendation=f"协作主 Agent 未能生成建议：{type(exc).__name__}，请人工处理。",
-            decision_basis="主 Agent 执行失败；系统已保留失败状态，未自动执行业务动作。",
-            risk_level="high",
-            source="multi_agent_fallback",
-        )
-
     delegations: List[AgentDelegation] = []
     findings: List[Dict[str, Any]] = []
+    successful: List[tuple[WorkItem, DecisionDraft]] = []
+    run_ids: List[str] = []
     for item in plan:
         delegation = AgentDelegation(
             from_agent_id=primary.id,
@@ -148,7 +136,32 @@ def collaborate_on_decision(
         db.add(delegation)
         db.flush()
         delegations.append(delegation)
+        run = None
         try:
+            enforce_digital_employee_policy(item.agent, user)
+            enforce_agent_request_policy(
+                item.agent,
+                decision_type=decision_type,
+                amount=amount,
+                action_mode=action_mode,
+                source_channel=source_channel,
+            )
+            run = start_agent_run(
+                db,
+                user=user,
+                agent=item.agent,
+                kb_id=item.agent.kb_id,
+                input_text=f"{event_summary}\n{question}\n{item.task}",
+                trigger_type="decision_collaboration",
+                trigger_ref=trigger_ref or None,
+                metadata={
+                    "decision_type": decision_type,
+                    "delegated_from": primary.id,
+                    "task": item.task,
+                },
+            )
+            run_ids.append(run.id)
+            delegation.run_id = run.id
             result = generate_decision_draft(
                 user=user,
                 question=f"{question}\n请专门完成：{item.task}",
@@ -158,9 +171,33 @@ def collaborate_on_decision(
                 decision_type=decision_type,
                 pipeline=pipeline,
             )
+            finished = finish_agent_run(
+                db,
+                run=run,
+                events=[
+                    {
+                        "event": "done",
+                        "data": {
+                            "answer": result.recommendation,
+                            "evidence": result.evidence,
+                        },
+                    }
+                ],
+                answer=result.recommendation,
+                status="succeeded",
+                evidence=result.evidence,
+                ledger_kind="decision_collaboration",
+            )
+            run = None
+            if finished.status != "succeeded":
+                delegation.status = "blocked"
+                delegation.error_summary = finished.error_summary or finished.error_code
+                delegation.completed_at = utcnow()
+                continue
             delegation.status = "succeeded"
             delegation.output_text = result.recommendation[:16000]
             delegation.completed_at = utcnow()
+            successful.append((item, result))
             findings.append(
                 {
                     "agent_id": item.agent.id,
@@ -170,16 +207,42 @@ def collaborate_on_decision(
                     "evidence": result.evidence,
                 }
             )
+        except Exception as exc:  # noqa: BLE001
+            if run is not None:
+                try:
+                    finish_agent_run(
+                        db,
+                        run=run,
+                        events=[],
+                        status="failed",
+                        error_code="decision_collaboration_failed",
+                        error_summary=f"{type(exc).__name__}: {exc}",
+                        ledger_kind="decision_collaboration",
+                    )
+                except Exception:
+                    db.rollback()
+            delegation.status = "failed"
+            delegation.error_summary = f"{type(exc).__name__}: {exc}"[:2000]
+            delegation.completed_at = utcnow()
+    db.commit()
+
+    if successful:
+        draft = successful[0][1]
+        for item, result in successful:
             for evidence in result.evidence[:5]:
                 enriched = dict(evidence)
                 enriched["agent_id"] = item.agent.id
                 enriched["delegated_task"] = item.task
                 draft.evidence.append(enriched)
-        except Exception as exc:  # noqa: BLE001
-            delegation.status = "failed"
-            delegation.error_summary = f"{type(exc).__name__}: {exc}"[:2000]
-            delegation.completed_at = utcnow()
-    db.commit()
+    else:
+        draft = DecisionDraft(
+            evidence=[],
+            options=[],
+            recommendation="协作数字员工均未能完成岗位任务，请人工处理。",
+            decision_basis="系统已保留每个员工的失败状态，未自动执行业务动作。",
+            risk_level="high",
+            source="multi_agent_fallback",
+        )
 
     # Surface explicit disagreement rather than silently averaging it away.
     conflicts: List[Dict[str, Any]] = []
@@ -206,6 +269,7 @@ def collaborate_on_decision(
     return CollaborationResult(
         draft=draft,
         delegations=delegations,
+        run_ids=run_ids,
         conflicts=conflicts,
         final_owner=user.id,
     )

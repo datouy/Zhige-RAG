@@ -503,6 +503,30 @@ SLA 扫描会创建持久化提醒任务、记录升级事件、把逾期自动�
 预算耗尽或不在班次时，运行会被拒绝。决策完成后，后台任务会自动生成复盘、评估样本、
 规则修订建议；资料不足或结果失败时同时创建知识缺口。
 
+岗位可以通过声明式 JSON 幂等部署。每个文件定义岗位提示词、任务范围、知识库、
+班次、SLA、预算、升级路径、内置工具和 MCP 工具白名单：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/provision_digital_employee.py `
+  config/digital_employees/algorithm_engineer.json `
+  --repository-root F:\project\Dtou\agent\ChineseRAGKB
+```
+
+`--dry-run` 只发现工具并校验配置，不写入数据库。首个生产岗位模板是
+`config/digital_employees/algorithm_engineer.json`，配套 Git、受限网页抓取 MCP 和
+大厂岗位对标说明见 `config/digital_employees/README.md`。
+
+岗位可声明 `response_policy`，为简单查询和复杂方案分别设置中文字符上限；API 会把
+上限转换为本次请求的生成 token 预算并在返回前执行结构边界截断。AgentRun 的
+`timings` 同时记录总耗时、每轮 LLM 耗时、工具耗时和未归类开销，便于持续做 P95 门禁。
+
+部署后可执行生产基线审计；岗位、知识库、任务范围、验收契约、SLA、预算、班次、
+升级路径、MCP 审批和运行指标任一项不合格都会返回非零退出码：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/audit_digital_employee.py --role-code algorithm-engineer
+```
+
 `data/eval/decision_benchmark_v1.jsonl` 提供决策场景基准模板；
 `scripts/evaluate_decisions.py` 输出业务决策与数字员工运营指标，可用于定期门禁：
 
@@ -543,6 +567,9 @@ python scripts/evaluate_decisions.py \
 | `ZHIGE_OIDC_CLIENT_ID` / `ZHIGE_OIDC_CLIENT_SECRET` | OIDC 客户端凭据 | 由身份平台分配 |
 | `ZHIGE_OIDC_REDIRECT_URI` | SSO 回调地址 | 指向 `/api/v1/auth/oidc/callback` |
 | `ZHIGE_DECISION_NOTIFICATION_WEBHOOK` | 决策 SLA/审批通知 webhook | 可接飞书、企微、Slack 或内部网关 |
+| `ZHIGE_TIMEZONE` | 数字员工班次和日/月预算时区 | 默认 `Asia/Shanghai` |
+| `MCP_SESSION_POOL_ENABLED` | 复用同一 MCP 工具的 stdio 会话 | 默认 `1`，降低冷启动延迟 |
+| `MCP_SESSION_POOL_SIZE` | 每个 MCP 服务保留的空闲会话数 | 默认 `2` |
 | `MCP_SANDBOX_MODE` | `auto` / `container` / `process` | 默认优先容器；团队模式拒绝 host process |
 | `INGEST_JOB_BACKEND` | `json` / `database` | 多副本时使用 `database` |
 | `ZHIGE_SESSION_DAYS` | 团队会话有效天数 | 默认 7 |
@@ -607,7 +634,7 @@ curl http://127.0.0.1:8000/api/ready         # DB + Chroma 就绪
 
 ### 检索与回答评估
 
-当前 CI 运行 121 项 Python 回归测试，覆盖率下限为 39%，并另跑 4 个 Chromium
+当前 CI 运行 133 项 Python 回归测试，覆盖率下限为 39%，并另跑 5 个 Chromium
 浏览器 E2E；任何一项失败都会阻断发布。
 
 固定评估流程会先在隔离工作区创建专用评测库。来源文件缺失、集合选错或数据
@@ -816,6 +843,8 @@ Zhige-RAG/
   案例事件账本、SLA 提醒升级、HTTP 业务执行/回执/重试/补偿、Web 与 Streamlit
   决策工作台、AgentRun、数字员工预算与组织学习；SCIM 支持组织组，新增 OIDC SSO、
   集中式入库任务状态与可选多副本部署补丁。CI 覆盖率门槛提高到 39%。
+  后续补齐员工级 SLA/升级快照、决策与多 Agent 协作统一成本台账、岗位声明式部署、
+  算法工程师大厂对标模板及只读 Git/受限网页抓取 MCP。
 - 2026-11-29：评测语料固定并加入来源缺失硬门禁；依赖锁和覆盖率门禁上线；
   PDF 表格/版面坐标与原文预览；复杂问题规则拆解；接入 GitHub、S3、飞书和
   Confluence 增量数据源；核心路由与检索策略完成模块拆分。

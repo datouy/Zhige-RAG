@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import os
+import re
 import threading
 import uuid
 from typing import Any, Dict, List, Optional
@@ -80,7 +82,10 @@ def _load_mcp_tools(user_id: str, allowed_tools: List[str]):
     for server in servers:
         try:
             remote_tools = discover_mcp_tools(
-                server.command, _server_args(server), timeout=timeout
+                server.command,
+                _server_args(server),
+                timeout=timeout,
+                pool_key=server.id,
             )
         except Exception as exc:  # noqa: BLE001 - 离线连接器不应让整个 Agent 无法启动
             logger.warning("加载 MCP 服务 %s 失败: %s", server.id, exc)
@@ -245,6 +250,64 @@ def _with_steps(agent, max_steps: Optional[int]):
     )
 
 
+def _agent_request_controls(
+    agent,
+    saved_agent: Optional[Dict[str, Any]],
+    query: str,
+) -> tuple[Optional[Any], str, Optional[int]]:
+    """Build per-request generation limits without mutating the cached Agent."""
+    scope = (saved_agent or {}).get("scope") or {}
+    policy = scope.get("response_policy") or {}
+    if not policy:
+        return None, "", None
+    simple_limit = max(120, int(policy.get("simple_answer_max_chars") or 600))
+    complex_limit = max(simple_limit, int(policy.get("complex_answer_max_chars") or 1800))
+    explicit_limit = re.search(r"不超过\s*([0-9]{2,4})\s*字", query or "")
+    complex_markers = (
+        "方案", "设计", "评测", "上线", "迁移", "实现", "审查", "分析",
+        "报告", "计划", "风险", "对比", "论文", "架构", "训练", "数据泄漏",
+    )
+    quick_markers = ("快速", "只输出", "简短", "一句话")
+    simple = (
+        len(query or "") < 320
+        and (any(marker in query for marker in quick_markers) or not any(marker in query for marker in complex_markers))
+    )
+    char_limit = simple_limit if simple else complex_limit
+    if explicit_limit:
+        char_limit = max(120, min(complex_limit, int(explicit_limit.group(1))))
+        simple = True
+    # 岗位输出以中文为主，按近似 1 字/ token 限制，给 Markdown 结构留少量余量。
+    max_tokens = max(192, min(2048, int(char_limit) + 64))
+    try:
+        generation = copy.copy(getattr(agent.llm, "gen_cfg", None))
+        if generation is not None:
+            generation.max_new_tokens = max_tokens
+    except Exception:
+        generation = None
+    suffix = (
+        f"本次回答最多 {char_limit} 个中文字符；"
+        "优先给结论、证据和直接可执行项，避免重复岗位通则。"
+    )
+    return generation, suffix, char_limit
+
+
+def _trim_answer_to_budget(answer: str, char_limit: Optional[int]) -> str:
+    if not answer or not char_limit or len(answer) <= char_limit:
+        return answer
+    limit = max(80, char_limit - 1)
+    window = answer[: limit + 1]
+    candidates = [
+        window.rfind("\n\n"),
+        window.rfind("\n"),
+        window.rfind("。"),
+        window.rfind("；"),
+    ]
+    cut = max(candidates)
+    if cut < int(limit * 0.65):
+        cut = limit
+    return window[:cut].rstrip() + "…"
+
+
 def reset_agent_cache(user_id: Optional[str] = None) -> None:
     """清空 Agent 与工具缓存；保存 Agent 或 MCP 变更后调用。"""
     with _agent_lock:
@@ -361,7 +424,15 @@ def agent_chat_sync(
         tools_used: List[str] = []
         answer = ""
         truncated = False
-        for event in agent.run(body.query, stream=False):
+        generation, prompt_suffix, char_limit = _agent_request_controls(
+            agent, saved_agent, body.query
+        )
+        for event in agent.run(
+            body.query,
+            stream=False,
+            generation=generation,
+            prompt_suffix=prompt_suffix,
+        ):
             event_type = event.get("event")
             data = event.get("data")
             events.append({"event": event_type, "data": data})
@@ -380,6 +451,7 @@ def agent_chat_sync(
                     error_summary=str(data),
                 )
                 return {"error": str(data), "events": events}
+        answer = _trim_answer_to_budget(answer, char_limit)
         finish_agent_run(
             db,
             run=run,
@@ -419,6 +491,7 @@ def agent_chat_sync(
 @router.get("/api/v1/agent-runs", tags=["数字员工运营"])
 def list_agent_runs(
     agent_id: Optional[str] = Query(None),
+    case_id: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=200),
     current_user: User = Depends(get_current_user),
@@ -427,6 +500,8 @@ def list_agent_runs(
     query = db.query(AgentRun).filter(AgentRun.user_id == current_user.id)
     if agent_id:
         query = query.filter(AgentRun.agent_id == agent_id)
+    if case_id:
+        query = query.filter(AgentRun.case_id == case_id)
     if status:
         query = query.filter(AgentRun.status == status.strip().lower())
     rows = query.order_by(AgentRun.started_at.desc()).limit(limit).all()
@@ -562,9 +637,25 @@ async def websocket_agent(websocket: WebSocket):
                         user_id, allowed_groups=allowed_groups
                     )
                 agent = _with_steps(agent, max_steps)
-                for event in agent.run(query, stream=True):
+                generation, prompt_suffix, char_limit = _agent_request_controls(
+                    agent, saved_agent, query
+                )
+                for event in agent.run(
+                    query,
+                    stream=True,
+                    generation=generation,
+                    prompt_suffix=prompt_suffix,
+                ):
                     if cancel_event.is_set():
                         break
+                    if event.get("event") == "done":
+                        payload = dict(event)
+                        data = dict(payload.get("data") or {})
+                        data["answer"] = _trim_answer_to_budget(
+                            str(data.get("answer") or ""), char_limit
+                        )
+                        payload["data"] = data
+                        event = payload
                     asyncio.run_coroutine_threadsafe(queue.put(event), loop).result()
             except Exception as exc:  # noqa: BLE001
                 asyncio.run_coroutine_threadsafe(

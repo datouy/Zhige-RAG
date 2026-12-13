@@ -100,6 +100,8 @@ class ChatApp {
             "vision-enabled", "vision-fields", "vision-base-url", "vision-model", "vision-api-key",
             "agents-modal", "agents-list-view", "agents-list", "agent-new", "agent-form",
             "agent-id", "agent-name", "agent-kb", "agent-instructions", "agent-tools",
+            "agent-role-code", "agent-department", "agent-status", "agent-scope", "agent-sla",
+            "agent-budget", "agent-shift", "agent-escalation",
             "agent-form-result", "agent-delete", "agent-cancel", "agent-save",
             "mcp-open", "mcp-modal", "mcp-servers-list", "mcp-form", "mcp-name",
             "mcp-command", "mcp-args", "mcp-form-result",
@@ -2178,7 +2180,7 @@ class ChatApp {
             return `<div class="agent-row ${this.activeAgent?.id === agent.id ? "active" : ""}" data-agent-row="${this.esc(agent.id)}">
                 <button class="agent-select" type="button" data-agent-use="${this.esc(agent.id)}">
                     <span class="agent-name">${this.esc(agent.name)}</span>
-                    <span class="agent-meta">${this.esc(kbName)} · ${agent.allowed_tools.length} 工具</span>
+                    <span class="agent-meta">${this.esc(agent.role_code || "general")} · ${this.esc(agent.department || "未设部门")} · ${this.esc(kbName)} · ${agent.allowed_tools.length} 工具</span>
                 </button>
                 <button class="icon-button agent-edit" type="button" data-agent-edit="${this.esc(agent.id)}" aria-label="编辑 ${this.esc(agent.name)}">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12.5 4 3.5 3.5-8 8H4.5V12z"/><path d="m11 5.5 3.5 3.5"/></svg>
@@ -2233,6 +2235,16 @@ class ChatApp {
         ).join("");
         this.el["agent-kb"].value = source.kb_id || this.currentKb?.id || this.knowledgeBases[0]?.id || "";
         this.el["agent-instructions"].value = source.instructions || "";
+        this.el["agent-role-code"].value = source.role_code || "";
+        this.el["agent-department"].value = source.department || this.currentUser?.department || "";
+        this.el["agent-status"].value = source.status || "active";
+        this.el["agent-scope"].value = JSON.stringify(source.scope || {}, null, 2);
+        this.el["agent-sla"].value = JSON.stringify(source.sla || {
+            hours_by_risk: { low: 72, medium: 24, high: 8, critical: 2 },
+        }, null, 2);
+        this.el["agent-budget"].value = JSON.stringify(source.cost_budget || {}, null, 2);
+        this.el["agent-shift"].value = JSON.stringify(source.shift || {}, null, 2);
+        this.el["agent-escalation"].value = JSON.stringify(source.escalation || [], null, 2);
         this.el["agent-delete"].hidden = !agent;
         this.el["agent-form-result"].textContent = template && !agent ? "模板已填入；保存后会创建你自己的 Agent。" : "";
         this.agentMaxSteps = source.max_steps || 5;
@@ -2286,12 +2298,35 @@ class ChatApp {
         const kbId = this.el["agent-kb"].value;
         if (!name || !kbId) return;
         const allowedTools = Array.from(this.el["agent-tools"].querySelectorAll("input:checked")).map((input) => input.value);
+        let scope;
+        let sla;
+        let costBudget;
+        let shift;
+        let escalation;
+        try {
+            scope = JSON.parse(this.el["agent-scope"].value || "{}");
+            sla = JSON.parse(this.el["agent-sla"].value || "{}");
+            costBudget = JSON.parse(this.el["agent-budget"].value || "{}");
+            shift = JSON.parse(this.el["agent-shift"].value || "{}");
+            escalation = JSON.parse(this.el["agent-escalation"].value || "[]");
+        } catch (error) {
+            this.el["agent-form-result"].textContent = `岗位 JSON 格式错误：${error.message}`;
+            return;
+        }
         const payload = {
             name,
             kb_id: kbId,
             instructions: this.el["agent-instructions"].value.trim(),
             allowed_tools: allowedTools,
             max_steps: this.agentMaxSteps || 5,
+            role_code: this.el["agent-role-code"].value.trim(),
+            department: this.el["agent-department"].value.trim(),
+            status: this.el["agent-status"].value,
+            scope,
+            sla,
+            cost_budget: costBudget,
+            shift,
+            escalation,
         };
         const button = this.el["agent-save"];
         button.disabled = true;

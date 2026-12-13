@@ -1875,6 +1875,41 @@ body.is-dragging .drop-overlay {
     color: var(--error);
 }
 
+.agent-policy-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.agent-policy-grid .form-label {
+    min-width: 0;
+}
+
+.agent-policy-details {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    background: var(--surface-subtle);
+}
+
+.agent-policy-details summary {
+    color: var(--text);
+    cursor: pointer;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.agent-policy-details textarea {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
+    font-size: 11px;
+}
+
+@media (max-width: 720px) {
+    .agent-policy-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
 .agent-tools-fieldset {
     min-width: 0;
     margin: 6px 0 0;
