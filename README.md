@@ -439,7 +439,7 @@ data_quality:
 | POST | `/api/v1/decision-cases` | 创建决策案例 |
 | GET | `/api/v1/decision-cases` | 按状态、风险和执行方式查询 |
 | GET | `/api/v1/decision-cases/summary` | 查看待复核、逾期、执行结果等指标 |
-| GET | `/api/v1/decision-cases/{id}` | 查看完整证据与案例时间线 |
+| GET | `/api/v1/decision-cases/{id}` | 查看完整证据、复核结果和执行结果 |
 | POST | `/api/v1/decision-cases/{id}/review` | 批准或拒绝待复核案例 |
 | POST | `/api/v1/decision-cases/{id}/outcome` | 记录执行结果与业务指标 |
 
