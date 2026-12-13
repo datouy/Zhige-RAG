@@ -23,7 +23,7 @@ import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from src.utils import get_logger, load_config, merge_dict, resolve_path
+from src.utils import apply_env_overrides, get_logger, load_config, merge_dict, resolve_path
 
 logger = get_logger("settings_service")
 
@@ -129,10 +129,13 @@ def clear_overrides() -> None:
 
 
 def effective_config() -> Dict[str, Any]:
-    """主配置 + 覆盖文件的合并结果（覆盖优先）。"""
+    """主配置 + 覆盖文件 + 环境变量（优先级依次提高）。"""
     base = load_config("config/config.yaml")
     overrides = load_overrides()
-    return merge_dict(base, overrides) if overrides else base
+    merged = merge_dict(base, overrides) if overrides else base
+    # 设置页必须展示部署时真正生效的配置。运行时配置加载已经让环境变量
+    # 覆盖界面设置；这里遗漏会使服务器显示与本机模型设置不一致。
+    return apply_env_overrides(merged)
 
 
 # ----------------------------------------------------------------------
