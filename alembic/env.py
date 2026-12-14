@@ -10,7 +10,7 @@ from logging.config import fileConfig
 from pathlib import Path
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import String, engine_from_config, pool
 
 # Project root and path setup
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +64,35 @@ def get_url() -> str:
     return config.get_main_option("sqlalchemy.url")
 
 
+def _widen_existing_version_table(connection) -> None:
+    """Keep Alembic revision ids portable to PostgreSQL's default width.
+
+    Alembic's default ``alembic_version.version_num`` is VARCHAR(32).  SQLite
+    accepts longer revision ids silently, while PostgreSQL rejects the update.
+    Fresh databases use the configured VARCHAR(64); existing databases need an
+    idempotent widening before Alembic starts the next transaction.
+    """
+
+    if connection.dialect.name != "postgresql":
+        return
+    exists = connection.exec_driver_sql(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = current_schema() AND table_name = 'alembic_version'"
+    ).first()
+    if exists:
+        connection.exec_driver_sql(
+            "ALTER TABLE alembic_version "
+            "ALTER COLUMN version_num TYPE VARCHAR(64)"
+        )
+    else:
+        connection.exec_driver_sql(
+            "CREATE TABLE alembic_version ("
+            "version_num VARCHAR(64) NOT NULL, "
+            "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"
+        )
+    connection.commit()
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode.
 
@@ -74,6 +103,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        version_table_column_type=String(64),
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
@@ -95,9 +125,11 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        _widen_existing_version_table(connection)
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            version_table_column_type=String(64),
         )
 
         with context.begin_transaction():

@@ -66,10 +66,10 @@
 | **证据卡** | 每次回答展示可信状态、句子引用率、来源数、检索 / 首字 / 总耗时；拒答可直接补资料 |
 | **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话；提供 SCIM 2.0 用户/组同步与组到知识库映射 |
 | **质量闭环** | 差评分类与纠错、自动知识缺口、处理指派、审计和评估回归入口 |
-| **决策闭环** | 事件自动检索并生成建议，多级审批、独立事件账本、SLA 提醒升级、HTTP 业务执行、幂等回执、重试补偿和结果复盘 |
+| **决策闭环** | 事件自动检索并生成建议，动作提案与预检、多级审批、事件账本、SLA 升级、审批后 HTTP 执行、幂等回执、重试补偿和结果复盘 |
 | **数字员工运营** | 岗位范围、班次、SLA、成本预算、AgentRun 输入/工具/耗时/token/成本台账，以及个人与组织运行指标 |
 | **组织学习** | 业务结果自动生成复盘、评估样本、规则修订建议和知识缺口，形成“结果 → 规则/知识”回流 |
-| **多 Agent 协作** | 最多 3 个数字员工按证据、风险、执行可行性拆分任务，保留委派记录、分歧检测和最终责任人 |
+| **多 Agent 协作** | 最多 3 个岗位节点组成持久 DAG，可选独立经理 Agent 依赖汇总；支持并行节点、暂停恢复、租约恢复和 SSE 进度 |
 | **MCP 治理** | 非管理员新增连接进入审批队列；可选容器沙箱、无网络、只读挂载和远程 Docker 主机执行 |
 | **文档 ACL 模板** | 在知识库内复用文档可见分组与责任部门，入库时覆盖文档默认权限 |
 | **安全备份** | 一键备份数据库、向量库、原文、评估集和知识图谱；环境与模型密钥不打包，恢复需二次确认并重启应用 |
@@ -453,10 +453,29 @@ data_quality:
 | POST | `/api/v1/decision-cases/{id}/resubmit` | 补充材料后重新提交 |
 | GET | `/api/v1/decision-cases/{id}/events` | 还原完整案例历史 |
 | POST | `/api/v1/decision-cases/{id}/execute` | 通过配置的业务适配器执行，支持异步队列 |
+| POST | `/api/v1/decision-cases/{id}/preflight` | 不写业务系统，校验审批、适配器、载荷、幂等和高风险补偿 |
+| GET | `/api/v1/decision-cases/{id}/action-proposal` | 查看与审批绑定的结构化动作提案、参数、证据、幂等和补偿状态 |
 | POST | `/api/v1/decision-cases/{id}/compensate` | 调用补偿动作 |
 | POST | `/api/v1/decision-cases/{id}/outcome` | 记录执行结果与业务指标 |
 | GET | `/api/v1/organization-learning` | 查看复盘、评估样本、规则建议和知识缺口 |
 | GET | `/api/v1/workflow/tasks` | 查看持久化任务、重试与死信状态 |
+
+### 持久化数字员工 DAG
+
+单次同步协作继续保留在 `decision-cases/intake`；需要跨请求进度、暂停恢复或经理汇总时使用：
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| POST | `/api/v1/collaboration-runs` | 创建最多 3 个岗位节点，可附加 1 个经理 Agent 节点 |
+| GET | `/api/v1/collaboration-runs` | 查看协作清单、节点依赖和进度 |
+| GET | `/api/v1/collaboration-runs/metrics/summary` | 协作成功率、活跃/暂停数、平均时长、案例执行和结果指标 |
+| GET | `/api/v1/collaboration-runs/{id}` | 查看每个节点、AgentRun、证据、错误和案例关联 |
+| POST | `/api/v1/collaboration-runs/{id}/{start|pause|resume|retry|cancel}` | 启停、恢复、重试和取消 |
+| GET | `/api/v1/collaboration-runs/{id}/events/stream` | 订阅跨请求 SSE 进度 |
+
+普通岗位节点的依赖为空，可并行认领；经理节点依赖全部岗位结果。每完成一个节点就
+提交数据库检查点和 AgentRun 关联，进程重启后由工作流租约恢复。DAG 完成后生成同一个
+正式决策案例，继续经过审批、预检、业务执行、回执和结果回流。
 
 建议先用于合同例外、制度例外、订单异常和客户续约等场景，并用决策时延、人工接管率、
 返工率和结果成功率衡量效果。
@@ -492,6 +511,19 @@ SLA 扫描会创建持久化提醒任务、记录升级事件、把逾期自动�
 保存 Agent 已扩展为数字员工岗位，包含岗位编码、部门、服务范围、班次、SLA、升级路径和
 日/月 token、成本预算。每次运行写入 `AgentRun` 与成本台账，记录输入、输出、证据、工具调用序列、
 耗时、token、模型、成本、失败原因和人工接管。相关接口：
+
+公司层面的四层治理模型定义在
+[`config/company_operating_model.json`](config/company_operating_model.json)，完整说明见
+[`docs/COMPANY_OPERATING_MODEL.md`](docs/COMPANY_OPERATING_MODEL.md)。模型按决策层、高层、
+中层和基层组织 7 个部门，并规定客户任务受理、定责、项目设计、任务派发、基层执行、中层验收、
+打回返工、高层汇报、人工审批和复盘回流。执行校验：
+
+可直接打开 [`docs/company-architecture.html`](docs/company-architecture.html) 查看组织图、
+任务流转和标准交付契约。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/validate_company_model.py
+```
 
 | 方法 | 路径 | 作用 |
 |------|------|------|
@@ -539,8 +571,39 @@ SLA 扫描会创建持久化提醒任务、记录升级事件、把逾期自动�
 ```
 
 岗位契约、动作成熟度和 MCP 开放顺序见
-`config/digital_employees/README.md`。现阶段员工只能检索、分析和形成行动提案；
+`config/digital_employees/README.md`。员工默认仍只检索、分析并形成行动提案；
+业务写入必须通过配置化 HTTP/MCP 适配器、审批后预检、幂等回执和补偿端点。
 生产配置、预算调整、合同签署、付款、发布和对外承诺必须保留人工审批。
+
+可运行隔离业务闭环验证：
+
+```powershell
+.\\.venv\\Scripts\\python.exe scripts/e2e_collaboration_business_loop.py
+```
+
+脚本使用独立 SQLite 和本地参考 HTTP 业务系统，实际执行“任务 DAG → 经理汇总 → 两级审批 →
+预检 → HTTP 写请求 → 业务回执 → 结果指标 → 复盘/评估样本/规则建议”。参考回执证明平台
+写链路可用，但客户系统仍必须用真实 URL、鉴权、业务参数和验收人完成上线验收。
+
+完整的虚构企业演练使用北辰云科技客户成功部的低风险 FAQ 草稿更新场景，同时验证当前
+配置的真实模型、OIDC/SCIM、审批回执、补偿和通知网关：
+
+```powershell
+.\\.venv\\Scripts\\python.exe scripts/simulate_enterprise_acceptance.py
+```
+
+演练结果写入 `data/eval/enterprise_acceptance_simulation_20261214.json` 和
+`docs/ENTERPRISE_ACCEPTANCE_SIMULATION.md`。报告明确区分“隔离环境已通过”和“客户必须提供”
+的证据，不代表客户生产系统已验收。
+
+PostgreSQL 多 worker 演练要求 `DATABASE_URL` 指向测试库，且应先执行 Alembic 迁移：
+
+```powershell
+.\\.venv\\Scripts\\python.exe scripts/rehearse_postgres_workers.py --tasks 60 --workers 3
+```
+
+脚本并发启动独立 worker，以数据库结果核对每个任务只完成一次，并注入僵死租约验证恢复。
+它验证共享任务状态和连接池，不把本地 Chroma/SQLite 图谱自动变成 pgvector/Neo4j 高可用部署。
 
 岗位可声明 `response_policy`，为简单查询和复杂方案分别设置中文字符上限；API 会把
 上限转换为本次请求的生成 token 预算并在返回前执行结构边界截断。AgentRun 的

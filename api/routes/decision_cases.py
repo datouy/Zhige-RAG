@@ -52,7 +52,9 @@ from src.decision_execution import (
     DecisionExecutionError,
     compensate_decision_case,
     configured_adapter_names,
+    decision_action_proposal,
     execute_decision_case,
+    preflight_decision_case,
 )
 from src.kb_service import KBError, get_accessible_kb
 from src.middleware.audit import AuditAction, get_audit_logger
@@ -735,6 +737,26 @@ def api_remove_decision_share(
     except DecisionCaseError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"deleted": share_id}
+
+
+@router.post("/api/v1/decision-cases/{case_id}/preflight", tags=["业务执行"])
+def api_preflight_decision_case(
+    case_id: str,
+    current_user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    row = get_visible_decision_case(db, current_user, case_id)
+    return preflight_decision_case(db, row=row)
+
+
+@router.get("/api/v1/decision-cases/{case_id}/action-proposal", tags=["业务执行"])
+def api_decision_action_proposal(
+    case_id: str,
+    current_user: User = Depends(require_viewer),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    row = get_visible_decision_case(db, current_user, case_id)
+    return decision_action_proposal(db, row=row)
 
 
 @router.post("/api/v1/decision-cases/{case_id}/execute", tags=["业务执行"])

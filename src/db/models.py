@@ -14,6 +14,7 @@
 - MCPServer            ：本机 MCP 工具连接及审批状态
 - SourceConnector      ：外部知识源增量游标与加密配置
 - DecisionCase         ：知识驱动的业务决策、复核、执行结果与组织记忆
+- CollaborationRun    ：可恢复的多数字员工任务 DAG、经理依赖与案例关联
 """
 from __future__ import annotations
 import uuid
@@ -800,6 +801,81 @@ class AgentDelegation(Base):
     error_summary = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
     completed_at = Column(DateTime, nullable=True)
+
+
+class CollaborationRun(Base):
+    """Durable, resumable multi-employee work plan.
+
+    A collaboration run owns a small task DAG and survives process restarts.
+    The final synthesized recommendation is linked to one formal decision case
+    so that approval, execution and learning keep a single business identity.
+    """
+
+    __tablename__ = "collaboration_runs"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    assigned_to = Column(String(36), nullable=True, index=True)
+    case_id = Column(String(36), nullable=True, unique=True, index=True)
+    manager_agent_id = Column(String(36), nullable=True, index=True)
+    title = Column(String(200), nullable=False)
+    question = Column(Text, nullable=False)
+    event_summary = Column(Text, default="", nullable=False)
+    decision_type = Column(String(80), nullable=False, index=True)
+    risk_level = Column(String(20), default="medium", nullable=False, index=True)
+    action_mode = Column(String(20), default="assisted", nullable=False)
+    source_channel = Column(String(40), default="workflow_dag", nullable=False)
+    source_event_id = Column(String(128), nullable=True, index=True)
+    status = Column(String(24), default="pending", nullable=False, index=True)
+    stage = Column(String(80), default="queued", nullable=False)
+    progress = Column(Float, default=0.0, nullable=False)
+    employee_ids_json = Column(Text, default="[]", nullable=False)
+    input_json = Column(Text, default="{}", nullable=False)
+    output_json = Column(Text, default="{}", nullable=False)
+    conflicts_json = Column(Text, default="[]", nullable=False)
+    error_code = Column(String(80), nullable=True)
+    error_summary = Column(Text, nullable=True)
+    lease_owner = Column(String(160), nullable=True, index=True)
+    lease_expires_at = Column(DateTime, nullable=True, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_collaboration_run_status_updated", "status", "updated_at"),
+        Index("ix_collaboration_run_owner_created", "user_id", "created_at"),
+    )
+
+
+class CollaborationTask(Base):
+    """One durable node in a collaboration DAG."""
+
+    __tablename__ = "collaboration_tasks"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    run_id = Column(String(36), nullable=False, index=True)
+    position = Column(Integer, nullable=False)
+    agent_id = Column(String(36), nullable=False, index=True)
+    task = Column(Text, nullable=False)
+    dependencies_json = Column(Text, default="[]", nullable=False)
+    status = Column(String(24), default="pending", nullable=False, index=True)
+    attempts = Column(Integer, default=0, nullable=False)
+    max_attempts = Column(Integer, default=2, nullable=False)
+    delegation_id = Column(String(36), nullable=True, index=True)
+    agent_run_id = Column(String(36), nullable=True, index=True)
+    output_text = Column(Text, nullable=True)
+    evidence_json = Column(Text, default="[]", nullable=False)
+    error_summary = Column(Text, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "position", name="uq_collaboration_task_run_position"),
+        Index("ix_collaboration_task_run_status", "run_id", "status"),
+    )
 
 
 class OrganizationLearning(Base):

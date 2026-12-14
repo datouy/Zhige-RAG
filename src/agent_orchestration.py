@@ -190,6 +190,8 @@ def collaborate_on_decision(
     source_channel: str = "decision_collaboration",
     trigger_ref: str = "",
     explicit_agent_ids: Optional[Iterable[str]] = None,
+    task_override: Optional[str] = None,
+    run_metadata: Optional[Dict[str, Any]] = None,
     pipeline: Any = None,
 ) -> CollaborationResult:
     """Run up to three bounded work items and record each delegation."""
@@ -204,6 +206,9 @@ def collaborate_on_decision(
             pipeline=pipeline,
         )
         return CollaborationResult(draft=draft, final_owner=user.id)
+    if task_override and str(task_override).strip():
+        plan[0].task = str(task_override).strip()[:8000]
+        plan = plan[:1]
 
     primary = plan[0].agent
     delegations: List[AgentDelegation] = []
@@ -212,7 +217,7 @@ def collaborate_on_decision(
     run_ids: List[str] = []
     for item in plan:
         delegation = AgentDelegation(
-            from_agent_id=primary.id,
+            from_agent_id=primary.id if len(plan) > 1 else None,
             to_agent_id=item.agent.id,
             department=item.department,
             task=item.task,
@@ -244,6 +249,7 @@ def collaborate_on_decision(
                     "decision_type": decision_type,
                     "delegated_from": primary.id,
                     "task": item.task,
+                    **(run_metadata or {}),
                 },
             )
             run_ids.append(run.id)
@@ -351,7 +357,7 @@ def collaborate_on_decision(
             if marker in text:
                 conflicts.append({"agent_id": finding["agent_id"], "marker": marker, "text": text[:1200]})
                 break
-    if findings:
+    if findings and len(plan) > 1:
         draft.recommendation = (
             f"主 Agent 建议：{draft.recommendation}\n\n"
             "协作意见：\n"
@@ -360,11 +366,11 @@ def collaborate_on_decision(
                 for item in findings
             )
         )[:30000]
-        if conflicts:
-            draft.risk_level = "high"
-            draft.decision_basis = (
-                f"{draft.decision_basis}\n\n检测到 Agent 分歧，需人工最终裁决。"
-            )
+    if findings and conflicts:
+        draft.risk_level = "high"
+        draft.decision_basis = (
+            f"{draft.decision_basis}\n\n检测到 Agent 分歧，需人工最终裁决。"
+        )
     return CollaborationResult(
         draft=draft,
         delegations=delegations,

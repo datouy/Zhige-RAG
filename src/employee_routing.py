@@ -26,6 +26,12 @@ MIN_REQUIRED_SCORE = 3.4
 MIN_OPTIONAL_SCORE = 1.0
 MIN_ROUTE_CONFIDENCE = 0.58
 MAX_ROUTED_AGENTS = 3
+GENERIC_INTAKE_DECISION_TYPES = frozenset({"", "business_event"})
+
+
+def is_generic_intake_decision_type(value: str) -> bool:
+    """Return whether a team request is a general intake rather than a scoped task."""
+    return str(value or "").strip().lower() in GENERIC_INTAKE_DECISION_TYPES
 
 ROLE_COLLABORATION_ORDER = {
     "product-manager": 0,
@@ -58,7 +64,9 @@ CONCEPTS: Dict[str, CapabilityConcept] = {
         (
             "产品", "需求", "目标用户", "用户", "业务目标", "成功指标", "指标",
             "验收标准", "验收", "体验", "方案范围", "范围", "优先级", "反馈",
-            "留存", "转化", "停止条件", "客服负担", "隐私", "公平性",
+            "留存", "转化", "停止条件", "客服负担", "客服", "客户成功",
+            "客户服务", "客户支持", "服务标准", "重复咨询", "faq", "工单",
+            "转人工", "答复", "隐私", "公平性",
         ),
     ),
     "delivery_scope": CapabilityConcept(
@@ -110,7 +118,10 @@ CONCEPTS: Dict[str, CapabilityConcept] = {
     ),
     "quality": CapabilityConcept(
         "质量门禁与审计",
-        ("质量", "门禁", "审计", "复验", "验收证据", "回滚演练", "发布阻断", "容量审计"),
+        (
+            "质量", "门禁", "审计", "复验", "验收证据", "回滚演练", "发布阻断",
+            "容量审计", "隐私", "个人信息", "数据出境", "安全", "合规",
+        ),
     ),
     "risk": CapabilityConcept(
         "风险评审",
@@ -309,7 +320,13 @@ def _profile_key(agent: SavedAgent) -> str:
         return "algorithm-engineer"
     if any(term in composite for term in ("finance", "财务", "资金", "预算", "采购")):
         return "finance-risk"
-    if any(term in composite for term in ("quality", "质量", "risk", "风险", "qa")):
+    if any(
+        term in composite
+        for term in (
+            "quality", "质量", "risk", "风险", "qa", "legal", "security",
+            "compliance", "privacy", "法务", "合规", "安全", "隐私",
+        )
+    ):
         return "quality"
     return "general"
 
@@ -391,7 +408,13 @@ def _cosine(left: Counter[str], right: Counter[str]) -> float:
     return numerator / (left_norm * right_norm)
 
 
-def _policy_exclusion(agent: SavedAgent, decision_type: str, action_mode: str) -> str:
+def _policy_exclusion(
+    agent: SavedAgent,
+    decision_type: str,
+    action_mode: str,
+    *,
+    allow_generic_intake: bool = False,
+) -> str:
     try:
         scope = json.loads(agent.scope_json or "{}")
     except (TypeError, ValueError, json.JSONDecodeError):
@@ -399,7 +422,13 @@ def _policy_exclusion(agent: SavedAgent, decision_type: str, action_mode: str) -
     if not isinstance(scope, dict):
         return ""
     decision_types = [str(item) for item in scope.get("decision_types") or []]
-    if decision_types and decision_type and decision_type not in decision_types:
+    generic_intake = allow_generic_intake and is_generic_intake_decision_type(decision_type)
+    if (
+        decision_types
+        and decision_type
+        and not generic_intake
+        and decision_type not in decision_types
+    ):
         return f"岗位范围不包含任务类型 {decision_type}"
     action_modes = [str(item) for item in scope.get("allowed_action_modes") or []]
     if action_modes and action_mode and action_mode not in action_modes:
@@ -413,6 +442,7 @@ def score_agent(
     *,
     decision_type: str = "",
     action_mode: str = "assisted",
+    allow_generic_intake: bool = False,
 ) -> RoutedEmployee:
     value = normalize_query(query)
     key = _profile_key(agent)
@@ -469,7 +499,12 @@ def score_agent(
         matches.extend(trigger_hits)
         labels.append("跨部门触发词")
 
-    exclusion = _policy_exclusion(agent, decision_type, action_mode)
+    exclusion = _policy_exclusion(
+        agent,
+        decision_type,
+        action_mode,
+        allow_generic_intake=allow_generic_intake,
+    )
     if str(agent.status or "active") != "active":
         exclusion = f"员工状态为 {agent.status or 'unknown'}"
     band = "required" if score >= MIN_REQUIRED_SCORE else "optional"
@@ -535,6 +570,7 @@ def route_agents(
     explicit_agent_ids: Optional[Iterable[str]] = None,
     decision_type: str = "business_event",
     action_mode: str = "assisted",
+    allow_generic_intake: bool = False,
 ) -> RoutingPlan:
     """Return a validated, bounded route for the current query."""
     accessible = [agent for agent in agents if str(agent.status or "active") == "active"]
@@ -549,7 +585,12 @@ def route_agents(
             agent = by_id.get(agent_id)
             if agent is None:
                 continue
-            exclusion = _policy_exclusion(agent, decision_type, action_mode)
+            exclusion = _policy_exclusion(
+                agent,
+                decision_type,
+                action_mode,
+                allow_generic_intake=allow_generic_intake,
+            )
             if exclusion:
                 excluded.append(
                     RoutedEmployee(agent, 100.0, ["用户指定"], ["用户指定"], "required", exclusion)
@@ -582,7 +623,13 @@ def route_agents(
     candidates: List[RoutedEmployee] = []
     excluded: List[RoutedEmployee] = []
     for agent in accessible:
-        item = score_agent(agent, query, decision_type=decision_type, action_mode=action_mode)
+        item = score_agent(
+            agent,
+            query,
+            decision_type=decision_type,
+            action_mode=action_mode,
+            allow_generic_intake=allow_generic_intake,
+        )
         if item.exclusion:
             excluded.append(item)
         elif item.score >= MIN_OPTIONAL_SCORE:
@@ -630,6 +677,7 @@ __all__ = [
     "MIN_ROUTE_CONFIDENCE",
     "ROLE_COLLABORATION_ORDER",
     "RoutingPlan",
+    "is_generic_intake_decision_type",
     "route_agents",
     "score_agent",
 ]

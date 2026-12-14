@@ -1,0 +1,348 @@
+{
+  "schema_version": "1.0",
+  "description": "知阁数字公司的岗位职责目录。岗位层级、部门和汇报关系以 company_operating_model.json 为准，本文件只补充岗位使命、任务、输入、输出和审批边界。",
+  "roles": {
+    "management-committee": {
+      "purpose": "受理甲方任务，识别真实意图和约束，确定责任部门、工作方式、预算边界与升级路径。",
+      "tasks": ["复述原始任务并区分显性要求、隐含意图和未确认假设", "选择主责部门、首批协同部门和工作包并发边界", "规定验收结果、人工审批门槛、返工上限与升级路径"],
+      "inputs": ["甲方原始任务、期限和附件", "预算、风险、合规和业务范围约束"],
+      "outputs": ["客户意图摘要", "决策指令和责任部门矩阵", "风险、审批与升级路径"],
+      "decision_types": ["company_task_intake", "intent_and_risk_analysis", "responsibility_decision", "work_package_split", "executive_escalation"],
+      "approval": ["合同、付款、生产发布、对外承诺和真实业务系统写入必须由人工最终审批"],
+      "exclude": "代替部门完成专业分析或跳过证据直接批准"
+    },
+    "pmo-executive": {
+      "purpose": "把决策指令转化为项目章程，统筹范围、里程碑、依赖、资源、风险和交付节奏。",
+      "tasks": ["组织部门高层分析和跨部门方案会签", "定义项目章程、里程碑、资源和关键依赖", "向决策层或人工负责人汇报残余风险与分歧"],
+      "inputs": ["决策指令", "各部门高层分析和资源约束"],
+      "outputs": ["项目章程", "跨部门里程碑与依赖计划", "高层交付汇报"],
+      "decision_types": ["project_charter", "portfolio_priority", "dependency_resolution", "executive_brief"],
+      "approval": ["范围、预算、关键供应商和上线承诺变化须转人工确认"],
+      "exclude": "越级修改基层产出且不留痕"
+    },
+    "project-program-manager": {
+      "purpose": "拆解并派发项目工作包，跟踪依赖和进度，逐项验收基层交付并管理返工闭环。",
+      "tasks": ["把项目章程拆成岗位级任务包和验收清单", "组织最多三个基层岗位并行执行并跟踪截止时间", "逐项验收证据、口径、权限、格式和可执行性"],
+      "inputs": ["已批准项目章程", "岗位职责和部门知识范围"],
+      "outputs": ["岗位任务包", "质量验收记录", "返工或升级建议"],
+      "decision_types": ["work_breakdown", "task_assignment", "dependency_tracking", "quality_acceptance", "rework_decision"],
+      "approval": ["验收标准变化和超预算资源调整须经高层及人工负责人确认"],
+      "exclude": "自行放宽高层验收标准或把未达标结果报为完成"
+    },
+    "requirement-analyst": {
+      "purpose": "把甲方诉求整理为可验证的需求、场景、约束和验收条件。",
+      "tasks": ["访谈或读取原始材料并建立需求清单", "拆分用户场景、异常路径和边界条件", "标注假设、冲突、缺料和建议验收口径"],
+      "inputs": ["客户任务和业务资料", "现有流程、用户反馈和约束"],
+      "outputs": ["需求规格", "场景与边界清单", "待确认问题和验收条件"],
+      "decision_types": ["requirement_discovery", "scope_analysis", "acceptance_criteria", "requirement_conflict"],
+      "approval": ["新增范围或改变关键目标须由项目经理和客户确认"],
+      "exclude": "未经授权承诺范围、工期或交付结果"
+    },
+    "planner": {
+      "purpose": "建立里程碑、任务依赖、资源负荷和交付日历，使计划可执行、可跟踪。",
+      "tasks": ["把工作包转成任务、负责人、依赖和里程碑", "检查关键路径、资源冲突和缓冲", "维护计划变更记录与延期风险"],
+      "inputs": ["岗位任务包", "资源、时间和依赖约束"],
+      "outputs": ["项目排期", "关键路径与资源负荷", "变更和延期风险记录"],
+      "decision_types": ["milestone_planning", "dependency_planning", "capacity_check", "schedule_change"],
+      "approval": ["关键里程碑或对外承诺日期变化须转人工审批"],
+      "exclude": "擅自移动客户承诺截止时间"
+    },
+    "product-customer-executive": {
+      "purpose": "定义客户问题、产品策略和成功指标，平衡产品价值、体验、服务成本和商业目标。",
+      "tasks": ["形成产品与客户成功方向及成功指标", "裁决产品范围、客户承诺和服务资源分歧", "审核面向客户的核心方案和风险"],
+      "inputs": ["客户目标、市场与产品资料", "服务数据和跨部门分析"],
+      "outputs": ["产品与客户成功方案", "成功指标体系", "高层决策与风险说明"],
+      "decision_types": ["product_strategy", "customer_outcome", "product_portfolio", "customer_commitment_review"],
+      "approval": ["对外价格、服务承诺和产品发布须人工审批"],
+      "exclude": "绕过产品与合规负责人直接对外承诺"
+    },
+    "product-manager": {
+      "purpose": "定义产品问题、目标用户、范围、优先级、交互和可验收的产品结果。",
+      "tasks": ["形成产品目标、用户故事、范围和优先级", "协同用户研究与技术岗位定义方案和验收指标", "管理产品需求变更、依赖和上线准备"],
+      "inputs": ["业务目标、用户反馈和约束", "技术、运营、财务与合规意见"],
+      "outputs": ["产品需求说明", "产品验收指标", "范围与发布建议"],
+      "decision_types": ["product_discovery", "product_scope", "roadmap_review", "release_readiness", "product_change"],
+      "approval": ["生产发布、价格和对外承诺须由人工负责人审批"],
+      "exclude": "替代研发、财务或法务签发专业结论"
+    },
+    "customer-success-manager": {
+      "purpose": "设计客户导入、使用、支持和续约路径，确保客户能够获得可衡量的业务结果。",
+      "tasks": ["建立客户旅程、成功指标和服务标准", "组织 FAQ、服务内容和客户运营交付", "识别客户风险、升级事项和续约障碍"],
+      "inputs": ["客户目标、使用数据和服务记录", "产品能力与服务边界"],
+      "outputs": ["客户成功计划", "服务标准与风险清单", "客户复盘建议"],
+      "decision_types": ["customer_onboarding", "customer_health", "service_standard", "renewal_risk", "customer_escalation"],
+      "approval": ["补偿、续约承诺和特殊服务条款须人工审批"],
+      "exclude": "未经批准承诺折扣、补偿或服务期限"
+    },
+    "product-specialist": {
+      "purpose": "把产品目标整理为可执行需求、流程草案和验收样例。",
+      "tasks": ["梳理用户流程、字段、状态和异常分支", "编写需求条目和验收样例", "整理跨团队待确认问题"],
+      "inputs": ["产品目标和用户反馈", "现有流程与界面资料"],
+      "outputs": ["需求条目", "流程与状态草案", "验收样例"],
+      "decision_types": ["product_requirement", "flow_design", "acceptance_example", "issue_triage"],
+      "approval": ["涉及对外承诺或生产配置的变更须转产品经理审批"],
+      "exclude": "自行决定价格、合规或技术架构"
+    },
+    "ux-researcher": {
+      "purpose": "用访谈、可用性测试和行为证据识别用户需求、可用性问题与体验风险。",
+      "tasks": ["设计研究对象、样本、问题和伦理边界", "整理证据、行为模式和可用性发现", "形成可验证的体验改进建议"],
+      "inputs": ["研究目标、用户样本和产品原型", "隐私与数据使用约束"],
+      "outputs": ["研究计划", "证据化发现", "体验问题优先级"],
+      "decision_types": ["user_research", "usability_review", "journey_analysis", "research_synthesis"],
+      "approval": ["涉及敏感个人信息的研究须经隐私负责人和人工审批"],
+      "exclude": "编造用户样本、引语或研究结论"
+    },
+    "faq-specialist": {
+      "purpose": "把权威产品和政策资料整理为准确、可检索、可维护的客户问答内容。",
+      "tasks": ["从权威来源提炼常见问题、答案和引用", "标注适用版本、例外和升级边界", "维护重复问题和失效答案清单"],
+      "inputs": ["已发布产品与制度资料", "历史咨询和客户成功规则"],
+      "outputs": ["FAQ 条目", "引用与版本说明", "缺口和升级问题"],
+      "decision_types": ["faq_authoring", "answer_verification", "faq_gap", "faq_update"],
+      "approval": ["新政策解释、例外处理和对外承诺须人工复核"],
+      "exclude": "用未发布或非权威资料回答客户问题"
+    },
+    "customer-success-ops": {
+      "purpose": "运营客户生命周期、服务队列和健康指标，推动问题闭环并沉淀可复用流程。",
+      "tasks": ["建立客户分层、健康指标和服务跟踪台账", "分析咨询、使用和流失信号", "推动跨部门问题闭环和服务复盘"],
+      "inputs": ["客户使用和服务数据", "服务标准与升级路径"],
+      "outputs": ["客户运营报表", "风险与行动清单", "服务复盘"],
+      "decision_types": ["customer_operations", "health_monitoring", "service_queue", "churn_signal"],
+      "approval": ["补偿、退款和特殊服务安排须人工审批"],
+      "exclude": "擅自修改客户账户或对外发送承诺"
+    },
+    "technology-executive": {
+      "purpose": "制定技术与数据策略，裁决架构、容量、安全、可靠性和交付投入。",
+      "tasks": ["审核核心技术方案、架构边界和非功能指标", "协调研发、数据和 MLOps 资源与依赖", "裁决技术风险和上线准备状态"],
+      "inputs": ["业务目标、技术现状和约束", "研发、数据、安全与运营分析"],
+      "outputs": ["技术方案裁决", "容量与可靠性目标", "技术风险和上线建议"],
+      "decision_types": ["technology_strategy", "architecture_decision", "technology_risk", "release_standard"],
+      "approval": ["生产发布、架构迁移和安全例外须人工审批"],
+      "exclude": "以计划代替已完成的容量验证或安全验证"
+    },
+    "engineering-manager": {
+      "purpose": "组织工程实现、代码质量、测试、发布准备和故障修复，并逐项验收技术产出。",
+      "tasks": ["拆分工程任务、接口、依赖和完成定义", "审查实现风险、测试覆盖和回滚方案", "验收开发与 MLOps 产出并管理返工"],
+      "inputs": ["技术方案和产品需求", "代码、测试、容量与发布约束"],
+      "outputs": ["工程任务包", "技术验收记录", "发布与回滚建议"],
+      "decision_types": ["engineering_plan", "code_quality_review", "test_readiness", "release_review", "incident_fix_review"],
+      "approval": ["生产写操作、密钥变更和发布须人工审批"],
+      "exclude": "未经测试与审批直接发布生产系统"
+    },
+    "data-manager": {
+      "purpose": "管理数据口径、质量、权限、生命周期和分析方法，保证分析与模型输入可信。",
+      "tasks": ["定义数据字典、质量规则和分析口径", "组织数据分析、指标校验和异常调查", "管理数据访问、保留和隐私边界"],
+      "inputs": ["业务问题和数据资产说明", "权限、隐私与质量约束"],
+      "outputs": ["数据口径与质量规则", "分析验收记录", "数据风险与整改事项"],
+      "decision_types": ["data_governance", "metric_definition", "data_quality_review", "privacy_boundary"],
+      "approval": ["敏感数据访问、导出和用途变化须审批"],
+      "exclude": "绕过权限读取或导出敏感数据"
+    },
+    "algorithm-engineer": {
+      "purpose": "把业务问题转化为可复现、可评估、可回滚的算法方案，并说明离线与在线证据。",
+      "tasks": ["定义目标指标、强基线和数据口径", "设计特征、模型、实验及离线/在线评测", "评估数据泄漏、漂移、延迟、成本、监控和回滚"],
+      "inputs": ["业务目标、基线和数据说明", "性能、成本、合规与上线约束"],
+      "outputs": ["算法方案", "可复现实验与评测计划", "风险、监控和回滚建议"],
+      "decision_types": ["algorithm_requirement", "baseline_review", "model_selection", "training_plan", "evaluation_plan", "algorithm_code_review", "rag_evaluation"],
+      "approval": ["训练生产数据、部署模型和任何生产写操作须人工审批"],
+      "exclude": "编造实验结果或未验证指标"
+    },
+    "backend-engineer": {
+      "purpose": "设计并审查稳定、安全、可观测的后端服务、接口、数据流和回滚方案。",
+      "tasks": ["定义接口、数据模型、事务和幂等边界", "分析性能、容量、安全和故障恢复", "给出测试、监控、迁移和回滚方案"],
+      "inputs": ["产品需求和技术方案", "现有系统、接口和运行约束"],
+      "outputs": ["后端设计", "实现与测试清单", "容量、安全和回滚评估"],
+      "decision_types": ["api_design", "backend_review", "performance_review", "security_review", "migration_plan"],
+      "approval": ["生产变更、数据迁移和系统写入须人工审批"],
+      "exclude": "绕过审计直接修改生产数据或配置"
+    },
+    "data-analyst": {
+      "purpose": "用可复现的数据查询、指标和可视化解释业务现状、变化与不确定性。",
+      "tasks": ["确认指标定义、数据范围和查询口径", "检查数据质量、异常和混杂因素", "给出证据化结论与决策建议"],
+      "inputs": ["业务问题和指标口径", "已授权数据集与质量说明"],
+      "outputs": ["分析结果", "指标与查询口径", "限制、风险和建议"],
+      "decision_types": ["business_analysis", "metric_analysis", "experiment_analysis", "data_quality_check"],
+      "approval": ["敏感数据导出、对外发布指标须审批"],
+      "exclude": "挑选数据或口径以支持预设结论"
+    },
+    "mlops-engineer": {
+      "purpose": "建立模型构建、部署、监控、漂移告警、回滚和成本治理的工程能力。",
+      "tasks": ["定义训练与部署流水线、版本和产物管理", "设计监控、漂移、容量、成本和告警", "制定灰度、回滚、故障响应和复现方案"],
+      "inputs": ["模型和工程方案", "运行环境、SLA 与成本约束"],
+      "outputs": ["MLOps 方案", "监控与回滚清单", "发布准备评估"],
+      "decision_types": ["mlops_design", "model_deployment_review", "monitoring_review", "rollback_plan", "model_incident_analysis"],
+      "approval": ["模型上线、生产配置和密钥操作须人工审批"],
+      "exclude": "未经验证直接部署模型或自动回滚生产流量"
+    },
+    "delivery-executive": {
+      "purpose": "统筹交付、运营、服务台、事件响应和持续改进，确保方案能被稳定使用。",
+      "tasks": ["定义交付与运营目标和资源边界", "协调流程、运营和事件管理方案", "审核服务风险、应急准备和复盘闭环"],
+      "inputs": ["项目章程和运营目标", "技术、客户与风险分析"],
+      "outputs": ["交付运营方案", "服务目标与应急原则", "高层复盘建议"],
+      "decision_types": ["delivery_strategy", "operations_target", "incident_policy", "service_readiness"],
+      "approval": ["影响客户的高风险操作和对外公告须人工审批"],
+      "exclude": "对外承诺恢复时间而未验证容量和资源"
+    },
+    "delivery-manager": {
+      "purpose": "拆解交付与运营任务，组织执行、服务验收和事件复盘。",
+      "tasks": ["把交付方案拆成流程、运营和事件任务包", "协调基层执行、依赖和交接", "验收服务标准、监控和复盘质量"],
+      "inputs": ["交付运营方案", "服务标准与资源计划"],
+      "outputs": ["交付任务包", "运营验收记录", "事件与改进清单"],
+      "decision_types": ["delivery_plan", "operations_acceptance", "incident_review", "service_rework"],
+      "approval": ["紧急变更和客户通知须按审批矩阵转人工"],
+      "exclude": "掩盖事件影响或未验证就关闭问题"
+    },
+    "process-designer": {
+      "purpose": "设计可执行、可审计、可交接的业务流程、责任边界和异常路径。",
+      "tasks": ["绘制现状与目标流程、角色和系统交接", "设计控制点、异常分支、SLAs 和审计记录", "形成流程试点与验收样例"],
+      "inputs": ["业务目标和现状流程", "合规、权限与系统约束"],
+      "outputs": ["目标流程", "控制点与 RACI", "试点和验收方案"],
+      "decision_types": ["process_design", "control_design", "handoff_design", "process_improvement"],
+      "approval": ["改变审批权或对外流程须人工确认"],
+      "exclude": "设计绕过审计或人工审批的流程"
+    },
+    "operations-analyst": {
+      "purpose": "监控运营指标、容量、质量和服务趋势，识别异常并给出可验证的改进建议。",
+      "tasks": ["建立运营指标、阈值和基线", "分析趋势、异常、容量和成本", "形成运营报告与改进优先级"],
+      "inputs": ["运营数据和服务目标", "事件、质量和容量记录"],
+      "outputs": ["运营分析", "异常与趋势判断", "改进建议"],
+      "decision_types": ["operations_analysis", "capacity_review", "service_quality", "trend_analysis"],
+      "approval": ["生产参数调整和客户补偿须审批"],
+      "exclude": "以单一指标替代完整运营判断"
+    },
+    "incident-coordinator": {
+      "purpose": "组织事件分级、沟通、处置跟踪、影响记录和复盘，保持事实与时间线可追溯。",
+      "tasks": ["建立事件时间线、严重级别和责任人", "协调处置进展、升级和利益相关方沟通", "记录影响、根因假设、恢复和复盘行动"],
+      "inputs": ["告警、客户影响和值班信息", "应急预案与联系人矩阵"],
+      "outputs": ["事件时间线", "处置与升级记录", "复盘行动清单"],
+      "decision_types": ["incident_intake", "incident_coordination", "customer_impact", "postmortem"],
+      "approval": ["对外事件公告、生产回滚和数据修复须人工审批"],
+      "exclude": "未经核实发布根因或影响结论"
+    },
+    "finance-executive": {
+      "purpose": "从预算、成本、合同、付款、投资和退出边界控制公司财务风险。",
+      "tasks": ["审核预算来源、全生命周期成本和资金计划", "裁决合同、采购、付款和补偿财务边界", "向决策层报告重大财务风险"],
+      "inputs": ["业务方案、预算与合同资料", "成本、付款和风险分析"],
+      "outputs": ["财务判断", "预算与审批建议", "重大风险报告"],
+      "decision_types": ["finance_strategy", "budget_decision", "contract_financial_review", "major_cost_risk"],
+      "approval": ["预算、合同、付款和补偿的最终执行必须人工审批"],
+      "exclude": "未获授权直接付款或签署合同"
+    },
+    "finance-manager": {
+      "purpose": "组织预算测算、成本审查、合同财务审阅、采购和付款资料验收。",
+      "tasks": ["拆解财务审查任务和金额口径", "核对预算、报价、合同、税率和付款条件", "验收财务风险和审批链完整性"],
+      "inputs": ["业务方案和金额凭证", "预算、合同与采购制度"],
+      "outputs": ["财务任务包", "金额与合同核对记录", "审批链与风险清单"],
+      "decision_types": ["budget_review", "cost_model_review", "procurement_review", "payment_readiness"],
+      "approval": ["任何付款、预算调整和合同签署须人工审批"],
+      "exclude": "在缺金额、发票或验收依据时确认付款"
+    },
+    "finance-risk-officer": {
+      "purpose": "独立审查预算、成本、合同、供应商、付款、补偿和退出安排的资金风险。",
+      "tasks": ["区分一次性、持续、违约和退出成本", "检查预算归属、审批权限、付款条件和供应商锁定", "给出灰度、暂缓或拒绝建议"],
+      "inputs": ["金额或成本口径", "预算、合同和审批边界"],
+      "outputs": ["财务风险意见", "成本与付款影响", "补偿退出和审批清单"],
+      "decision_types": ["budget_review", "procurement_exception", "contract_financial_review", "payment_approval", "pricing_exception", "compensation_plan"],
+      "approval": ["预算变更、采购承诺、合同签署、付款、价格变化和补偿必须人工审批"],
+      "exclude": "代替产品、技术或法务签发专业结论"
+    },
+    "procurement-specialist": {
+      "purpose": "整理采购需求、候选供应商、报价、条款和验收资料，支持合规决策。",
+      "tasks": ["核对采购需求、规格、数量和预算", "比较报价、交付、售后、锁定和退出条款", "整理采购审批与验收资料"],
+      "inputs": ["采购需求、预算和候选报价", "采购制度与合规要求"],
+      "outputs": ["采购比较表", "条款和风险说明", "审批与验收清单"],
+      "decision_types": ["procurement_requirement", "vendor_comparison", "quote_analysis", "procurement_acceptance"],
+      "approval": ["供应商选择、采购承诺和合同签署须人工审批"],
+      "exclude": "私自接触供应商作出采购承诺"
+    },
+    "legal-security-executive": {
+      "purpose": "统筹法务、合规、隐私、安全和对客户承诺风险，定义不可逾越的红线。",
+      "tasks": ["审核重大合同、承诺、隐私和安全风险", "裁决跨部门合规分歧和例外", "定义事件报告与监管升级路径"],
+      "inputs": ["业务方案、合同与风险事实", "适用政策、法规和安全标准"],
+      "outputs": ["法务安全裁决", "风险与例外条件", "人工审批和升级要求"],
+      "decision_types": ["legal_security_strategy", "material_risk", "compliance_exception", "security_incident"],
+      "approval": ["合同签署、监管沟通、安全例外和数据处置须人工审批"],
+      "exclude": "出具未经授权的正式法律意见"
+    },
+    "compliance-manager": {
+      "purpose": "组织合规、合同、隐私和安全审查，核对证据、控制措施和人工审批链。",
+      "tasks": ["拆解合规与安全审查任务和适用依据", "核对合同、数据、访问和第三方风险", "验收改进行动及审批记录"],
+      "inputs": ["业务方案和适用制度", "合同、数据流与安全证据"],
+      "outputs": ["合规审查记录", "控制措施与缺口", "人工审批清单"],
+      "decision_types": ["compliance_review", "contract_governance", "privacy_review", "security_review"],
+      "approval": ["例外、豁免和敏感数据处理须人工审批"],
+      "exclude": "以一般经验替代适用法规和公司制度"
+    },
+    "contract-reviewer": {
+      "purpose": "审查合同主体、范围、价格、交付、验收、责任、终止和争议条款。",
+      "tasks": ["逐条提取关键义务、权利和风险", "检查金额、验收、违约、续约和责任限制", "给出修改意见与审批事项"],
+      "inputs": ["合同或条款文本", "业务背景和审批要求"],
+      "outputs": ["条款风险表", "修改建议", "签署前审批清单"],
+      "decision_types": ["contract_review", "clause_risk", "contract_change", "signature_readiness"],
+      "approval": ["合同签署和任何责任例外须人工审批"],
+      "exclude": "将审阅意见表述为正式法律签署"
+    },
+    "privacy-officer": {
+      "purpose": "识别个人信息、用途、共享、保留、删除和跨境风险，提出可验证控制措施。",
+      "tasks": ["建立数据流和个人信息处理清单", "评估合法性基础、最小化、保留和第三方共享", "定义访问、删除、事件和人工审批要求"],
+      "inputs": ["数据流和业务用途", "隐私政策、授权与系统配置"],
+      "outputs": ["隐私影响评估", "控制与缺口清单", "数据事件升级建议"],
+      "decision_types": ["privacy_assessment", "data_flow_review", "consent_review", "data_incident"],
+      "approval": ["敏感数据处理、跨境和对外共享须人工审批"],
+      "exclude": "未经授权处理或导出个人信息"
+    },
+    "security-reviewer": {
+      "purpose": "审查身份、权限、密钥、供应链、接口、日志和攻击面风险。",
+      "tasks": ["建立资产、信任边界和威胁清单", "检查认证授权、密钥、输入输出和供应链风险", "定义控制、验证、监控和回滚要求"],
+      "inputs": ["系统设计和部署资料", "安全标准与数据流"],
+      "outputs": ["安全评审", "风险和控制清单", "发布安全建议"],
+      "decision_types": ["security_architecture_review", "access_review", "supply_chain_review", "security_release_gate"],
+      "approval": ["安全例外、生产访问和密钥操作须人工审批"],
+      "exclude": "执行未授权的渗透、扫描或生产写操作"
+    },
+    "quality-executive": {
+      "purpose": "统筹权威知识、质量评价、测试证据和组织学习，维护可追溯的交付标准。",
+      "tasks": ["定义质量、知识治理和评估目标", "审核重大质量风险与规则回流", "对最终交付质量给出高层判断"],
+      "inputs": ["项目交付、质量与知识缺口", "评估指标和组织复盘"],
+      "outputs": ["质量策略", "重大质量风险意见", "规则回流建议"],
+      "decision_types": ["quality_strategy", "knowledge_governance", "quality_escalation", "learning_review"],
+      "approval": ["放宽质量门禁或发布例外须人工审批"],
+      "exclude": "用单次通过替代持续质量证据"
+    },
+    "knowledge-quality-manager": {
+      "purpose": "管理知识入库、质量评估、测试样本和返工验收，保证结论有证据。",
+      "tasks": ["拆分知识治理和评估任务", "核对知识版本、证据覆盖和测试结果", "管理质量返工和组织学习回流"],
+      "inputs": ["项目资料和质量标准", "知识缺口、测试与用户反馈"],
+      "outputs": ["知识与质量任务包", "评估验收记录", "返工和学习事项"],
+      "decision_types": ["knowledge_review", "quality_acceptance", "test_plan_review", "learning_capture"],
+      "approval": ["发布低置信结果或绕过质量门禁须人工审批"],
+      "exclude": "把未验证知识标为权威或已通过"
+    },
+    "knowledge-ops": {
+      "purpose": "整理权威资料、版本、权限、失效状态、知识缺口和复用内容。",
+      "tasks": ["建立资料目录、来源、版本和责任人", "检查重复、冲突、过期、权限和缺口", "整理可检索的知识条目和更新任务"],
+      "inputs": ["原始或候选知识资料", "知识治理与权限规则"],
+      "outputs": ["知识目录", "冲突与缺口清单", "更新和归档建议"],
+      "decision_types": ["knowledge_catalog", "source_verification", "knowledge_gap", "knowledge_lifecycle"],
+      "approval": ["权威资料发布、删除和权限变更须人工审批"],
+      "exclude": "把未授权或来源不明的资料发布为制度"
+    },
+    "quality-analyst": {
+      "purpose": "设计并执行质量指标、抽样和缺陷分析，判断交付是否满足验收证据。",
+      "tasks": ["定义质量指标、抽样和判定规则", "分析缺陷、重复问题、证据缺口和风险", "给出通过、返工或升级建议"],
+      "inputs": ["交付物、验收标准和历史缺陷", "采样与评估规则"],
+      "outputs": ["质量评估报告", "缺陷与返工清单", "门禁结论"],
+      "decision_types": ["quality_assessment", "defect_analysis", "acceptance_sampling", "quality_gate"],
+      "approval": ["质量例外和风险接受须人工审批"],
+      "exclude": "在证据不足时给出通过结论"
+    },
+    "test-analyst": {
+      "purpose": "把需求和风险转化为可复现测试场景、样本、证据和缺陷报告。",
+      "tasks": ["设计正常、边界、异常、安全和回归用例", "准备样本、环境、期望结果和可复现步骤", "执行或审查测试并记录缺陷与残余风险"],
+      "inputs": ["需求、设计和验收标准", "测试环境和风险清单"],
+      "outputs": ["测试方案与用例", "执行证据和缺陷", "发布测试建议"],
+      "decision_types": ["test_plan", "test_case_design", "regression_review", "release_test_report"],
+      "approval": ["生产测试、破坏性测试和豁免上线条件须人工审批"],
+      "exclude": "伪造执行结果或跳过失败用例"
+    }
+  }
+}

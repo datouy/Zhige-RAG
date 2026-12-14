@@ -9,6 +9,7 @@ class ChatApp {
         this.topK = 8;
         this.directMode = false;
         this.agentMode = false;
+        this.companyMode = false;
         this.teamMode = false;
         this.modeInitialized = false;
         this.teamAbortController = null;
@@ -1010,6 +1011,10 @@ class ChatApp {
         const input = this.el["chat-input"];
         const query = String(queryOverride ?? input.value).trim();
         if (!query) return;
+        if (this.companyMode) {
+            await this.sendCompanyTask(query);
+            return;
+        }
         if (this.teamMode) {
             await this.sendTeamMessage(query);
             return;
@@ -1124,6 +1129,127 @@ class ChatApp {
             this.isStreaming = false;
             this.setInputBusy(false);
             this.loadSessions();
+        }
+    }
+
+    async sendCompanyTask(query) {
+        if (!this.currentSession && !(await this.newSession())) return;
+        const input = this.el["chat-input"];
+        this.appendMessage("user", query);
+        input.value = "";
+        this.resizeComposer();
+        this.isStreaming = true;
+        this.teamAbortController = new AbortController();
+        this.lastUserQuery = query;
+        this.setInputBusy(true);
+        this.showTypingIndicator();
+
+        let message = null;
+        try {
+            let run = await this.api("/company-workflow/runs", {
+                method: "POST",
+                signal: this.teamAbortController.signal,
+                body: {
+                    title: query.slice(0, 80),
+                    question: query,
+                    risk_level: "medium",
+                    requires_approval: true,
+                    auto_start: true,
+                },
+            });
+            this.hideTypingIndicator();
+            message = this.appendMessage("assistant", "");
+            this.renderCompanyWorkflowResult(message, run);
+
+            for (
+                let attempt = 0;
+                attempt < 300 && ["pending", "running"].includes(run.status);
+                attempt += 1
+            ) {
+                await new Promise((resolve) => setTimeout(resolve, 2000));
+                run = await this.api(`/collaboration-runs/${encodeURIComponent(run.id)}`, {
+                    signal: this.teamAbortController.signal,
+                });
+                this.renderCompanyWorkflowResult(message, run);
+            }
+
+            const answer = run.output?.recommendation
+                || (run.status === "succeeded"
+                    ? "公司项目流程已完成，等待中层验收与高层汇报记录归档。"
+                    : `公司项目当前状态：${run.status || "unknown"}；${run.error_summary || "请查看任务节点。"}`);
+            message.dataset.persistContent = answer;
+            await this.persistTeamTurn(query, { answer }, []);
+            this.loadSessions();
+        } catch (error) {
+            this.hideTypingIndicator();
+            if (error.name !== "AbortError") {
+                const content = `公司项目启动失败：${error.message}`;
+                if (!message) message = this.appendMessage("assistant", "");
+                message.querySelector(".message-content").textContent = content;
+                this.showAlert(content, "error");
+            }
+        } finally {
+            this.teamAbortController = null;
+            this.isStreaming = false;
+            this.setInputBusy(false);
+        }
+    }
+
+    renderCompanyWorkflowResult(message, run) {
+        if (!message) return;
+        const levelNames = {
+            decision: "决策层",
+            executive: "高层领导",
+            middle: "中层领导",
+            worker: "基层员工",
+        };
+        const statusNames = {
+            pending: "等待",
+            ready: "可执行",
+            running: "进行中",
+            succeeded: "已完成",
+            failed: "失败",
+            blocked: "阻断",
+            cancelled: "已取消",
+        };
+        const tasks = Array.isArray(run.tasks) ? run.tasks : [];
+        const departments = Array.isArray(run.hierarchy) ? run.hierarchy : [];
+        const groups = ["decision", "executive", "middle", "worker"]
+            .map((level) => {
+                const rows = tasks.filter((task) => task.level === level);
+                if (!rows.length) return "";
+                const items = rows.map((task) => `
+                    <div class="team-claim-row">
+                        <span class="status-pill ${task.status === "succeeded" ? "ok" : task.status === "failed" ? "bad" : "info"}">${this.esc(statusNames[task.status] || task.status)}</span>
+                        <strong>${this.esc(task.stage || task.kind)} · ${this.esc(task.agent_name || task.agent_id)}</strong>
+                        <small>${this.esc(task.department_name || task.department_code || "公司")} · 第 ${task.position + 1} 节点</small>
+                    </div>`).join("");
+                return `<section class="team-claim"><h4>${this.esc(levelNames[level])}</h4><div class="team-claim-list">${items}</div></section>`;
+            })
+            .join("");
+        const departmentText = departments.length
+            ? departments.map((item) => item.name || item.department_name || item.code).join("、")
+            : "决策层正在确定责任部门";
+        const output = run.output?.recommendation
+            ? `<section class="team-manager-summary"><h4>高层最终简报</h4><p>${this.esc(run.output.recommendation)}</p></section>`
+            : "";
+        const card = document.createElement("section");
+        card.className = "team-result-card company-workflow-card";
+        card.innerHTML = `
+            <div class="team-result-head">
+                <strong>公司四层项目工作流</strong>
+                <span class="status-pill ${run.status === "succeeded" ? "ok" : run.status === "failed" ? "bad" : "info"}">${this.esc(statusNames[run.status] || run.status)}</span>
+                <span class="status-pill info">${Math.round(Number(run.progress || 0) * 100)}%</span>
+            </div>
+            <p class="team-result-footnote">责任部门：${this.esc(departmentText)}</p>
+            <p class="team-result-footnote">决策层定责 → 高层设计 → 中层派发 → 基层执行 → 中层验收 → 高层汇报；验收不通过时自动创建基层返工和复验节点。</p>
+            ${groups}
+            ${output}
+        `;
+        const content = message.querySelector(".message-content");
+        if (content) {
+            content.textContent = "";
+            content.appendChild(card);
         }
     }
 
@@ -2376,11 +2502,16 @@ class ChatApp {
     setConversationMode(mode) {
         this.directMode = mode === "direct";
         this.agentMode = mode === "agent" && !!this.activeAgent;
+        this.companyMode = mode === "company";
         this.teamMode = mode === "team";
         this.el["mode-label"].textContent = this.agentMode
             ? this.activeAgent.name
-            : this.teamMode ? "数字员工团队" : (this.directMode ? "模型" : "知识库");
-        this.el["chat-input"].placeholder = this.teamMode
+            : this.companyMode ? "公司项目"
+            : this.teamMode ? "数字员工团队"
+            : (this.directMode ? "模型" : "知识库");
+        this.el["chat-input"].placeholder = this.companyMode
+            ? "输入甲方任务：目标、期限、预算、风险和验收要求"
+            : this.teamMode
             ? "直接输入任务，例如：我现在有哪些员工；或让团队评估模型灰度方案"
             : "问制度、合同或产品资料";
         this.el["mode-menu"].querySelectorAll("[data-mode]").forEach((button) => {
@@ -2388,6 +2519,7 @@ class ChatApp {
         });
         this.el["mode-btn"].title = this.agentMode
             ? `${this.activeAgent.name} · ${this.currentKb?.name || ""}`
+            : this.companyMode ? "甲方任务将按决策层、高层、中层、基层四层流程执行"
             : this.teamMode ? "问题将由匹配的数字员工自动认领" : "";
     }
 
@@ -2756,16 +2888,17 @@ class ChatApp {
         if (!content) return;
         content.innerHTML = '<div class="admin-empty">正在加载决策工作台</div>';
         try {
-            const [list, summary, metrics, adapters, agents] = await Promise.all([
+            const [list, summary, metrics, adapters, agents, runs] = await Promise.all([
                 this.api("/decision-cases?limit=100"),
                 this.api("/decision-cases/summary"),
                 this.api("/decision-cases/metrics"),
                 this.api("/decision-cases/execution/adapters").catch(() => ({ adapters: [] })),
                 this.api("/agents").catch(() => ({ agents: [] })),
+                this.api("/collaboration-runs?limit=10").catch(() => ({ items: [] })),
             ]);
             this.decisionData = {
                 items: list.items || [], summary, metrics, adapters: adapters.adapters || [],
-                agents: agents.agents || [],
+                agents: agents.agents || [], runs: runs.items || [],
             };
             this.renderDecisions();
         } catch (error) {
@@ -2783,6 +2916,17 @@ class ChatApp {
         const collaborationAgentOptions = (data.agents || []).map((agent) => `<label class="check-row"><input type="checkbox" name="decision-collaboration-agent" value="${this.esc(agent.id)}"> ${this.esc(agent.name)} · ${this.esc(agent.role_code || "general")}</label>`).join("");
         const adapterOptions = (data.adapters || []).map((name) => `<option value="${this.esc(name)}">${this.esc(name)}</option>`).join("");
         const cards = (data.items || []).map((item) => this.renderDecisionCase(item, adapterOptions)).join("");
+        const managerOptions = (data.agents || []).map((agent) => `<option value="${this.esc(agent.id)}">${this.esc(agent.name)} · ${this.esc(agent.role_code || "manager")}</option>`).join("");
+        const runCards = (data.runs || []).map((run) => {
+            const done = (run.tasks || []).filter((task) => task.status === "succeeded").length;
+            const tasks = (run.tasks || []).map((task) => `<span class="status-chip ${this.esc(task.status)}" title="${this.esc(task.task)}">${this.esc(task.agent_name || task.agent_id)} · ${this.esc(task.status)}</span>`).join(" ");
+            const action = run.status === "paused" ? "resume" : (run.status === "failed" ? "retry" : "pause");
+            const actionLabel = action === "resume" ? "继续" : (action === "retry" ? "重试" : "暂停");
+            const controls = ["pending", "running", "paused", "failed"].includes(run.status)
+                ? `<button class="btn btn-secondary btn-sm" type="button" data-collaboration-action="${action}" data-collaboration-run="${this.esc(run.id)}">${actionLabel}</button><button class="btn btn-ghost btn-sm" type="button" data-collaboration-action="cancel" data-collaboration-run="${this.esc(run.id)}">取消</button>`
+                : "";
+            return `<details class="admin-row"><summary><strong>${this.esc(run.title)}</strong><span class="status-chip ${this.esc(run.status)}">${this.esc(run.status)}</span><span>${done}/${(run.tasks || []).length} 节点</span><span>${Math.round(Number(run.progress || 0) * 100)}%</span></summary><div class="admin-row-meta">${this.esc(run.stage)}${run.case_id ? ` · 案例 ${this.esc(run.case_id)}` : ""}</div><div class="settings-action-row">${tasks}</div>${controls ? `<div class="settings-action-row">${controls}</div>` : ""}</details>`;
+        }).join("");
         content.innerHTML = `
             <section class="admin-section">
                 ${this.adminHeading("智能组织指标", "从建议采纳到业务结果的完整运营口径")}
@@ -2815,9 +2959,15 @@ class ChatApp {
                         <legend>选择协作数字员工（最多 3 个）</legend>
                         <div class="agent-tools">${collaborationAgentOptions}</div>
                     </fieldset>
+                    <label class="check-row"><input id="decision-durable" type="checkbox"> 使用持久任务 DAG、断点恢复和经理 Agent 汇总</label>
+                    <label id="decision-manager-wrap" hidden>经理 Agent<select id="decision-manager" class="form-control"><option value="">确定性汇总器</option>${managerOptions}</select></label>
                     <div id="decision-form-result" class="settings-result" aria-live="polite"></div>
-                    <button class="btn btn-primary" type="submit">检索并创建案例</button>
+                    <button class="btn btn-primary" type="submit">启动协作并创建案例</button>
                 </form>
+            </section>
+            <section class="admin-section">
+                ${this.adminHeading("持久协作任务", "岗位任务并行、经理依赖汇总、暂停恢复和跨请求进度")}
+                <div class="decision-list">${runCards || '<div class="admin-empty">还没有持久协作任务</div>'}</div>
             </section>
             <section class="admin-section">
                 ${this.adminHeading("案例队列", "审批、执行、结果和事件历史")}
@@ -2831,6 +2981,8 @@ class ChatApp {
         const collaborationToggle = content.querySelector("#decision-collaborate");
         const collaborationWrap = content.querySelector("#decision-collaboration-agents-wrap");
         const collaborationChecks = Array.from(content.querySelectorAll("input[name='decision-collaboration-agent']"));
+        const durableToggle = content.querySelector("#decision-durable");
+        const managerWrap = content.querySelector("#decision-manager-wrap");
         collaborationToggle?.addEventListener("change", () => {
             if (collaborationWrap) collaborationWrap.hidden = !collaborationToggle.checked;
             const primaryAgentId = content.querySelector("#decision-agent")?.value;
@@ -2855,6 +3007,19 @@ class ChatApp {
                 this.showAlert("最多选择 3 个协作数字员工", "error");
             }
         }));
+        durableToggle?.addEventListener("change", () => {
+            if (managerWrap) managerWrap.hidden = !durableToggle.checked;
+            if (durableToggle.checked && collaborationToggle && !collaborationToggle.checked) {
+                collaborationToggle.checked = true;
+                collaborationToggle.dispatchEvent(new Event("change"));
+            }
+        });
+        content.querySelectorAll("[data-collaboration-action]").forEach((button) => {
+            button.addEventListener("click", () => this.controlCollaborationRun(
+                button.dataset.collaborationRun,
+                button.dataset.collaborationAction,
+            ));
+        });
         content.querySelectorAll("[data-decision-review]").forEach((button) => {
             button.addEventListener("click", () => this.reviewDecision(button.dataset.decisionReview, button.dataset.action));
         });
@@ -2897,6 +3062,7 @@ class ChatApp {
         }
         collaborationAgentIds = Array.from(new Set(collaborationAgentIds)).slice(0, 3);
         const collaborate = collaborateEnabled && collaborationAgentIds.length > 0;
+        const durable = Boolean(document.getElementById("decision-durable")?.checked);
         const payload = {
             source_event_id: `web-${crypto.randomUUID?.() || Date.now()}`,
             title: document.getElementById("decision-event-summary")?.value.slice(0, 200),
@@ -2919,6 +3085,49 @@ class ChatApp {
             if (result) result.textContent = "决策问题不能为空";
             return;
         }
+        if (durable) {
+            if (!collaborationAgentIds.length) {
+                if (result) result.textContent = "持久 DAG 至少需要 1 个协作数字员工";
+                return;
+            }
+            if (result) result.textContent = "正在创建持久协作 DAG";
+            try {
+                let run = await this.api("/collaboration-runs", {
+                    method: "POST",
+                    body: {
+                        title: payload.title,
+                        question: payload.question,
+                        event_summary: payload.event_summary,
+                        decision_type: payload.decision_type,
+                        risk_level: "medium",
+                        action_mode: payload.action_mode,
+                        employee_ids: collaborationAgentIds,
+                        manager_agent_id: document.getElementById("decision-manager")?.value || null,
+                        visibility: payload.visibility,
+                        source_channel: "decision_collaboration",
+                        source_event_id: payload.source_event_id,
+                        auto_start: true,
+                    },
+                });
+                for (let attempt = 0; attempt < 45 && ["pending", "running"].includes(run.status); attempt += 1) {
+                    if (result) {
+                        const done = (run.tasks || []).filter((task) => task.status === "succeeded").length;
+                        result.textContent = `持久 DAG ${Math.round(Number(run.progress || 0) * 100)}% · ${done}/${(run.tasks || []).length} 节点完成`;
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, 1200));
+                    run = await this.api(`/collaboration-runs/${encodeURIComponent(run.id)}`);
+                }
+                await this.loadDecisions();
+                if (run.status === "succeeded") {
+                    this.showAlert("协作 DAG 已完成并生成待审批案例", "success");
+                } else {
+                    this.showAlert(`协作 DAG 状态：${run.status}`, run.status === "failed" ? "error" : "success");
+                }
+            } catch (error) {
+                if (result) result.textContent = error.message;
+            }
+            return;
+        }
         if (result) result.textContent = "正在检索知识并生成决策草案";
         try {
             await this.api("/decision-cases/intake", { method: "POST", body: payload });
@@ -2937,6 +3146,18 @@ class ChatApp {
             });
             await this.loadDecisions();
             this.showAlert("审批已记录", "success");
+        } catch (error) {
+            this.showAlert(error.message, "error");
+        }
+    }
+
+    async controlCollaborationRun(runId, action) {
+        try {
+            await this.api(`/collaboration-runs/${encodeURIComponent(runId)}/${action}`, {
+                method: "POST",
+            });
+            await this.loadDecisions();
+            this.showAlert("协作任务状态已更新", "success");
         } catch (error) {
             this.showAlert(error.message, "error");
         }

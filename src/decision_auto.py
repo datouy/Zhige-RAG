@@ -161,6 +161,7 @@ def generate_decision_draft(
             f"也不得为其添加知识库引用）：{event_summary.strip()[:4000]}\n"
             f"需要决策：{question.strip()}"
         )
+    routing_question = question.split("\n请专门完成：", 1)[0].strip() or question
     groups = ["*"]
     if (getattr(user, "department", "") or "").strip():
         groups.append(user.department.strip())
@@ -169,6 +170,7 @@ def generate_decision_draft(
         top_k=top_k,
         user_id=user.id,
         allowed_groups=groups,
+        routing_question=routing_question,
     )
     answer = str(_result_value(result, "answer", "") or "").strip()
     sources = list(_result_value(result, "sources", []) or [])
@@ -197,6 +199,7 @@ def generate_decision_draft(
                 top_k=top_k,
                 user_id=user.id,
                 allowed_groups=groups,
+                routing_question=routing_question,
             )
             retry_sources = list(_result_value(retry_result, "sources", []) or [])
             retry_hits = list(_result_value(retry_result, "raw_hits", []) or [])
@@ -232,6 +235,7 @@ def generate_decision_draft(
                 pipeline._retrieve(
                     focused_query,
                     top_k=top_k,
+                    where=None,
                     allowed_groups=groups,
                 )
                 or []

@@ -14,6 +14,7 @@
 - ``agent``        : ReAct Agent 路由
 - ``saved_agents`` : 保存 Agent（知识范围 / 说明 / 工具权限）
 - ``decision_cases`` : 知识驱动的决策、人工复核与执行结果
+- ``collaboration_runs`` : 可恢复的多数字员工任务 DAG 与进度流
 - ``mcp``          : 本机 MCP stdio 服务配置与工具发现
 - ``eval``         : 评估端点
 - ``feedback``     : 反馈层（用户反馈 / 统计 / 差评导出评估集 / 长期记忆管理）
@@ -28,6 +29,7 @@ from .acl import router as acl_router
 from .admin import router as admin_router
 from .agent import router as agent_router
 from .chat import router as chat_router
+from .collaboration_runs import router as collaboration_runs_router
 from .connectors import router as connectors_router
 from .documents import router as documents_router
 from .decision_cases import router as decision_cases_router
@@ -51,6 +53,7 @@ __all__ = [
     "admin_router",
     "agent_router",
     "chat_router",
+    "collaboration_runs_router",
     "connectors_router",
     "decision_cases_router",
     "documents_router",

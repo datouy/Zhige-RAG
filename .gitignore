@@ -135,3 +135,7 @@ data/ingest_jobs.json.tmp
 # OpenSERP local Windows runtime (downloaded by scripts/openserp.ps1)
 .openserp/
 
+# Local acceptance runtimes (portable PostgreSQL binaries and isolated rehearsal data)
+.runtime/
+data/simulation/
+

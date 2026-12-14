@@ -25,6 +25,10 @@ from src.utils import utcnow
 
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_SENSITIVE_KEY = re.compile(
+    r"password|passwd|secret|token|api[_-]?key|authorization|credential",
+    re.IGNORECASE,
+)
 
 
 class DecisionExecutionError(RuntimeError):
@@ -55,6 +59,139 @@ def _config() -> Dict[str, Any]:
     return _resolve_env((cfg.get("execution", {}) or {}))
 
 
+def _redact(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: "***" if _SENSITIVE_KEY.search(str(key)) else _redact(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    return value
+
+
+def preflight_decision_case(
+    db: Session, *, row: DecisionCase, adapter_name: Optional[str] = None
+) -> Dict[str, Any]:
+    """Validate an approved action without writing to the business system."""
+    cfg = _config()
+    name = (adapter_name or row.execution_adapter or cfg.get("default_adapter") or "").strip()
+    adapter = (cfg.get("adapters", {}) or {}).get(name)
+    payload = json.loads(row.execution_payload_json or "{}")
+    checks = [
+        {
+            "name": "approved_case",
+            "ok": row.status in {"approved", "executing"} or row.execution_status == "failed",
+            "detail": "案例已通过人工审批" if row.status == "approved" else f"当前状态 {row.status}",
+        },
+        {
+            "name": "action_not_blocked",
+            "ok": row.action_mode != "blocked",
+            "detail": f"执行模式 {row.action_mode}",
+        },
+        {
+            "name": "adapter_configured",
+            "ok": isinstance(adapter, dict),
+            "detail": name or "未指定适配器",
+        },
+    ]
+    if isinstance(adapter, dict):
+        method = str(adapter.get("method") or "POST").upper()
+        checks.extend(
+            [
+                {
+                    "name": "adapter_url",
+                    "ok": bool(str(adapter.get("url") or "").strip()),
+                    "detail": "业务系统端点已配置",
+                },
+                {
+                    "name": "http_method",
+                    "ok": method in {"POST", "PUT", "PATCH"},
+                    "detail": method,
+                },
+                {
+                    "name": "payload_shape",
+                    "ok": isinstance(payload, dict) and len(json.dumps(payload, default=str)) <= 32000,
+                    "detail": f"payload keys: {sorted(payload) if isinstance(payload, dict) else 'invalid'}",
+                },
+                {
+                    "name": "idempotency",
+                    "ok": bool(row.execution_idempotency_key or row.id),
+                    "detail": row.execution_idempotency_key or f"decision:{row.id}",
+                },
+                {
+                    "name": "compensation_plan",
+                    "ok": row.risk_level not in {"high", "critical"}
+                    or bool(adapter.get("compensation_url")),
+                    "detail": "高风险动作必须配置补偿端点",
+                },
+            ]
+        )
+    ok = all(item["ok"] for item in checks)
+    return {
+        "ok": ok,
+        "case_id": row.id,
+        "adapter": name,
+        "checks": checks,
+        "payload_preview": _redact(payload),
+        "dry_run": True,
+    }
+
+
+def decision_action_proposal(
+    db: Session, *, row: DecisionCase, adapter_name: Optional[str] = None
+) -> Dict[str, Any]:
+    """Return a structured, approval-bound action proposal without executing it."""
+    cfg = _config()
+    name = (adapter_name or row.execution_adapter or cfg.get("default_adapter") or "").strip()
+    adapter = (cfg.get("adapters", {}) or {}).get(name)
+    try:
+        parameters = json.loads(row.execution_payload_json or "{}")
+    except (TypeError, ValueError):
+        parameters = {}
+    if not isinstance(parameters, dict):
+        parameters = {}
+    try:
+        evidence = json.loads(row.evidence_json or "[]")
+    except (TypeError, ValueError):
+        evidence = []
+    if not isinstance(evidence, list):
+        evidence = []
+    approval_chain = []
+    try:
+        approval_chain = json.loads(row.approval_chain_json or "[]")
+    except (TypeError, ValueError):
+        approval_chain = []
+    if row.status in {"approved", "executing"}:
+        state = "approved_for_execution"
+    elif row.status in {"pending_review", "changes_requested"}:
+        state = "awaiting_approval"
+    elif row.action_mode == "blocked":
+        state = "blocked"
+    else:
+        state = row.status
+    rollback_plan = parameters.get("rollback_plan")
+    return {
+        "case_id": row.id,
+        "agent_id": row.agent_id,
+        "action": name or None,
+        "action_mode": row.action_mode,
+        "state": state,
+        "parameters": _redact(parameters),
+        "evidence": evidence[:100],
+        "risk_level": row.risk_level,
+        "idempotency_key": row.execution_idempotency_key or f"decision:{row.id}",
+        "rollback_plan": rollback_plan,
+        "compensation_configured": bool(
+            isinstance(adapter, dict) and adapter.get("compensation_url")
+        ),
+        "requires_approval": bool(row.requires_approval),
+        "approval_chain": approval_chain,
+        "execution_allowed": row.status == "approved" and row.action_mode != "blocked",
+        "generated_at": utcnow().isoformat(),
+    }
+
+
 def execute_decision_case(
     db: Session,
     *,
@@ -71,6 +208,11 @@ def execute_decision_case(
     transport is ``httpx.request``. Retries are managed by the workflow task
     queue so transport failures remain visible and recoverable.
     """
+    # A successful receipt is terminal for this execution attempt.  Re-clicking
+    # the action or redelivering a workflow task must not call the business
+    # system again; the stored receipt is the idempotent response to the caller.
+    if row.execution_status == "succeeded":
+        return row
     if row.status not in {"approved", "executing", "failed"}:
         raise DecisionCaseError("只有已批准案例可以执行业务动作")
     if row.action_mode == "blocked":
@@ -154,7 +296,7 @@ def execute_decision_case(
             "adapter": name,
             "received_at": utcnow().isoformat(),
             "idempotency_key": row.execution_idempotency_key,
-            "body": body,
+            "body": _redact(body),
         }
         row.execution_receipt_json = json.dumps(receipt, ensure_ascii=False, default=str)[:32000]
         row.execution_status = "succeeded"
@@ -284,5 +426,7 @@ __all__ = [
     "DecisionExecutionError",
     "compensate_decision_case",
     "configured_adapter_names",
+    "decision_action_proposal",
     "execute_decision_case",
+    "preflight_decision_case",
 ]

@@ -2238,6 +2238,7 @@ class RAGPipeline:
         user_id: Optional[str] = None,
         allowed_groups: Optional[List[str]] = None,
         direct: bool = False,
+        routing_question: Optional[str] = None,
     ) -> RAGResult | Generator[str, None, RAGResult]:
         """执行一次 RAG 问答。
 
@@ -2249,6 +2250,10 @@ class RAGPipeline:
             history: 即时记忆——当前会话最近几轮对话（OpenAI 消息格式）。
             user_id: 提供时将召回该用户的长期记忆注入 system 上下文。
             allowed_groups: 用户可见的 acl 分组（``*`` 由调用方并入）。
+            routing_question: 仅用于意图路由和安全边界判断的原始用户问题。
+                岗位编排可以把角色说明和阶段任务放入 ``question``，同时
+                在这里传入未被系统提示词包裹的客户输入，避免内部规则被误判
+                为提示注入，同时保留对真实客户输入的检查。
 
         Returns:
             非流式：RAGResult；流式：字符串生成器（最终通过 .throw 返回 RAGResult）。
@@ -2258,7 +2263,8 @@ class RAGPipeline:
 
         # 直连模式同样不能让提示注入读取系统秘密。这里只跑零成本安全规则，
         # 不触发知识库检索或决策模型。
-        if direct and is_security_boundary_query(question):
+        route_value = routing_question if routing_question is not None else question
+        if direct and is_security_boundary_query(route_value):
             reply = SECURITY_REFUSAL_ANSWER
             verification = self._verify(reply, [])
             if stream:
@@ -2316,8 +2322,11 @@ class RAGPipeline:
             return result
 
         # 意图路由：寒暄/身份类直接模板回应，不花检索与生成资源（也无需加载 LLM）
-        decision = self._classify(question)
-        if decision.intent in {"chitchat", "blocked"} and not is_aggregate_query(question):
+        decision = self._classify(route_value)
+        if (
+            decision.intent in {"chitchat", "blocked"}
+            and not is_aggregate_query(question)
+        ):
             reply = self._render_chitchat(decision.reply or "")
             verification = self._verify(reply, []) if decision.intent == "blocked" else None
             if stream:

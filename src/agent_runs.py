@@ -12,6 +12,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from src.db.models import AgentRun, CostLedger, SavedAgent, User
+from src.employee_routing import is_generic_intake_decision_type
 from src.utils import utcnow
 
 
@@ -104,6 +105,7 @@ def enforce_agent_request_policy(
     amount: Optional[float] = None,
     action_mode: str = "",
     source_channel: str = "",
+    allow_generic_intake: bool = False,
 ) -> None:
     """Apply the employee's structured job scope to a concrete request."""
     if agent is None:
@@ -113,7 +115,9 @@ def enforce_agent_request_policy(
     if isinstance(task_types, str):
         task_types = [task_types]
     allowed_types = {str(item).strip().lower() for item in task_types if str(item).strip()}
-    if allowed_types and str(decision_type or "").strip().lower() not in allowed_types:
+    requested_type = str(decision_type or "").strip().lower()
+    generic_intake = allow_generic_intake and is_generic_intake_decision_type(requested_type)
+    if allowed_types and not generic_intake and requested_type not in allowed_types:
         raise AgentPolicyError("当前任务类型不在数字员工岗位范围内")
 
     channels = scope.get("source_channels") or []

@@ -54,6 +54,8 @@ class AuditAction(str, Enum):
     DECISION_CASE_CREATE = "decision_case_create"
     DECISION_CASE_REVIEW = "decision_case_review"
     DECISION_CASE_OUTCOME = "decision_case_outcome"
+    COLLABORATION_RUN_CREATE = "collaboration_run_create"
+    COLLABORATION_RUN_CONTROL = "collaboration_run_control"
     EVALUATION_RUN = "evaluation_run"
     CONNECTOR_CREATE = "connector_create"
     CONNECTOR_UPDATE = "connector_update"

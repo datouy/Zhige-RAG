@@ -260,6 +260,7 @@ async def lifespan(app: FastAPI):
 
             async def _workflow_loop() -> None:
                 from src.db.database import SessionLocal
+                from src.collaboration_runs import process_due_collaboration_runs
                 from src.decision_sla import scan_decision_slas_once
                 from src.organization_memory import reconcile_organization_learning
                 from src.workflow_engine import process_due_tasks, reconcile_decision_work
@@ -277,6 +278,16 @@ async def lifespan(app: FastAPI):
                             logger.info("工作流已处理 %d 个任务", attempted)
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("工作流任务执行失败（稍后重试）: %s", exc)
+
+                    try:
+                        collaboration_count = await asyncio.to_thread(
+                            process_due_collaboration_runs,
+                            limit=min(5, int(workflow_cfg.get("batch_size", 20) or 20)),
+                        )
+                        if collaboration_count:
+                            logger.info("协作 DAG 已完成 %d 个任务", collaboration_count)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("协作 DAG 推进失败（租约到期后重试）: %s", exc)
 
                     if started - last_reconcile >= reconcile_seconds:
                         last_reconcile = started
@@ -442,6 +453,7 @@ from api.routes import (
     admin_router,
     agent_router,
     chat_router,
+    collaboration_runs_router,
     connectors_router,
     decision_cases_router,
     documents_router,
@@ -468,6 +480,7 @@ app.include_router(acl_router)
 app.include_router(settings_router)
 app.include_router(kb_router)
 app.include_router(chat_router)
+app.include_router(collaboration_runs_router)
 app.include_router(connectors_router)
 app.include_router(documents_router)
 app.include_router(governance_router)

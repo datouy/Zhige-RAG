@@ -24,6 +24,7 @@ from src.db.models import AgentDelegation, KnowledgeBase, SavedAgent, User
 from src.decision_auto import DecisionDraft, generate_decision_draft
 from src.employee_routing import (
     RoutingPlan,
+    is_generic_intake_decision_type,
     route_agents,
     score_agent,
 )
@@ -184,12 +185,14 @@ def select_claiming_agents(
     action_mode: str = "assisted",
 ) -> tuple[List[tuple[SavedAgent, int, List[str]]], List[SavedAgent]]:
     agents = _accessible_agents(db, user)
+    generic_intake = is_generic_intake_decision_type(decision_type)
     plan = route_agents(
         agents,
         query,
         explicit_agent_ids=explicit_agent_ids,
         decision_type=decision_type,
         action_mode=action_mode,
+        allow_generic_intake=generic_intake,
     )
     ranked = [
         (
@@ -315,12 +318,14 @@ def run_team_chat(
     employees = _accessible_agents(db, user)
     if not employees:
         return employee_directory(db, user)
+    generic_intake = is_generic_intake_decision_type(decision_type)
     plan = route_agents(
         employees,
         query,
         explicit_agent_ids=explicit_agent_ids,
         decision_type=decision_type,
         action_mode=action_mode,
+        allow_generic_intake=generic_intake,
     )
     if plan.needs_clarification:
         return _clarification_response(db, user, plan, employees)
@@ -378,6 +383,7 @@ def run_team_chat(
                 amount=amount,
                 action_mode=action_mode,
                 source_channel=source_channel,
+                allow_generic_intake=generic_intake,
             )
             run = start_agent_run(
                 db,

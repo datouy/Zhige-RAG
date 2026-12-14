@@ -1,0 +1,223 @@
+{
+  "schema_version": "1.0",
+  "company": {
+    "code": "zhige-digital-enterprise",
+    "name": "知阁部门岗位数字员工公司",
+    "operating_principle": "客户提出目标，决策层定义责任与边界，高层设计项目，中层验收交付，基层在岗位知识库和权限内完成工作。",
+    "customer_role": "甲方客户",
+    "human_governance_rule": "付款、合同、生产发布、对外承诺和真实业务系统写入保留人工最终审批。"
+  },
+  "levels": [
+    {
+      "code": "decision",
+      "name": "决策层",
+      "rank": 4,
+      "authority": "受理客户任务，识别真实意图和约束，选择责任部门、工作方式、优先级、预算边界和升级路径。",
+      "must_not": ["代替部门完成专业分析", "跳过证据直接批准", "绕过人工审批执行写操作"]
+    },
+    {
+      "code": "executive",
+      "name": "高层领导",
+      "rank": 3,
+      "authority": "把决策指令转化为项目章程，定义核心方案、交付物、验收指标、资源计划和关键风险。",
+      "must_not": ["越级修改基层原始产出且不留痕", "隐瞒中层验收问题", "替代人工批准高风险动作"]
+    },
+    {
+      "code": "middle",
+      "name": "中层领导",
+      "rank": 2,
+      "authority": "拆解岗位任务，明确输入和交付标准，组织基层执行，逐项验收并把返工要求写回任务。",
+      "must_not": ["未核对证据即验收通过", "自行放宽高层验收标准", "把未达标结果直接上报为已完成"]
+    },
+    {
+      "code": "worker",
+      "name": "基层员工",
+      "rank": 1,
+      "authority": "在所属部门知识库、工作说明和工具白名单内完成具体内容，引用证据并报告缺料、风险和转人工事项。",
+      "must_not": ["越权读取其他部门资料", "编造事实或指标", "未经审批写入业务系统"]
+    }
+  ],
+  "decision_body": {
+    "role_code": "management-committee",
+    "name": "经营管理委员会",
+    "department": "strategy_pmo",
+    "level": "decision",
+    "responsibilities": [
+      "复述客户原始任务并区分显性要求、隐含意图和未确认假设",
+      "选择最多三个首批责任部门并为跨部门事项指定主责",
+      "规定交付时限、预算上限、风险等级、人工审批门槛和升级路径",
+      "决定是否需要拆分批次，以及哪些工作可以并行"
+    ],
+    "required_outputs": ["客户意图摘要", "责任部门与主责部门", "工作方式", "关键结果与验收口径", "约束与升级路径"]
+  },
+  "departments": [
+    {
+      "code": "strategy_pmo",
+      "name": "战略与项目管理部",
+      "mission": "把客户目标转为可执行项目，管理范围、节奏、依赖、资源和跨部门协同。",
+      "level_roles": {
+        "executive": [{"role_code": "pmo-executive", "name": "项目管理总监", "reports_to": "management-committee"}],
+        "middle": [{"role_code": "project-program-manager", "name": "项目经理", "reports_to": "pmo-executive"}],
+        "worker": [
+          {"role_code": "requirement-analyst", "name": "需求分析师", "reports_to": "project-program-manager"},
+          {"role_code": "planner", "name": "计划与里程碑专员", "reports_to": "project-program-manager"}
+        ]
+      }
+    },
+    {
+      "code": "product_customer",
+      "name": "产品与客户成功部",
+      "mission": "定义客户问题、产品体验、成功指标，并建设可用、准确、可升级的客户服务内容。",
+      "level_roles": {
+        "executive": [{"role_code": "product-customer-executive", "name": "产品与客户成功总监", "reports_to": "management-committee"}],
+        "middle": [
+          {"role_code": "product-manager", "name": "产品经理", "reports_to": "product-customer-executive"},
+          {"role_code": "customer-success-manager", "name": "客户成功经理", "reports_to": "product-customer-executive"}
+        ],
+        "worker": [
+          {"role_code": "product-specialist", "name": "产品专员", "reports_to": "product-manager"},
+          {"role_code": "ux-researcher", "name": "用户研究员", "reports_to": "product-manager"},
+          {"role_code": "faq-specialist", "name": "FAQ 专员", "reports_to": "customer-success-manager"},
+          {"role_code": "customer-success-ops", "name": "客户成功运营", "reports_to": "customer-success-manager"}
+        ]
+      }
+    },
+    {
+      "code": "technology_data",
+      "name": "技术与数据部",
+      "mission": "负责模型、数据、系统集成、性能、安全接入和上线后的技术回滚能力。",
+      "level_roles": {
+        "executive": [{"role_code": "technology-executive", "name": "技术总监", "reports_to": "management-committee"}],
+        "middle": [
+          {"role_code": "engineering-manager", "name": "研发经理", "reports_to": "technology-executive"},
+          {"role_code": "data-manager", "name": "数据经理", "reports_to": "technology-executive"}
+        ],
+        "worker": [
+          {"role_code": "algorithm-engineer", "name": "算法工程师", "reports_to": "engineering-manager"},
+          {"role_code": "backend-engineer", "name": "后端工程师", "reports_to": "engineering-manager"},
+          {"role_code": "data-analyst", "name": "数据分析师", "reports_to": "data-manager"},
+          {"role_code": "mlops-engineer", "name": "MLOps 工程师", "reports_to": "engineering-manager"}
+        ]
+      }
+    },
+    {
+      "code": "delivery_operations",
+      "name": "交付与运营部",
+      "mission": "把方案落到日常流程、服务台、监控和应急响应，并保证一线能够稳定使用。",
+      "level_roles": {
+        "executive": [{"role_code": "delivery-executive", "name": "交付与运营总监", "reports_to": "management-committee"}],
+        "middle": [{"role_code": "delivery-manager", "name": "交付经理", "reports_to": "delivery-executive"}],
+        "worker": [
+          {"role_code": "process-designer", "name": "流程设计师", "reports_to": "delivery-manager"},
+          {"role_code": "operations-analyst", "name": "运营分析师", "reports_to": "delivery-manager"},
+          {"role_code": "incident-coordinator", "name": "事件协调员", "reports_to": "delivery-manager"}
+        ]
+      }
+    },
+    {
+      "code": "finance_procurement",
+      "name": "财务与采购部",
+      "mission": "控制预算、采购、合同、付款、成本、退出和补偿边界。",
+      "level_roles": {
+        "executive": [{"role_code": "finance-executive", "name": "财务总监", "reports_to": "management-committee"}],
+        "middle": [{"role_code": "finance-manager", "name": "财务经理", "reports_to": "finance-executive"}],
+        "worker": [
+          {"role_code": "finance-risk-officer", "name": "财务风险官", "reports_to": "finance-manager"},
+          {"role_code": "procurement-specialist", "name": "采购专员", "reports_to": "finance-manager"}
+        ]
+      }
+    },
+    {
+      "code": "legal_security",
+      "name": "法务合规与安全部",
+      "mission": "审查合同、隐私、数据、安全和对外承诺风险，并定义必须转人工的事项。",
+      "level_roles": {
+        "executive": [{"role_code": "legal-security-executive", "name": "法务合规与安全总监", "reports_to": "management-committee"}],
+        "middle": [{"role_code": "compliance-manager", "name": "合规经理", "reports_to": "legal-security-executive"}],
+        "worker": [
+          {"role_code": "contract-reviewer", "name": "合同审阅员", "reports_to": "compliance-manager"},
+          {"role_code": "privacy-officer", "name": "隐私专员", "reports_to": "compliance-manager"},
+          {"role_code": "security-reviewer", "name": "安全审阅员", "reports_to": "compliance-manager"}
+        ]
+      }
+    },
+    {
+      "code": "knowledge_quality",
+      "name": "知识与质量部",
+      "mission": "管理权威资料、知识缺口、质量评估、测试样本和复盘回流。",
+      "level_roles": {
+        "executive": [{"role_code": "quality-executive", "name": "知识与质量总监", "reports_to": "management-committee"}],
+        "middle": [{"role_code": "knowledge-quality-manager", "name": "知识质量经理", "reports_to": "quality-executive"}],
+        "worker": [
+          {"role_code": "knowledge-ops", "name": "知识运营专员", "reports_to": "knowledge-quality-manager"},
+          {"role_code": "quality-analyst", "name": "质量评估员", "reports_to": "knowledge-quality-manager"},
+          {"role_code": "test-analyst", "name": "测试分析师", "reports_to": "knowledge-quality-manager"}
+        ]
+      }
+    }
+  ],
+  "work_package_policy": {
+    "max_concurrent_departments": 3,
+    "max_workers_per_package": 3,
+    "manager_agents_per_package": 1,
+    "default_rework_cycles": 2,
+    "parallel_rule": "一个工作包最多三个基层岗位并行；超过三个部门或岗位时由决策层拆成有依赖关系的批次。",
+    "single_accountability_rule": "每个工作包必须指定一个主责中层和一个主责高层；可以会签，但最终责任不能分散。"
+  },
+  "workflow": {
+    "stages": [
+      {"id": "D1", "name": "客户任务受理", "owner_level": "decision", "owner": "management-committee", "input": "customer_request", "output": "accepted_request", "gate": "原始诉求、目标、期限和已知约束已记录"},
+      {"id": "D2", "name": "意图与风险分析", "owner_level": "decision", "owner": "management-committee", "input": "accepted_request", "output": "decision_analysis", "gate": "显性要求、隐含意图、假设、风险和人工审批边界已分开说明"},
+      {"id": "D3", "name": "责任部门与工作方式决策", "owner_level": "decision", "owner": "management-committee", "input": "decision_analysis", "output": "decision_directive", "gate": "主责部门、协同部门、目标指标、预算、SLA、批次和升级路径已确认"},
+      {"id": "E1", "name": "高层部门分析", "owner_level": "executive", "owner": "selected_department_executives", "input": "decision_directive", "output": "department_analyses", "gate": "各高层基于本部门资料给出目标、证据、约束、风险和核心设计意见"},
+      {"id": "E2", "name": "项目核心方案设计", "owner_level": "executive", "owner": "lead_executive", "input": "department_analyses", "output": "project_charter", "gate": "甲方意图、范围、里程碑、交付物、指标体系、资源、风险和审批矩阵完整"},
+      {"id": "P1", "name": "任务拆解与派发", "owner_level": "middle", "owner": "lead_middle_manager", "input": "project_charter", "output": "department_briefs", "gate": "每个岗位都有负责人、资料范围、工具、输出模板、禁止事项、截止时间和验收清单"},
+      {"id": "W1", "name": "基层岗位执行", "owner_level": "worker", "owner": "assigned_workers", "input": "department_briefs", "output": "work_products", "gate": "产出包含关键事实引用、未验证项、缺料说明和人工升级事项"},
+      {"id": "M1", "name": "中层逐项验收", "owner_level": "middle", "owner": "assigned_middle_managers", "input": "work_products", "output": "quality_reviews", "gate": "逐项检查完整性、证据、口径、权限、格式和可执行性，并给出通过或打回结论"},
+      {"id": "W2", "name": "基层返工", "owner_level": "worker", "owner": "rejected_workers", "input": "quality_reviews", "output": "revised_work_products", "gate": "逐条回应中层意见并保留修改前后差异"},
+      {"id": "E3", "name": "高层最终汇报", "owner_level": "executive", "owner": "lead_executive", "input": "accepted_work_products_quality_reviews", "output": "executive_brief", "gate": "已完成事项、风险、分歧、未验证项、成本和待人工审批事项均如实说明"},
+      {"id": "H1", "name": "人工审批", "owner_level": "decision", "owner": "human_approver", "input": "executive_brief", "output": "approval_decision", "gate": "高风险、付款、合同、对外承诺和写操作按审批矩阵取得人工批准"},
+      {"id": "A1", "name": "受控执行", "owner_level": "worker", "owner": "approved_executor", "input": "approval_decision", "output": "execution_receipt", "gate": "预检、幂等、超时、回执、失败重试和补偿计划均具备"},
+      {"id": "L1", "name": "复盘与规则回流", "owner_level": "executive", "owner": "lead_executive", "input": "execution_receipt_and_quality_reviews", "output": "learning_items", "gate": "形成案例、评估样本、知识缺口和规则建议"}
+    ],
+    "transitions": [
+      {"from": "D1", "to": "D2", "condition": "任务信息足以启动分析"},
+      {"from": "D1", "to": "D1", "condition": "缺少目标、范围或期限中的关键一项", "action": "向客户澄清", "loop": true},
+      {"from": "D2", "to": "D3", "condition": "意图、约束和风险已形成书面判断"},
+      {"from": "D3", "to": "E1", "condition": "工作包不超过并发上限"},
+      {"from": "D3", "to": "D3", "condition": "责任部门超过三个或依赖复杂", "action": "拆批并排序", "loop": true},
+      {"from": "E1", "to": "E2", "condition": "高层分析齐备"},
+      {"from": "E2", "to": "P1", "condition": "项目章程通过决策层确认"},
+      {"from": "P1", "to": "W1", "condition": "岗位任务包完整"},
+      {"from": "W1", "to": "M1", "condition": "基层提交带证据的产出"},
+      {"from": "M1", "to": "E3", "condition": "全部验收通过"},
+      {"from": "M1", "to": "W2", "condition": "存在打回项且返工次数小于上限", "loop": true},
+      {"from": "W2", "to": "M1", "condition": "返工完成并可复验", "loop": true},
+      {"from": "M1", "to": "E3", "condition": "返工达到上限仍未通过", "effect": "按残余风险升级，不得伪报完成"},
+      {"from": "E3", "to": "H1", "condition": "存在人工审批事项"},
+      {"from": "E3", "to": "L1", "condition": "无需外部执行"},
+      {"from": "H1", "to": "A1", "condition": "审批通过"},
+      {"from": "H1", "to": "E3", "condition": "审批要求补充或拒绝", "loop": true},
+      {"from": "A1", "to": "L1", "condition": "执行成功或已补偿回滚"}
+    ]
+  },
+  "contracts": {
+    "customer_request": ["task_id", "customer", "request", "business_goal", "deadline", "constraints", "attachments"],
+    "decision_directive": ["intent", "stated_requirements", "inferred_requirements", "assumptions", "lead_department", "departments", "work_packages", "kpis", "budget", "risk_level", "sla", "approval_boundary", "escalation_path"],
+    "project_charter": ["customer_intent", "scope", "non_goals", "deliverables", "milestones", "metrics", "resources", "dependencies", "risks", "acceptance_criteria"],
+    "department_brief": ["work_package_id", "lead_executive", "middle_manager", "worker", "task", "knowledge_scope", "tools", "required_output", "evidence_rules", "forbidden_actions", "deadline", "acceptance_checklist"],
+    "work_product": ["task_id", "agent_id", "result", "evidence", "assumptions", "gaps", "risks", "handoff_required"],
+    "quality_review": ["task_id", "reviewer_id", "result", "checklist", "rejected_items", "required_fixes", "deadline", "rework_cycle"],
+    "executive_brief": ["completed", "outcomes", "evidence_summary", "departments", "cost", "sla", "resolved_disagreements", "residual_risks", "approval_requests", "recommended_next_step"]
+  },
+  "status_model": {
+    "run": ["queued", "decisioning", "executing", "reviewing", "rework", "awaiting_approval", "executing_action", "completed", "escalated", "failed", "cancelled"],
+    "task": ["draft", "ready", "running", "submitted", "accepted", "changes_requested", "resubmitted", "completed", "blocked", "cancelled"],
+    "audit_fields": ["actor_id", "agent_id", "level", "department", "timestamp", "input_hash", "output", "evidence", "decision", "rework_cycle", "case_id"]
+  },
+  "acceptance": {
+    "decision_complete": ["甲方意图已复述", "责任部门与主责部门明确", "工作包未超过并发上限", "预算与审批边界明确"],
+    "execution_complete": ["每个基层任务都有引用证据", "中层逐项验收", "打回意见闭环或升级", "高层保留分歧和残余风险"],
+    "audit_complete": ["每一层输出可追溯", "返工有前后版本", "成本和 SLA 已记录", "最终案例与人工审批链关联"]
+  }
+}
