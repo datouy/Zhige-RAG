@@ -9,6 +9,9 @@ class ChatApp {
         this.topK = 8;
         this.directMode = false;
         this.agentMode = false;
+        this.teamMode = false;
+        this.modeInitialized = false;
+        this.teamAbortController = null;
         this.currentKb = null;
         this.knowledgeBases = [];
         this.agents = [];
@@ -312,12 +315,13 @@ class ChatApp {
         if (label && !/Mac|iPhone|iPad/.test(navigator.platform)) label.textContent = "Ctrl K";
     }
 
-    async api(path, { method = "GET", body = null, raw = false } = {}) {
+    async api(path, { method = "GET", body = null, raw = false, signal = null } = {}) {
         const headers = {};
         if (body && !raw) headers["Content-Type"] = "application/json";
         const response = await fetch(`/api/v1${path}`, {
             method,
             headers,
+            signal,
             body: body ? (raw ? body : JSON.stringify(body)) : undefined,
         });
         const text = await response.text();
@@ -712,6 +716,7 @@ class ChatApp {
         const kb = this.knowledgeBases.find((item) => item.id === kbId);
         if (!kb) return;
         this.currentKb = kb;
+        this.modeInitialized = true;
         this.setConversationMode("knowledge");
         this.currentSession = null;
         this.renderKnowledgeBases();
@@ -1005,6 +1010,10 @@ class ChatApp {
         const input = this.el["chat-input"];
         const query = String(queryOverride ?? input.value).trim();
         if (!query) return;
+        if (this.teamMode) {
+            await this.sendTeamMessage(query);
+            return;
+        }
         if (!this.currentKb) {
             this.showAlert("请先选择知识库", "error");
             return;
@@ -1055,6 +1064,233 @@ class ChatApp {
             agent_id: this.agentMode ? this.activeAgent.id : null,
             request_id: this.activeRequestId,
         }));
+    }
+
+    async sendTeamMessage(query) {
+        const input = this.el["chat-input"];
+        if (!this.currentSession && this.currentKb) await this.newSession();
+
+        this.appendMessage("user", query);
+        input.value = "";
+        this.resizeComposer();
+        this.isStreaming = true;
+        this.activeRequestId = window.crypto?.randomUUID?.()
+            || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+        this.lastUserQuery = query;
+        this.currentSources = [];
+        this.currentVerification = null;
+        this.currentTimings = {};
+        this.teamAbortController = new AbortController();
+        this.setInputBusy(true);
+        this.showTypingIndicator();
+
+        try {
+            const result = await this.api("/agent/team/chat", {
+                method: "POST",
+                signal: this.teamAbortController.signal,
+                body: {
+                    query,
+                    session_id: this.currentSession?.id || null,
+                    decision_type: "business_event",
+                    action_mode: "assisted",
+                    source_channel: "agent_chat",
+                },
+            });
+            this.hideTypingIndicator();
+            const sources = (result.evidence || []).map((item, index) => ({
+                ...item,
+                index: item.index || index + 1,
+                title: item.title || [item.agent_name, item.source].filter(Boolean).join(" · "),
+            }));
+            this.currentSources = sources;
+            this.currentVerification = sources.length
+                ? { status: "partial" }
+                : null;
+            const message = this.appendMessage("assistant", result.answer || "团队未返回可展示的回答。");
+            this.renderTeamResult(message, result);
+            this.addMessageActions(message, query, sources);
+            this.attachEvidence(message, this.currentVerification, {}, sources, query);
+            if (sources.length) this.showSources(sources);
+            await this.persistTeamTurn(query, result, sources);
+        } catch (error) {
+            if (error.name !== "AbortError") {
+                this.hideTypingIndicator();
+                this.appendMessage("assistant", `团队处理失败：${error.message}`);
+                this.showAlert(`团队处理失败：${error.message}`, "error");
+            }
+        } finally {
+            this.teamAbortController = null;
+            this.activeRequestId = null;
+            this.isStreaming = false;
+            this.setInputBusy(false);
+            this.loadSessions();
+        }
+    }
+
+    renderTeamResult(message, result) {
+        if (!message) return;
+        const card = document.createElement("section");
+        card.className = "team-result-card";
+        const head = document.createElement("div");
+        head.className = "team-result-head";
+        const title = document.createElement("strong");
+        title.textContent = result.mode === "directory"
+            ? "数字员工目录"
+            : result.mode === "clarification" ? "岗位路由需要补充信息" : "经理汇总与岗位意见";
+        const count = document.createElement("span");
+        count.className = "status-pill info";
+        count.textContent = `${Number(result.employee_count || result.employees?.length || 0)} 位在岗`;
+        const routeConfidence = Number(result.routing?.confidence);
+        head.append(title, count);
+        if (Number.isFinite(routeConfidence) && result.mode !== "directory") {
+            const confidence = document.createElement("span");
+            confidence.className = "status-pill info";
+            confidence.textContent = `路由 ${Math.round(routeConfidence * 100)}%`;
+            head.appendChild(confidence);
+        }
+        card.appendChild(head);
+
+        const claims = Array.isArray(result.claims) ? result.claims : [];
+        const collaborationChain = Array.isArray(result.collaboration_chain)
+            ? result.collaboration_chain
+            : [];
+        if (collaborationChain.length > 1) {
+            const trace = document.createElement("div");
+            trace.className = "team-collaboration-chain";
+            trace.textContent = `员工协作链：${collaborationChain
+                .map((step) => step.to_agent_name || "数字员工")
+                .join(" → ")}`;
+            card.appendChild(trace);
+        }
+        const manager = result.manager;
+        if (manager && typeof manager === "object") {
+            const managerCard = document.createElement("section");
+            managerCard.className = "team-manager-summary";
+            const managerHead = document.createElement("div");
+            managerHead.className = "team-manager-head";
+            const managerTitle = document.createElement("strong");
+            managerTitle.textContent = "经理汇总";
+            const managerStatus = document.createElement("span");
+            const completionStatus = manager.completion_status || "needs_more_work";
+            managerStatus.className = `status-pill ${completionStatus === "ready_for_human_review" ? "warn" : "bad"}`;
+            managerStatus.textContent = completionStatus === "ready_for_human_review"
+                ? "待人工评审"
+                : completionStatus === "blocked" ? "已阻断" : "需补工作";
+            managerHead.append(managerTitle, managerStatus);
+            managerCard.appendChild(managerHead);
+
+            const decision = document.createElement("p");
+            decision.className = "team-manager-decision";
+            decision.textContent = manager.decision || "暂不形成结论";
+            const reason = document.createElement("p");
+            reason.className = "team-manager-reason";
+            reason.textContent = manager.reason || "尚未形成可用汇总。";
+            managerCard.append(decision, reason);
+
+            const conflicts = Array.isArray(manager.unresolved_conflicts)
+                ? manager.unresolved_conflicts
+                : [];
+            if (conflicts.length) {
+                const conflict = document.createElement("p");
+                conflict.className = "team-manager-conflict";
+                conflict.textContent = `待人工裁决 ${conflicts.length} 项：${conflicts
+                    .slice(0, 2)
+                    .map((item) => item.marker || item.text || "结论冲突")
+                    .join("、")}`;
+                managerCard.appendChild(conflict);
+            }
+            const approvals = Array.isArray(manager.required_approvals)
+                ? manager.required_approvals
+                : [];
+            if (approvals.length) {
+                const approval = document.createElement("small");
+                approval.textContent = `人工审批：${approvals.join("；")}`;
+                managerCard.appendChild(approval);
+            }
+            card.appendChild(managerCard);
+        }
+        if (claims.length) {
+            claims.forEach((claim) => {
+                const details = document.createElement("details");
+                details.className = "team-claim";
+                if (claim.status === "succeeded") details.open = true;
+                const summary = document.createElement("summary");
+                const identity = document.createElement("span");
+                identity.className = "team-claim-identity";
+                identity.innerHTML = `<strong>${this.esc(claim.agent_name || "数字员工")}</strong><span>${this.esc(claim.role_code || "general")} · ${this.esc(claim.kb_name || "本岗位知识库")}</span>`;
+                const state = document.createElement("span");
+                const statusClass = claim.status === "succeeded" ? "ok" : claim.status === "blocked" ? "warn" : "bad";
+                const statusLabel = claim.status === "succeeded" ? "已认领并完成" : claim.status === "blocked" ? "已阻断" : "执行失败";
+                state.className = `status-pill ${statusClass}`;
+                state.textContent = statusLabel;
+                summary.append(identity, state);
+                details.appendChild(summary);
+
+                const reason = document.createElement("p");
+                reason.className = "team-claim-reason";
+                reason.textContent = claim.claim_reason || claim.task || "按岗位范围认领";
+                details.appendChild(reason);
+                if (claim.answer) {
+                    const answer = document.createElement("div");
+                    answer.className = "team-claim-answer";
+                    this.setRichText(answer, claim.answer);
+                    details.appendChild(answer);
+                }
+                if (claim.error) {
+                    const error = document.createElement("p");
+                    error.className = "team-claim-error";
+                    error.textContent = claim.error;
+                    details.appendChild(error);
+                }
+                const meta = document.createElement("small");
+                meta.textContent = `证据 ${Number(claim.evidence?.length || 0)} 条 · 运行 ${claim.run_id || "未创建"}`;
+                details.appendChild(meta);
+                card.appendChild(details);
+            });
+        } else if (result.mode === "directory" && Array.isArray(result.employees) && result.employees.length) {
+            const list = document.createElement("div");
+            list.className = "team-employee-grid";
+            result.employees.forEach((employee) => {
+                const row = document.createElement("article");
+                row.className = "team-employee-row";
+                row.innerHTML = `
+                    <div><strong>${this.esc(employee.name)}</strong><span class="status-pill ok">${this.esc(employee.status === "active" ? "在岗" : (employee.status || "未知"))}</span></div>
+                    <p>${this.esc(employee.role_code || "general")} · ${this.esc(employee.department || "未设部门")} · ${this.esc(employee.kb_name || "知识库")}</p>
+                    <small>可认领：${this.esc((employee.claim_topics || []).join("、") || "通用资料检索")}</small>`;
+                list.appendChild(row);
+            });
+            card.appendChild(list);
+        }
+
+        const footnote = document.createElement("p");
+        footnote.className = "team-result-footnote";
+        footnote.textContent = result.mode === "clarification"
+            ? "系统未启动员工或创建运行记录；补充一个关键信息后会重新路由。"
+            : "团队问答只形成岗位建议并保留证据；不会自动执行外部写操作，最终责任仍由人工负责人承担。";
+        card.appendChild(footnote);
+        message.appendChild(card);
+    }
+
+    async persistTeamTurn(query, result, sources) {
+        if (!this.currentSession?.id) return;
+        try {
+            await this.api(`/sessions/${this.currentSession.id}/messages`, {
+                method: "POST",
+                body: { role: "user", content: query },
+            });
+            await this.api(`/sessions/${this.currentSession.id}/messages`, {
+                method: "POST",
+                body: {
+                    role: "assistant",
+                    content: result.answer || "",
+                    sources,
+                    verification: this.currentVerification,
+                    timings: {},
+                },
+            });
+        } catch (error) {
+            console.error("团队消息保存失败", error);
+        }
     }
 
     async handleEvent(payload) {
@@ -1128,6 +1364,16 @@ class ChatApp {
 
     stopStreaming() {
         if (!this.isStreaming) return;
+        if (this.teamAbortController) {
+            this.teamAbortController.abort();
+            this.teamAbortController = null;
+            this.hideTypingIndicator();
+            this.isStreaming = false;
+            this.activeRequestId = null;
+            this.appendMessage("assistant", "已停止本次团队查询。本次未执行任何业务动作。");
+            this.setInputBusy(false);
+            return;
+        }
         const requestId = this.activeRequestId;
         const socket = this.activeSocket || (this.agentMode ? this.agentWs : this.ws);
         if (requestId && socket?.readyState === WebSocket.OPEN) {
@@ -2113,6 +2359,12 @@ class ChatApp {
     }
 
     chooseConversationMode(mode) {
+        this.modeInitialized = true;
+        if (mode === "team") {
+            this.setConversationMode("team");
+            if (!this.agents.length) this.openAgents();
+            return;
+        }
         if (mode === "agent") {
             if (this.activeAgent && !this.agentMode) this.setConversationMode("agent");
             else this.openAgents();
@@ -2124,13 +2376,19 @@ class ChatApp {
     setConversationMode(mode) {
         this.directMode = mode === "direct";
         this.agentMode = mode === "agent" && !!this.activeAgent;
+        this.teamMode = mode === "team";
         this.el["mode-label"].textContent = this.agentMode
             ? this.activeAgent.name
-            : (this.directMode ? "模型" : "知识库");
+            : this.teamMode ? "数字员工团队" : (this.directMode ? "模型" : "知识库");
+        this.el["chat-input"].placeholder = this.teamMode
+            ? "直接输入任务，例如：我现在有哪些员工；或让团队评估模型灰度方案"
+            : "问制度、合同或产品资料";
         this.el["mode-menu"].querySelectorAll("[data-mode]").forEach((button) => {
             button.setAttribute("aria-checked", String(button.dataset.mode === mode));
         });
-        this.el["mode-btn"].title = this.agentMode ? `${this.activeAgent.name} · ${this.currentKb?.name || ""}` : "";
+        this.el["mode-btn"].title = this.agentMode
+            ? `${this.activeAgent.name} · ${this.currentKb?.name || ""}`
+            : this.teamMode ? "问题将由匹配的数字员工自动认领" : "";
     }
 
     async loadAgents() {
@@ -2146,6 +2404,13 @@ class ChatApp {
         this.agentTemplates = templateResult.status === "fulfilled" ? (templateResult.value.templates || []) : [];
         if (this.activeAgent) {
             this.activeAgent = this.agents.find((agent) => agent.id === this.activeAgent.id) || null;
+        }
+        const activeEmployees = this.agents.filter((agent) => agent.status === "active");
+        if (!this.modeInitialized && activeEmployees.length) {
+            this.modeInitialized = true;
+            this.setConversationMode("team");
+        } else if (this.teamMode && !activeEmployees.length) {
+            this.setConversationMode("knowledge");
         }
         if (!this.activeAgent && this.agentMode) this.setConversationMode("knowledge");
     }
@@ -2210,6 +2475,7 @@ class ChatApp {
 
     async activateAgent(agent) {
         this.activeAgent = agent;
+        this.modeInitialized = true;
         const kb = this.knowledgeBases.find((item) => item.id === agent.kb_id);
         if (kb) this.currentKb = kb;
         this.currentSession = null;
