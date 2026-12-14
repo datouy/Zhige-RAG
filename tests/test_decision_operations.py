@@ -16,7 +16,7 @@ from src.agent_runs import (
     finish_agent_run,
     start_agent_run,
 )
-from src.agent_orchestration import collaborate_on_decision
+from src.agent_orchestration import _task_for_agent, collaborate_on_decision
 from src.db.models import (
     Base,
     CostLedger,
@@ -29,7 +29,7 @@ from src.db.models import (
     User,
     WorkflowTask,
 )
-from src.decision_auto import create_decision_from_event
+from src.decision_auto import create_decision_from_event, generate_decision_draft
 from src.decision_cases import (
     DecisionCaseError,
     create_decision_case,
@@ -301,6 +301,65 @@ def test_multi_agent_collaboration_records_delegations_and_conflicts(db_session)
     assert result.conflicts
     assert result.draft.risk_level == "high"
     assert "协作意见" in result.draft.recommendation
+
+
+def test_finance_risk_employee_receives_finance_specific_task():
+    agent = SavedAgent(
+        user_id="owner",
+        kb_id="kb-finance",
+        name="财务风险官",
+        role_code="finance-risk",
+        instructions="审核预算、合同、付款和成本风险",
+        max_steps=5,
+        department="finance",
+    )
+
+    task = _task_for_agent(agent, 2)
+
+    assert task.startswith("【财务风险职责认领】")
+    assert "预算上限" in task
+    assert "供应商合同" in task
+    assert "转人工复核" in task
+
+
+def test_employee_fallback_replaces_insufficient_answer_with_grounded_evidence():
+    user = _user("owner", department="algorithm")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-algorithm",
+        name="算法工程师数字员工",
+        role_code="algorithm-engineer",
+        instructions="审核模型灰度门禁",
+        max_steps=5,
+        department="algorithm",
+    )
+
+    class Pipeline:
+        def answer(self, *args, **kwargs):
+            return SimpleNamespace(
+                answer="抱歉，知识库中未找到相关信息，无法回答该问题。",
+                sources=[
+                    {
+                        "source": "algorithm-gates.md",
+                        "snippet": "进入 5% 灰度前必须完成容量压测和回滚演练。",
+                        "score": 0.9,
+                    }
+                ],
+                raw_hits=[],
+                verification={},
+            )
+
+    draft = generate_decision_draft(
+        user=user,
+        question="缺少压测和回滚演练，能否进入灰度？",
+        agent=agent,
+        pipeline=Pipeline(),
+    )
+
+    assert "已从本岗位知识库检索到 1 条可核验依据" in draft.recommendation
+    assert "容量压测和回滚演练" in draft.recommendation
+    assert "[1]" in draft.recommendation
+    assert "未找到相关信息" not in draft.recommendation
 
 
 def test_execution_idempotency_receipt_and_compensation(db_session, monkeypatch):

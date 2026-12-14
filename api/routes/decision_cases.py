@@ -19,7 +19,15 @@ from src.agent_runs import (
     run_usage_summary,
 )
 from src.db.database import get_db
-from src.db.models import DecisionCase, DecisionShare, SavedAgent, User, WorkflowTask
+from src.db.models import (
+    AgentDelegation,
+    AgentRun,
+    DecisionCase,
+    DecisionShare,
+    SavedAgent,
+    User,
+    WorkflowTask,
+)
 from src.decision_auto import create_decision_from_event
 from src.decision_cases import (
     ACTION_MODES,
@@ -397,7 +405,11 @@ def api_intake_decision_event(
             row = create_decision_case(
                 db,
                 created_by=current_user.id,
-                assigned_to=body.assigned_to,
+                # The orchestrator always names a human owner for the final
+                # decision.  Persist it even when the caller did not explicitly
+                # set assigned_to, otherwise the case is orphaned from the
+                # collaboration result.
+                assigned_to=body.assigned_to or result.final_owner,
                 kb_id=case_kb_id,
                 agent_id=selected_agent_id,
                 title=body.title or body.event_summary[:200] or "协作业务决策",
@@ -560,6 +572,48 @@ def api_get_decision_case(
         }
         for item in shares
     ]
+    # Expose the durable collaboration trace on the case detail.  Delegations
+    # are linked through their AgentRun, so query only the runs attached to this
+    # case and keep the employee names alongside the stored task/output.
+    runs = db.query(AgentRun).filter(AgentRun.case_id == row.id).all()
+    run_ids = [item.id for item in runs]
+    delegations = (
+        db.query(AgentDelegation)
+        .filter(AgentDelegation.run_id.in_(run_ids))
+        .order_by(AgentDelegation.created_at.asc())
+        .all()
+        if run_ids
+        else []
+    )
+    agent_ids = {
+        str(value)
+        for item in delegations
+        for value in (item.from_agent_id, item.to_agent_id)
+        if value
+    }
+    agent_names = {
+        item.id: item.name
+        for item in db.query(SavedAgent).filter(SavedAgent.id.in_(agent_ids)).all()
+    } if agent_ids else {}
+    payload["delegations"] = [
+        {
+            "id": item.id,
+            "from_agent_id": item.from_agent_id,
+            "from_agent_name": agent_names.get(item.from_agent_id),
+            "to_agent_id": item.to_agent_id,
+            "to_agent_name": agent_names.get(item.to_agent_id),
+            "department": item.department,
+            "task": item.task,
+            "status": item.status,
+            "run_id": item.run_id,
+            "output": item.output_text or "",
+            "error_summary": item.error_summary,
+            "created_at": item.created_at.isoformat() if item.created_at else None,
+            "completed_at": item.completed_at.isoformat() if item.completed_at else None,
+        }
+        for item in delegations
+    ]
+    payload["final_owner"] = row.assigned_to or row.created_by
     return payload
 
 

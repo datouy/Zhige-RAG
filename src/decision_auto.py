@@ -91,17 +91,45 @@ def _role_grounded_fallback(agent: SavedAgent, evidence: List[Dict[str, Any]]) -
     excerpts: List[str] = []
     for item in candidates:
         quote = re.sub(r"\s+", " ", str(item.get("quote") or "")).strip()
-        if len(quote) < 24 or "公开参考" in quote:
+        if len(quote) < 16 or "公开参考" in quote:
             continue
         excerpts.append(quote[:220])
         if len(excerpts) == 2:
             break
-    basis = "；".join(excerpts) if excerpts else "岗位知识库检索记录"
+    if not excerpts:
+        return ""
+    cited = []
+    for index, item in enumerate(candidates, 1):
+        quote = re.sub(r"\s+", " ", str(item.get("quote") or "")).strip()
+        if len(quote) < 16 or "公开参考" in quote:
+            continue
+        source = str(item.get("source") or "本岗位知识库").strip()
+        cited.append(f"[{index}] {quote[:220]}（来源：{source}）")
+        if len(cited) == 2:
+            break
     return (
         f"【{agent.name}岗位职责认领】已从本岗位知识库检索到 {len(evidence)} 条可核验依据。"
         "系统未返回可通过安全校验的生成式结论，因此不补造判断。"
-        f"关键岗位依据：{basis}。"
+        + "\n"
+        + "\n".join(cited)
+        + "\n"
         "请岗位责任人据此形成正式意见，并在人类审批前补齐未验证项。"
+    )
+
+
+def _answer_is_insufficient(answer: str) -> bool:
+    """Detect the extractive engine's safe refusal when retrieval still has evidence."""
+    compact = re.sub(r"\s+", "", answer or "")
+    return any(
+        marker in compact
+        for marker in (
+            "未找到相关信息",
+            "没有找到相关信息",
+            "无法回答该问题",
+            "无法确定该问题",
+            "检索到的资料中没有",
+            "未检索到足够",
+        )
     )
 
 
@@ -260,8 +288,9 @@ def generate_decision_draft(
                 f"{owner_label}生成式建议未通过引用或事实校验，"
                 "已安全替换；岗位知识库存在可核验依据，需按下列证据人工复核后形成正式意见。"
             )
-        elif not answer and agent is not None:
-            recommendation = _role_grounded_fallback(agent, evidence)
+        elif agent is not None and (not answer or _answer_is_insufficient(answer)):
+            grounded = _role_grounded_fallback(agent, evidence)
+            recommendation = grounded or answer or "请人工基于下列依据确认业务动作。"
         else:
             recommendation = answer or "请人工基于下列依据确认业务动作。"
         basis = "\n".join(
