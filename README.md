@@ -499,6 +499,14 @@ SLA 扫描会创建持久化提醒任务、记录升级事件、把逾期自动�
 | GET | `/api/v1/agent-runs/{id}` | 查看一次完整运行 |
 | GET | `/api/v1/agent-runs/metrics/summary` | 运行成功率、P95、token、成本和接管率 |
 | GET | `/api/v1/agents/{id}/metrics` | 单个数字员工运营指标 |
+| POST | `/api/v1/agent/team/chat` | 统一团队入口：查询员工目录，或按岗位范围让员工自动认领并回答 |
+
+`agent/team/chat` 默认用于普通团队问答：管理类问题直接返回员工名单；业务问题会结合岗位能力词、
+岗位声明的正向样例、字符/词元能力向量、跨部门触发词和任务权限进行混合路由，最多选择 3 位
+员工。路由置信度不足时只追问一个关键信息，不会随便启动员工。员工分别使用各自知识库回答后，
+经理汇总层会保留证据、分歧和待审批项，并明确 `ready_for_human_review`、`needs_more_work` 或
+`blocked` 完成状态。该入口不会自动创建正式决策案例，也不会执行外部写操作；需要正式审批、SLA
+或执行回执时仍进入 `decision-cases/intake`。
 
 预算耗尽或不在班次时，运行会被拒绝。决策完成后，后台任务会自动生成复盘、评估样本、
 规则修订建议；资料不足或结果失败时同时创建知识缺口。
@@ -515,6 +523,24 @@ SLA 扫描会创建持久化提醒任务、记录升级事件、把逾期自动�
 `--dry-run` 只发现工具并校验配置，不写入数据库。首个生产岗位模板是
 `config/digital_employees/algorithm_engineer.json`，配套 Git、受限网页抓取 MCP 和
 大厂岗位对标说明见 `config/digital_employees/README.md`。
+
+最小数字员工团队还包括产品经理与财务风险官。默认先部署职责问答能力，不连接 MCP；
+三个岗位分别绑定独立知识库，协作意见保留到同一个决策案例，最终责任仍由人工负责人承担：
+
+```powershell
+# 只校验，不写数据库
+.\\.venv\\Scripts\\python.exe scripts/provision_digital_team.py --dry-run
+
+# 部署产品经理、算法工程师、财务风险官
+.\\.venv\\Scripts\\python.exe scripts/provision_digital_team.py
+
+# 岗位 MCP 完成审批后，再显式启用
+.\\.venv\\Scripts\\python.exe scripts/provision_digital_team.py --with-mcp
+```
+
+岗位契约、动作成熟度和 MCP 开放顺序见
+`config/digital_employees/README.md`。现阶段员工只能检索、分析和形成行动提案；
+生产配置、预算调整、合同签署、付款、发布和对外承诺必须保留人工审批。
 
 岗位可声明 `response_policy`，为简单查询和复杂方案分别设置中文字符上限；API 会把
 上限转换为本次请求的生成 token 预算并在返回前执行结构边界截断。AgentRun 的
@@ -739,6 +765,8 @@ Zhige-RAG/
 │   ├── connectors/           GitHub / S3 / Feishu / Confluence 增量同步
 │   ├── reranker.py          重排（bge 交叉编码 / d1 决策打分）
 │   ├── feedback_router.py   差评自动分流（choice 原语 → 处理环节）
+│   ├── employee_routing.py  数字员工混合能力路由与低置信度澄清
+│   ├── team_synthesis.py    经理汇总、冲突保留与完成状态校验
 │   ├── ingest_guard.py      入库质检 / 合规门禁（score + noul 原语）
 │   ├── llm_provider.py      LLM 后端抽象（local / ollama / openai）
 │   ├── embeddings_provider.py  Embedding 后端抽象
