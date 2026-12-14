@@ -772,11 +772,16 @@ class RAGPipeline:
     def _answer_cache_key(self, question: str, top_k: int,
                           where: Optional[Dict[str, Any]],
                           allowed_groups: Optional[List[str]]) -> Any:
+        import hashlib
         import json
         try:
             norm = normalize_query(question or "")
         except Exception:
             norm = (question or "").strip()
+        # 岗位说明、安全模板等长前缀可能超过 500 字；若直接截断问题，
+        # 不同业务问题会生成相同缓存键并串用旧答案。缓存键只保存完整问题的
+        # 稳定摘要，既避免截断碰撞，也控制 Redis/进程内键长度。
+        question_digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()
         try:
             where_s = json.dumps(where, sort_keys=True, default=str, ensure_ascii=False)
         except Exception:
@@ -785,7 +790,7 @@ class RAGPipeline:
             getattr(self.vector_store, "collection_name", ""),
             self._collection_version(),
             getattr(self.vector_store, "lexical_signature", ""),
-            norm[:500],
+            question_digest,
             int(top_k or 0),
             where_s,
             tuple(sorted(allowed_groups or [])),

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from src.document_loader import load_document
@@ -167,6 +169,24 @@ def test_complex_query_sufficiency_rejects_unrelated_candidates():
     assert pipeline._assess_retrieval_sufficiency(
         "住宿标准和报销时限分别是什么？", hits
     ) is False
+
+
+def test_answer_cache_key_hashes_full_question_instead_of_truncating_prefix():
+    vector_store = SimpleNamespace(
+        collection_name="kb-product",
+        lexical_signature="lexical-v1",
+        count=lambda: 10,
+        _mutation_version=0,
+    )
+    pipeline = object.__new__(RAGPipeline)
+    pipeline.vector_store = vector_store
+    shared_prefix = "岗位说明：" + "产品职责与安全边界。" * 35
+    first = shared_prefix + "请评估推荐模型 V2 进入 5% 灰度。"
+    second = shared_prefix + "请设计面向新用户的首购优惠活动。"
+
+    assert pipeline._answer_cache_key(first, 8, None, ["*"]) != (
+        pipeline._answer_cache_key(second, 8, None, ["*"])
+    )
 
 
 def test_remote_llm_and_embedding_backends_construct_without_optional_runtime():
