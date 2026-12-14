@@ -102,6 +102,21 @@ def _task_for_agent(agent: SavedAgent, index: int) -> str:
 
     role_key = f"{agent.role_code or ''} {agent.department or ''}".lower()
     instruction_key = (agent.instructions or "").lower()
+    if any(
+        term in role_key
+        for term in (
+            "algorithm",
+            "machine-learning",
+            "ml-engineer",
+            "算法",
+            "模型工程",
+        )
+    ):
+        return (
+            "【算法职责认领】请核对线上与简单基线、可复现实验、离线指标和分群表现；"
+            "明确容量压测、P95 延迟、错误率、监控告警、A/B 分流、漂移监测与回滚门禁。"
+            "缺少容量压测、回滚演练或关键评测证据时必须标记未验证，不能签发灰度。"
+        )
     if any(term in role_key for term in ("engineering", "architect", "架构", "研发")):
         return (
             "【技术职责认领】请给出容量假设、架构与数据流、SLO 与延迟目标、安全边界、"
@@ -112,6 +127,25 @@ def _task_for_agent(agent: SavedAgent, index: int) -> str:
             "【产品职责认领】请明确业务目标、受影响用户、量化成功指标、需求边界、"
             "验收标准和发布策略；将容量、权限与回滚证据列为本岗位依赖，不能代替"
             "研发或质量岗位签发发布。"
+        )
+    if any(
+        term in role_key
+        for term in (
+            "finance",
+            "financial",
+            "treasury",
+            "cfo",
+            "财务",
+            "资金",
+            "预算",
+            "procurement",
+            "采购",
+        )
+    ):
+        return (
+            "【财务风险职责认领】请核对预算上限、单位成本、供应商合同、付款条件、"
+            "审批权限和止损/补偿边界；对超出授权或缺少书面依据的事项明确转人工复核，"
+            "不得代替业务或技术负责人做发布决定。"
         )
     if any(term in role_key for term in ("quality", "risk", "质量", "风险", "qa")):
         return (
@@ -288,12 +322,17 @@ def collaborate_on_decision(
 
     if successful:
         draft = successful[0][1]
+        # Keep one attributed copy of each employee's evidence.  The primary
+        # draft already contains its own evidence, but the case-level evidence
+        # list is also the collaboration trace consumed by the API/UI.
+        collaborative_evidence: List[Dict[str, Any]] = []
         for item, result in successful:
             for evidence in result.evidence[:5]:
                 enriched = dict(evidence)
                 enriched["agent_id"] = item.agent.id
                 enriched["delegated_task"] = item.task
-                draft.evidence.append(enriched)
+                collaborative_evidence.append(enriched)
+        draft.evidence = collaborative_evidence
     else:
         draft = DecisionDraft(
             evidence=[],

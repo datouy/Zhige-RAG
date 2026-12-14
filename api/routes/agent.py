@@ -26,7 +26,7 @@ from src.agent_runs import (
 )
 from src.agent_profiles import SavedAgentError, saved_agent_runtime
 from src.db.database import get_db
-from src.db.models import AgentRun, MCPServer, SavedAgent, User
+from src.db.models import AgentRun, KnowledgeBase, MCPServer, SavedAgent, User
 from src.kb_service import KBError
 from src.mcp_stdio import MCPTool, discover_mcp_tools, mcp_tool_name
 from src.middleware.identity import get_current_user
@@ -308,6 +308,60 @@ def _trim_answer_to_budget(answer: str, char_limit: Optional[int]) -> str:
     return window[:cut].rstrip() + "…"
 
 
+def _extractive_employee_answer(
+    db: Session,
+    *,
+    user: User,
+    saved_agent: Dict[str, Any],
+    agent_row: SavedAgent,
+    query: str,
+) -> Dict[str, Any]:
+    """Answer through the employee's own KB without requiring a generative LLM.
+
+    The ReAct route is intentionally unavailable in extractive mode because it
+    needs a model to choose tools.  A saved employee is still a RAG-backed
+    identity, so its direct chat must remain useful in the default deployment:
+    retrieve from the bound KB, apply the employee instructions, and return the
+    same auditable evidence that the decision collaboration path uses.
+    """
+    from src.decision_auto import generate_decision_draft
+
+    kb_row = (
+        db.query(KnowledgeBase)
+        .filter(KnowledgeBase.id == saved_agent["kb"]["id"])
+        .first()
+    )
+    if kb_row is None:
+        raise SavedAgentError("数字员工绑定的知识库不存在")
+
+    pipeline = get_runtime_pipeline(
+        user.id,
+        {
+            "id": kb_row.id,
+            "collection_name": kb_row.collection_name,
+        },
+    )
+    draft = generate_decision_draft(
+        user=user,
+        question=query,
+        kb=kb_row,
+        agent=agent_row,
+        pipeline=pipeline,
+    )
+    _generation, _suffix, char_limit = _agent_request_controls(
+        None, saved_agent, query
+    )
+    answer = _trim_answer_to_budget(draft.recommendation, char_limit)
+    return {
+        "answer": answer,
+        "evidence": draft.evidence,
+        "answer_mode": "extractive",
+        "steps": 1,
+        "tools_used": [],
+        "truncated": False,
+    }
+
+
 def reset_agent_cache(user_id: Optional[str] = None) -> None:
     """清空 Agent 与工具缓存；保存 Agent 或 MCP 变更后调用。"""
     with _agent_lock:
@@ -378,6 +432,17 @@ class AgentChatRequest(BaseModel):
     agent_id: Optional[str] = Field(None, max_length=36)
 
 
+class TeamChatRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
+    session_id: Optional[str] = Field(None, max_length=36)
+    agent_ids: List[str] = Field(default_factory=list, max_length=3)
+    event_summary: str = Field("", max_length=8000)
+    amount: Optional[float] = Field(None, ge=0)
+    decision_type: str = Field("business_event", max_length=80)
+    action_mode: str = Field("assisted", max_length=20)
+    source_channel: str = Field("agent_chat", max_length=40)
+
+
 @router.post("/api/v1/agent/chat", tags=["Agent"])
 def agent_chat_sync(
     body: AgentChatRequest,
@@ -407,6 +472,45 @@ def agent_chat_sync(
         except AgentPolicyError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if saved_agent:
+            pipeline = get_runtime_pipeline(
+                current_user.id,
+                saved_agent.get("kb"),
+            )
+            if getattr(pipeline, "_is_extractive_mode", lambda: False)():
+                result = _extractive_employee_answer(
+                    db,
+                    user=current_user,
+                    saved_agent=saved_agent,
+                    agent_row=agent_row,
+                    query=body.query,
+                )
+                events = [
+                    {
+                        "event": "done",
+                        "data": {
+                            "answer": result["answer"],
+                            "evidence": result["evidence"],
+                            "steps": result["steps"],
+                            "tools_used": result["tools_used"],
+                            "answer_mode": result["answer_mode"],
+                        },
+                    }
+                ]
+                finish_agent_run(
+                    db,
+                    run=run,
+                    events=events,
+                    answer=result["answer"],
+                    status="succeeded",
+                    evidence=result["evidence"],
+                    ledger_kind="agent_chat_extractive",
+                )
+                return {
+                    **result,
+                    "agent_id": body.agent_id,
+                    "run_id": run.id,
+                    "events": events,
+                }
             agent = _get_agent(
                 current_user.id,
                 kb=saved_agent["kb"],
@@ -469,7 +573,19 @@ def agent_chat_sync(
             "run_id": run.id,
             "events": events,
         }
-    except HTTPException:
+    except HTTPException as exc:
+        if run is not None and run.status == "running":
+            try:
+                finish_agent_run(
+                    db,
+                    run=run,
+                    events=locals().get("events", []),
+                    status="failed",
+                    error_code="agent_http_error",
+                    error_summary=str(getattr(exc, "detail", exc)),
+                )
+            except Exception:
+                db.rollback()
         raise
     except Exception as exc:  # noqa: BLE001
         if run is not None and run.status == "running":
@@ -486,6 +602,42 @@ def agent_chat_sync(
                 db.rollback()
         logger.error("Agent 调用失败: %s", exc)
         raise HTTPException(status_code=500, detail="Agent 调用失败") from exc
+
+
+@router.post("/api/v1/agent/team/chat", tags=["Agent"])
+def agent_team_chat(
+    body: TeamChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """统一团队入口：识别员工目录，或让匹配岗位自动认领业务问题。
+
+    This is an advisory chat path. It records AgentRun and AgentDelegation
+    traces but deliberately does not create a formal DecisionCase or execute
+    an external write action.
+    """
+    try:
+        from src.team_chat import run_team_chat
+
+        return run_team_chat(
+            db,
+            user=current_user,
+            query=body.query.strip(),
+            event_summary=body.event_summary.strip(),
+            amount=body.amount,
+            decision_type=body.decision_type.strip() or "business_event",
+            action_mode=body.action_mode.strip() or "assisted",
+            source_channel=body.source_channel.strip() or "agent_chat",
+            session_id=body.session_id,
+            explicit_agent_ids=body.agent_ids,
+        )
+    except AgentPolicyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (SavedAgentError, KBError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.error("团队聊天失败: %s", exc)
+        raise HTTPException(status_code=500, detail="团队聊天失败") from exc
 
 
 @router.get("/api/v1/agent-runs", tags=["数字员工运营"])
