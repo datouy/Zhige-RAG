@@ -62,6 +62,23 @@ def audit_employee(db, agent: SavedAgent, *, days: int = 30) -> Dict[str, Any]:
         and int(response_policy.get("complex_answer_max_chars") or 0) > 0,
         "simple/complex response budgets configured",
     )
+    routing = scope.get("routing") or {}
+    routing_ready = all(
+        routing.get(key)
+        for key in (
+            "capability_description",
+            "positive_examples",
+            "negative_examples",
+            "required_inputs",
+            "cross_department_triggers",
+        )
+    )
+    check(
+        "routing_contract",
+        bool(routing_ready),
+        "capability examples, required inputs and cross-department triggers configured",
+        warning_only=True,
+    )
 
     sla = _load(agent.sla_json, {})
     valid_sla = bool(

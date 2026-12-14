@@ -87,10 +87,14 @@ def _ensure_kb(db, user: User, name: str | None, *, dry_run: bool = False):
         .first()
     )
     if dry_run:
-        return default_kb or SimpleNamespace(
-            id="dry-run-kb",
-            name=wanted or "dry-run-default",
-            collection_name="dry-run",
+        # A named role KB is a planned resource during dry-run.  Returning the
+        # default KB would make three independently scoped employees look as if
+        # they share one knowledge base, hiding the isolation risk in the plan.
+        planned_name = wanted or (default_kb.name if default_kb else "dry-run-default")
+        return SimpleNamespace(
+            id=f"dry-run-kb:{planned_name}",
+            name=planned_name,
+            collection_name=f"dry-run:{planned_name}",
         )
     if not wanted:
         from api.deps import get_runtime_config
@@ -219,6 +223,7 @@ def provision(
             agent = SavedAgent(user_id=user.id, kb_id=kb.id, name=name)
             db.add(agent)
         scope_payload = dict(role.get("scope") or {})
+        scope_payload["routing"] = role.get("routing") or {}
         scope_payload["acceptance_checks"] = role.get("acceptance_checks") or {}
         scope_payload["response_policy"] = role.get("response_policy") or {}
         response_policy = role.get("response_policy") or {}
