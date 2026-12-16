@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>职能组织四层治理与交付契约</title>
+  <style>
+    :root {
+      --bg: #f3f5f8;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --ink: #172033;
+      --muted: #667085;
+      --line: #d9e0ea;
+      --brand: #2554d9;
+      --brand-soft: #eaf0ff;
+      --teal: #087f73;
+      --teal-soft: #e6f6f3;
+      --amber: #a45608;
+      --amber-soft: #fff2df;
+      --violet: #6538b8;
+      --violet-soft: #f0e9ff;
+      --shadow: 0 16px 44px rgba(23, 32, 51, 0.08);
+      --radius: 18px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101521;
+        --surface: #172033;
+        --surface-soft: #1d2940;
+        --ink: #edf3ff;
+        --muted: #a8b4ca;
+        --line: #30405d;
+        --brand: #86a8ff;
+        --brand-soft: #22365f;
+        --teal: #65d6c8;
+        --teal-soft: #183f3a;
+        --amber: #f7b35f;
+        --amber-soft: #49331a;
+        --violet: #c3a4ff;
+        --violet-soft: #38285b;
+        --shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(circle at 8% 0%, var(--brand-soft) 0, transparent 34rem),
+        radial-gradient(circle at 95% 18%, var(--teal-soft) 0, transparent 30rem),
+        var(--bg);
+      color: var(--ink);
+      font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+      line-height: 1.65;
+    }
+    button { font: inherit; }
+    .page { width: min(1240px, calc(100% - 36px)); margin: 0 auto; padding: 34px 0 64px; }
+    .hero {
+      position: relative;
+      overflow: hidden;
+      padding: clamp(26px, 5vw, 54px);
+      border: 1px solid var(--line);
+      border-radius: 28px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: auto -80px -140px auto;
+      width: 360px;
+      height: 360px;
+      border: 56px solid var(--brand-soft);
+      border-radius: 50%;
+      opacity: .72;
+      pointer-events: none;
+    }
+    .eyebrow, .section-kicker {
+      margin: 0 0 8px;
+      color: var(--brand);
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+    .hero h1 { position: relative; z-index: 1; margin: 0; max-width: 880px; font-size: clamp(30px, 5vw, 54px); line-height: 1.16; letter-spacing: -.035em; }
+    .hero-lead { position: relative; z-index: 1; max-width: 840px; margin: 18px 0 0; color: var(--muted); font-size: clamp(16px, 2vw, 20px); }
+    .stats { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 28px; }
+    .stat { padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: color-mix(in srgb, var(--surface) 78%, transparent); }
+    .stat strong { display: block; font-size: 28px; line-height: 1.1; }
+    .stat span { color: var(--muted); font-size: 13px; }
+    .section { margin-top: 22px; padding: clamp(20px, 4vw, 34px); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: 0 8px 28px rgba(23, 32, 51, .045); }
+    .section-head { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 20px; }
+    .section-head h2 { margin: 0; font-size: clamp(24px, 3vw, 34px); line-height: 1.25; letter-spacing: -.025em; }
+    .section-note { max-width: 620px; margin: 0; color: var(--muted); }
+    .decision-card { display: grid; grid-template-columns: 1.4fr 1fr; gap: 18px; padding: 22px; border: 1px solid color-mix(in srgb, var(--brand) 35%, var(--line)); border-radius: 16px; background: linear-gradient(135deg, var(--brand-soft), var(--surface)); }
+    .decision-card h3 { margin: 0 0 8px; font-size: 23px; }
+    .decision-card p { margin: 0; color: var(--muted); }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; align-content: start; }
+    .chip { display: inline-flex; padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 12px; font-weight: 700; }
+    .department-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .department-card { overflow: hidden; border: 1px solid var(--line); border-radius: 16px; background: var(--surface-soft); }
+    .department-head { padding: 18px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
+    .department-head h3 { margin: 0 0 5px; font-size: 20px; }
+    .department-head p { margin: 0; color: var(--muted); font-size: 13px; }
+    .department-body { display: grid; gap: 12px; padding: 16px; }
+    .level-block { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+    .level-caption { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 800; letter-spacing: .04em; }
+    .level-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 4px var(--brand-soft); }
+    .level-block.middle .level-dot { background: var(--teal); box-shadow: 0 0 0 4px var(--teal-soft); }
+    .level-block.worker .level-dot { background: var(--amber); box-shadow: 0 0 0 4px var(--amber-soft); }
+    .role-stack { display: grid; gap: 8px; }
+    .role-stack.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .org-node { min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-soft); }
+    .org-node strong { display: block; font-size: 13px; }
+    .org-node span { display: block; margin-top: 3px; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
+    .org-node.executive { border-left: 4px solid var(--brand); }
+    .org-node.middle { border-left: 4px solid var(--teal); }
+    .org-node.worker { border-left: 4px solid var(--amber); }
+    .phase-buttons { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .phase-button { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: center; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); color: var(--ink); text-align: left; cursor: pointer; }
+    .phase-button:hover { border-color: var(--brand); transform: translateY(-1px); }
+    .phase-button[aria-pressed="true"] { border-color: var(--brand); background: var(--brand-soft); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 15%, transparent); }
+    .phase-no { grid-row: span 2; display: grid; width: 34px; height: 34px; place-items: center; border-radius: 10px; background: var(--surface); color: var(--brand); font-size: 12px; font-weight: 900; }
+    .phase-button strong { font-size: 13px; line-height: 1.3; }
+    .phase-button span:last-child { color: var(--muted); font-size: 11px; }
+    .phase-view { margin-top: 14px; }
+    .phase-detail { padding: 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
+    .phase-detail[hidden] { display: none; }
+    .phase-detail h3 { margin: 0 0 12px; font-size: 22px; }
+    .owner { margin-bottom: 12px; color: var(--brand); font-weight: 700; }
+    .gate { margin: 14px 0; padding: 14px; border-left: 4px solid var(--teal); border-radius: 10px; background: var(--teal-soft); }
+    .gate ul { margin: 8px 0 0; padding-left: 20px; }
+    .io-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .io-box { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+    .io-box b { display: block; margin-bottom: 5px; }
+    .loop-banner { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--amber) 40%, var(--line)); border-radius: 10px; background: var(--amber-soft); color: var(--amber); }
+    .loop-banner span { flex: 1; }
+    .policy-grid, .contract-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .policy-card, .contract-card { padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
+    .policy-card h3, .contract-card h3 { margin: 0 0 8px; font-size: 17px; }
+    .policy-card p { margin: 0; color: var(--muted); }
+    .policy-card.wide { grid-column: 1 / -1; }
+    .flow-label { margin-bottom: 5px; color: var(--teal); font-size: 11px; font-weight: 800; letter-spacing: .08em; }
+    .contract-fields { display: flex; flex-wrap: wrap; gap: 6px; }
+    .contract-fields code { padding: 4px 7px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--muted); font-size: 11px; }
+    .footer { padding: 26px 6px 0; color: var(--muted); font-size: 12px; text-align: center; }
+    @media (max-width: 900px) {
+      .department-grid, .policy-grid { grid-template-columns: 1fr; }
+      .phase-buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .decision-card { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 620px) {
+      .page { width: min(100% - 20px, 1240px); padding-top: 14px; }
+      .stats, .phase-buttons, .contract-grid, .io-grid, .role-stack.two { grid-template-columns: 1fr; }
+      .section-head { align-items: start; flex-direction: column; }
+      .hero { border-radius: 20px; }
+    }
+    @media print {
+      body { background: #fff; }
+      .page { width: 100%; padding: 0; }
+      .section, .hero { box-shadow: none; break-inside: avoid; }
+      .phase-button { display: none; }
+      .phase-detail[hidden] { display: block; margin-top: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <p class="eyebrow">Functional organization</p>
+      <h1>__COMPANY_NAME__</h1>
+      <p class="hero-lead">将甲方目标拆解为可追溯、可验收、可返工、必须经过人工审批的职能责任链。</p>
+      <div class="stats">__STATS__</div>
+    </header>
+
+    <section class="section" aria-labelledby="decision-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Decision body</p>
+          <h2 id="decision-title">治理入口与定责边界</h2>
+        </div>
+        <p class="section-note">每个客户任务先进入决策层，区分显性要求、隐含意图、假设、缺料和人工审批边界。</p>
+      </div>
+      <article class="decision-card">
+        <div>
+          <h3>__DECISION_NAME__</h3>
+          <p>__DECISION_RESPONSIBILITY__</p>
+        </div>
+        <div class="chips" aria-label="必备输出">__DECISION_OUTPUTS__</div>
+      </article>
+    </section>
+
+    <section class="section" aria-labelledby="departments-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Departments</p>
+          <h2 id="departments-title">部门岗位与汇报线</h2>
+        </div>
+        <p class="section-note">每个部门均由高层领导、中层领导和基层岗位组成，并在本部门知识库与授权工具范围内工作。</p>
+      </div>
+      <div class="department-grid">__DEPARTMENTS__</div>
+    </section>
+
+    <section class="section" aria-labelledby="workflow-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Workflow</p>
+          <h2 id="workflow-title">任务流转与验收门禁</h2>
+        </div>
+        <p class="section-note">点击阶段查看责任链、输入、输出和进入下一阶段必须满足的门禁。</p>
+      </div>
+      <div class="phase-buttons" role="tablist" aria-label="任务阶段">__PHASES__</div>
+      <div class="phase-view">__PHASE_DETAILS__</div>
+    </section>
+
+    <section class="section" aria-labelledby="policy-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Operating policy</p>
+          <h2 id="policy-title">并行、责任与返工规则</h2>
+        </div>
+        <p class="section-note">规模上限防止责任稀释，返工上限保证未通过项不会被静默标记为成功。</p>
+      </div>
+      <div class="policy-grid">
+        <article class="policy-card wide">
+          <h3>工作包并发上限</h3>
+          <p>__PACKAGE_LIMIT__</p>
+        </article>
+        <article class="policy-card">
+          <h3>单一责任</h3>
+          <p>每个工作包保留一个主责中层和一个主责高层；基层岗位可以并行会签，但最终验收责任保持唯一。</p>
+        </article>
+        <article class="policy-card">
+          <h3>返工与升级</h3>
+          <p>__REWORK_RULE__</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="contracts-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Delivery contracts</p>
+          <h2 id="contracts-title">标准交付契约</h2>
+        </div>
+        <p class="section-note">不同层级之间的交接必须携带统一字段，便于追责、返工、审计与学习回流。</p>
+      </div>
+      <div class="contract-grid">__CONTRACTS__</div>
+    </section>
+
+    <footer class="footer">数据来源：config/company_operating_model.json · 由 scripts/render_company_architecture.py 生成</footer>
+  </main>
+  <script>
+    (() => {
+      const buttons = Array.from(document.querySelectorAll(".phase-button"));
+      const details = Array.from(document.querySelectorAll(".phase-detail"));
+      const show = (phase) => {
+        buttons.forEach((button) => {
+          button.setAttribute("aria-pressed", String(button.dataset.phase === phase));
+        });
+        details.forEach((detail) => {
+          detail.hidden = detail.dataset.phase !== phase;
+        });
+      };
+      buttons.forEach((button) => {
+        button.addEventListener("click", () => show(button.dataset.phase));
+      });
+    })();
+  </script>
+</body>
+</html>

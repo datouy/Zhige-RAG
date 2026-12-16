@@ -7,7 +7,7 @@ import pytest
 from src.document_loader import load_document
 from src.document_files import DocumentFileError, find_original_document
 from src.embeddings_provider import create_embedding
-from src.llm_provider import create_llm
+from src.llm_provider import OpenAICompatLLM, create_llm
 from src.pdf_layout import (
     attach_layout_metadata,
     bbox_for_chunk,
@@ -37,6 +37,32 @@ def test_chinese_splitter_preserves_sentences_and_overlap():
     assert chunks[1].text.startswith("每晚四百五十元。")
     assert "第二条规定报销" in chunks[1].text
     assert chunks[1].metadata["source"] == "制度.md"
+
+
+def test_openai_blank_content_does_not_leak_reasoning_tokens():
+    parsed = OpenAICompatLLM._parse_content(
+        {
+            "choices": [
+                {"message": {"content": "", "reasoning_content": "可验证结论"}}
+            ],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 128}},
+        }
+    )
+
+    assert parsed == ""
+
+
+def test_openai_blank_content_keeps_non_reasoning_compat_fallback():
+    parsed = OpenAICompatLLM._parse_content(
+        {
+            "choices": [
+                {"message": {"content": "", "reasoning_content": "服务正文"}}
+            ],
+            "usage": {"completion_tokens_details": {"reasoning_tokens": 0}},
+        }
+    )
+
+    assert parsed == "服务正文"
 
 
 def test_markdown_loader_keeps_table_structure(tmp_path):

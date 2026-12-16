@@ -120,6 +120,12 @@ def _role_grounded_fallback(agent: SavedAgent, evidence: List[Dict[str, Any]]) -
 def _answer_is_insufficient(answer: str) -> bool:
     """Detect the extractive engine's safe refusal when retrieval still has evidence."""
     compact = re.sub(r"\s+", "", answer or "")
+    # A long role-boundary analysis may legitimately mention that one input
+    # cannot be answered from the knowledge base while still delivering a
+    # useful framework, risk list and approval conditions. Only short refusal
+    # answers should trigger replacement by the extract-only fallback.
+    if len(compact) > 240:
+        return False
     return any(
         marker in compact
         for marker in (
@@ -187,7 +193,12 @@ def generate_decision_draft(
     # A long event prompt can occasionally miss retrieval or be replaced by the
     # answer safety gate. Retry once with a tighter, role-focused question.
     initial_has_evidence = bool(sources or raw_hits)
-    if not initial_has_evidence or answer_replaced:
+    if (
+        not initial_has_evidence
+        or answer_replaced
+        or not answer
+        or _answer_is_insufficient(answer)
+    ):
         focused_question = (
             f"{agent.name if agent else '业务岗位'}职责评审：{question.strip()[:1200]}\n"
             "请只依据本岗位知识库中的标准给出结论、证据和人工审批条件；"

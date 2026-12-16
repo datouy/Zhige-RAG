@@ -207,8 +207,15 @@ class OpenAICompatLLM:
             )
         message = choices[0].get("message") or {}
         content = message.get("content")
-        if content is None:
-            # 部分推理模型把正文放在 reasoning_content，content 为空
+        if not str(content or "").strip():
+            usage = data.get("usage") or {}
+            details = usage.get("completion_tokens_details") or {}
+            if int(details.get("reasoning_tokens") or 0) > 0:
+                # reasoning_content 是模型隐藏推理，不是给用户的正式答复。
+                # 推理预算耗尽时宁可返回空正文让上层重试，也不能泄露思维链。
+                return ""
+            # 仅兼容未报告 reasoning_tokens、且服务确实把正文放在
+            # reasoning_content 字段的 OpenAI 兼容实现。
             content = message.get("reasoning_content") or ""
         return str(content).strip()
 

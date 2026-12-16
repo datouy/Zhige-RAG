@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from src.company_operating_model import load_company_model
 from src.db.models import CollaborationRun, CollaborationTask, SavedAgent, User
-from src.employee_routing import score_agent
+from src.employee_routing import MIN_REQUIRED_SCORE, score_agent
 
 
 COMPANY_TASK_PREFIX = "[[COMPANY_WORKFLOW]]"
@@ -51,8 +51,13 @@ class DepartmentAssignment:
     department_name: str
     executive: SavedAgent
     middle: SavedAgent
-    worker: SavedAgent
+    workers: List[SavedAgent]
     score: float
+
+    @property
+    def worker(self) -> SavedAgent:
+        """Primary worker retained for callers that only need one assignee."""
+        return self.workers[0]
 
 
 @dataclass
@@ -139,7 +144,9 @@ def _role_keyword_bonus(agent: SavedAgent, query: str) -> float:
     return bonus
 
 
-def _best(candidates: Sequence[SavedAgent], query: str) -> Optional[Tuple[SavedAgent, float]]:
+def _ranked_candidates(
+    candidates: Sequence[SavedAgent], query: str
+) -> List[Tuple[SavedAgent, float]]:
     value = str(query or "").lower()
     query_terms = {
         term.lower()
@@ -163,7 +170,48 @@ def _best(candidates: Sequence[SavedAgent], query: str) -> Optional[Tuple[SavedA
         for agent in candidates
     ]
     ranked.sort(key=lambda item: (-item[1], str(item[0].name or "")))
+    return ranked
+
+
+def _best(candidates: Sequence[SavedAgent], query: str) -> Optional[Tuple[SavedAgent, float]]:
+    ranked = _ranked_candidates(candidates, query)
     return ranked[0] if ranked else None
+
+
+def _additional_workers(
+    candidates: Sequence[SavedAgent], query: str, primary: SavedAgent, limit: int
+) -> List[SavedAgent]:
+    """Select at most ``limit`` relevant workers for a shared work package.
+
+    The primary routed worker is always retained. Additional workers must show
+    independent capability evidence instead of being added just to fill a
+    quota; a department with one employee therefore keeps a one-node chain.
+    """
+    if limit <= 1 or len(candidates) <= 1:
+        return []
+    value = str(query or "").lower()
+    query_terms = {
+        term.lower()
+        for term in re.findall(r"[\u4e00-\u9fff]{2,6}|[a-z][a-z0-9_-]{2,30}", value)
+    }
+    selected: List[SavedAgent] = []
+    for agent in candidates:
+        if agent.id == primary.id or len(selected) >= limit - 1:
+            continue
+        base_score = score_agent(agent, query, allow_generic_intake=True).score
+        role_bonus = min(4.0, _role_keyword_bonus(agent, query))
+        term_overlap = min(
+            2.0,
+            0.4
+            * sum(
+                1
+                for term in query_terms
+                if term in f"{agent.name or ''} {agent.role_code or ''} {agent.instructions or ''}".lower()
+            ),
+        )
+        if base_score + role_bonus + term_overlap >= MIN_REQUIRED_SCORE:
+            selected.append(agent)
+    return selected
 
 
 def department_keyword_score(department_code: str, query: str) -> float:
@@ -201,6 +249,10 @@ def build_company_workflow_plan(
     query: str,
 ) -> CompanyWorkflowPlan:
     model = load_company_model()
+    package_policy = model.get("work_package_policy") or {}
+    max_workers = max(
+        1, min(MAX_DEPARTMENTS, int(package_policy.get("max_workers_per_package") or 1))
+    )
     agents = _accessible_active_agents(db, user)
 
     decision = next((agent for agent in agents if agent_level(agent) == "decision"), None)
@@ -227,7 +279,11 @@ def build_company_workflow_plan(
         )
         keyword_score = department_keyword_score(department, query)
         total_score = best_score + keyword_score
-        if total_score > 0:
+        # Generic intake scoring gives almost every role a small baseline.
+        # A department only becomes a collaborating responsibility when it
+        # clears the routing threshold; explicit risk intents are added below
+        # through ``mandatory_departments`` regardless of that threshold.
+        if total_score >= MIN_REQUIRED_SCORE:
             ranked_departments.append((total_score, department))
     ranked_departments.sort(reverse=True)
 
@@ -268,10 +324,15 @@ def build_company_workflow_plan(
             for agent in levels.get("worker") or []
             if _reports_to(agent) == str(middle.role_code or "")
         ] or (levels.get("worker") or [])
-        worker_best = _best(worker_candidates, query)
-        if worker_best is None:
+        ranked_workers = _ranked_candidates(worker_candidates, query)
+        if not ranked_workers:
             continue
-        worker, worker_score = worker_best
+        worker, worker_score = ranked_workers[0]
+        workers = [worker]
+        workers.extend(_additional_workers(worker_candidates, query, worker, max_workers))
+        # Preserve the routing order so the primary worker stays first in the
+        # work package and in the persisted hierarchy snapshot.
+        workers = list({item.id: item for item in workers}.values())
         department_model = next(
             (
                 item
@@ -286,7 +347,7 @@ def build_company_workflow_plan(
                 department_name=str(department_model.get("name") or department),
                 executive=executive,
                 middle=middle,
-                worker=worker,
+                workers=workers,
                 score=max(department_score, exec_score, middle_score, worker_score),
             )
         )
@@ -302,7 +363,7 @@ def build_company_workflow_plan(
     ).executive
     members = [decision, lead_executive]
     for item in assignments:
-        members.extend([item.executive, item.middle, item.worker])
+        members.extend([item.executive, item.middle, *item.workers])
     unique_members = list({agent.id: agent for agent in members}.values())
     return CompanyWorkflowPlan(
         decision_agent=decision,
@@ -368,6 +429,8 @@ def _stage_instruction(
     stage: str,
     assignment: DepartmentAssignment,
     plan: Optional[CompanyWorkflowPlan] = None,
+    *,
+    worker: Optional[SavedAgent] = None,
 ) -> str:
     department_list = "、".join(
         f"{item.department_name}（{item.department_code}）"
@@ -404,8 +467,9 @@ def _stage_instruction(
             "任务、资料范围、工具、必需输出、证据规则、禁止事项、截止时间和验收清单。"
         )
     if stage == "W1":
+        assigned_worker = worker or assignment.worker
         return (
-            f"作为{assignment.worker.name}基层员工，完成中层派发的具体岗位工作。输出必须包含结论、"
+            f"作为{assigned_worker.name}基层员工，完成中层派发的具体岗位工作。输出必须包含结论、"
             "关键事实引用、假设、缺料、风险、未验证项和需要人工审批或升级的事项。"
         )
     if stage == "M1":
@@ -415,8 +479,9 @@ def _stage_instruction(
             "期限和返工轮次；不得放宽高层验收标准。"
         )
     if stage == "W2":
+        assigned_worker = worker or assignment.worker
         return (
-            f"作为{assignment.worker.name}基层员工，按中层验收意见逐条返工。提交修改稿、"
+            f"作为{assigned_worker.name}基层员工，按中层验收意见逐条返工。提交修改稿、"
             "修改前后差异、证据和仍未解决的问题，不得覆盖上一版审计记录。"
         )
     if stage == "E3":
@@ -527,6 +592,8 @@ def create_company_workflow_run(
                 "department_name": assignment.department_name,
                 "middle_agent_id": assignment.middle.id,
                 "worker_agent_id": assignment.worker.id,
+                "worker_agent_ids": [worker.id for worker in assignment.workers],
+                "worker_names": [worker.name for worker in assignment.workers],
             },
             instruction=_stage_instruction("E1", assignment, plan),
         )
@@ -554,6 +621,8 @@ def create_company_workflow_run(
     review_positions: List[int] = []
     for assignment in plan.departments:
         department = assignment.department_code
+        worker_ids = [worker.id for worker in assignment.workers]
+        worker_names = [worker.name for worker in assignment.workers]
         package = _add_task(
             db,
             run_id=run.id,
@@ -565,29 +634,37 @@ def create_company_workflow_run(
                 "department_code": department,
                 "department_name": assignment.department_name,
                 "worker_agent_id": assignment.worker.id,
+                "worker_agent_ids": worker_ids,
+                "worker_names": worker_names,
             },
             instruction=_stage_instruction("P1", assignment, plan),
         )
         department_positions[department]["P1"] = package.position
         next_position += 1
 
-        work = _add_task(
-            db,
-            run_id=run.id,
-            position=next_position,
-            agent=assignment.worker,
-            stage="W1",
-            dependencies=[package.position],
-            metadata={
-                "department_code": department,
-                "department_name": assignment.department_name,
-                "middle_agent_id": assignment.middle.id,
-                "cycle": 0,
-            },
-            instruction=_stage_instruction("W1", assignment, plan),
-        )
-        department_positions[department]["W1"] = work.position
-        next_position += 1
+        work_positions: List[int] = []
+        for worker in assignment.workers:
+            work = _add_task(
+                db,
+                run_id=run.id,
+                position=next_position,
+                agent=worker,
+                stage="W1",
+                dependencies=[package.position],
+                metadata={
+                    "department_code": department,
+                    "department_name": assignment.department_name,
+                    "middle_agent_id": assignment.middle.id,
+                    "worker_agent_id": worker.id,
+                    "worker_agent_ids": worker_ids,
+                    "worker_names": worker_names,
+                    "cycle": 0,
+                },
+                instruction=_stage_instruction("W1", assignment, plan, worker=worker),
+            )
+            work_positions.append(work.position)
+            next_position += 1
+        department_positions[department]["W1"] = work_positions
 
         review = _add_task(
             db,
@@ -595,11 +672,13 @@ def create_company_workflow_run(
             position=next_position,
             agent=assignment.middle,
             stage="M1",
-            dependencies=[work.position],
+            dependencies=work_positions,
             metadata={
                 "department_code": department,
                 "department_name": assignment.department_name,
                 "worker_agent_id": assignment.worker.id,
+                "worker_agent_ids": worker_ids,
+                "worker_names": worker_names,
                 "cycle": 0,
             },
             instruction=_stage_instruction("M1", assignment, plan),
@@ -648,6 +727,10 @@ def create_company_workflow_run(
                     "middle_name": item.middle.name,
                     "worker_id": item.worker.id,
                     "worker_name": item.worker.name,
+                    "workers": [
+                        {"id": worker.id, "name": worker.name, "role_code": worker.role_code}
+                        for worker in item.workers
+                    ],
                     "positions": department_positions.get(item.department_code, {}),
                 }
                 for item in plan.departments
@@ -673,14 +756,25 @@ def create_company_rework_task(
     cycle = int(metadata.get("cycle") or 0)
     if cycle >= MAX_REWORK_CYCLES:
         return None
-    worker_id = str(metadata.get("worker_agent_id") or "")
     manager_id = review_task.agent_id
-    worker = db.query(SavedAgent).filter(SavedAgent.id == worker_id).first()
     manager = db.query(SavedAgent).filter(SavedAgent.id == manager_id).first()
-    if worker is None or manager is None:
+    if manager is None:
         return None
 
-    department = str(metadata.get("department_code") or _department_code(worker))
+    worker_ids = [
+        str(item)
+        for item in (metadata.get("worker_agent_ids") or [metadata.get("worker_agent_id")])
+        if str(item or "").strip()
+    ]
+    workers_by_id = {
+        worker.id: worker
+        for worker in db.query(SavedAgent).filter(SavedAgent.id.in_(worker_ids)).all()
+    } if worker_ids else {}
+    workers = [workers_by_id[worker_id] for worker_id in dict.fromkeys(worker_ids) if worker_id in workers_by_id]
+    if not workers:
+        return None
+
+    department = str(metadata.get("department_code") or _department_code(workers[0]))
     department_name = str(metadata.get("department_name") or department)
     next_cycle = cycle + 1
     assignment = DepartmentAssignment(
@@ -690,48 +784,63 @@ def create_company_rework_task(
         # responsibilities were already completed by their own DAG nodes.
         executive=manager,
         middle=manager,
-        worker=worker,
+        workers=workers,
         score=0.0,
     )
 
     max_position = max(int(task.position) for task in tasks) + 1
-    rework = _add_task(
-        db,
-        run_id=run.id,
-        position=max_position,
-        agent=worker,
-        stage="W2",
-        dependencies=[review_task.position],
-        metadata={
-            "department_code": department,
-            "department_name": department_name,
-            "middle_agent_id": manager.id,
-            "cycle": next_cycle,
-            "rework_from_review": review_task.id,
-        },
-        instruction=(
-            f"{_stage_instruction('W2', assignment, plan=None)}\n\n"
-            "中层验收意见如下；必须逐条回应，不得跳过：\n"
-            f"{review_task.output_text[:12000]}"
-        ),
-    )
+    rework_positions: List[int] = []
+    reworked_workers: List[SavedAgent] = []
+    all_worker_ids = [worker.id for worker in workers]
+    all_worker_names = [worker.name for worker in workers]
+    for worker in workers:
+        position = max_position + len(rework_positions)
+        rework = _add_task(
+            db,
+            run_id=run.id,
+            position=position,
+            agent=worker,
+            stage="W2",
+            dependencies=[review_task.position],
+            metadata={
+                "department_code": department,
+                "department_name": department_name,
+                "middle_agent_id": manager.id,
+                "worker_agent_id": worker.id,
+                "worker_agent_ids": all_worker_ids,
+                "worker_names": all_worker_names,
+                "cycle": next_cycle,
+                "rework_from_review": review_task.id,
+            },
+            instruction=(
+                f"{_stage_instruction('W2', assignment, plan=None, worker=worker)}\n\n"
+                "中层验收意见如下；必须逐条回应，不得跳过：\n"
+                f"{review_task.output_text[:12000]}"
+            ),
+        )
+        db.add(rework)
+        rework_positions.append(position)
+        reworked_workers.append(worker)
+
+    review_position = max_position + len(reworked_workers)
     review = _add_task(
         db,
         run_id=run.id,
-        position=max_position + 1,
+        position=review_position,
         agent=manager,
         stage="M1",
-        dependencies=[max_position],
+        dependencies=rework_positions,
         metadata={
             "department_code": department,
             "department_name": department_name,
-            "worker_agent_id": worker.id,
+            "worker_agent_id": reworked_workers[0].id,
+            "worker_agent_ids": all_worker_ids,
+            "worker_names": all_worker_names,
             "cycle": next_cycle,
             "rework_from_review": review_task.id,
         },
         instruction=_stage_instruction("M1", assignment, plan=None),
     )
-    db.add(rework)
     db.add(review)
     db.flush()
 

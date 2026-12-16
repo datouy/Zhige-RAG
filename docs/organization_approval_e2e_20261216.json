@@ -1,0 +1,30 @@
+{
+  "verified_at": "2026-12-16T07:57:49.910Z",
+  "isolated": true,
+  "database": ".tmp-org-approval-e2e/users.db（验证后清理）",
+  "case_title": "清理过期客服问答并更新知识库",
+  "flow": {
+    "initial_queue": 1,
+    "after_step_1": {
+      "status": "pending_review",
+      "current_approval_step": 1,
+      "next_step_label": "运营管理员终审"
+    },
+    "after_step_2": {
+      "status": "approved",
+      "approved_steps": 2,
+      "final_queue": 0
+    }
+  },
+  "ui": {
+    "initial_cards": 1,
+    "final_cards": 0,
+    "empty_state_verified": true,
+    "page_errors": [],
+    "console_errors": [],
+    "screenshots": {
+      "step_two": "docs/assets/my_org_isolated_approval_step2_20261216.png",
+      "approved": "docs/assets/my_org_isolated_approval_approved_20261216.png"
+    }
+  }
+}

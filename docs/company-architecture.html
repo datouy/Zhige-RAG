@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>职能组织四层治理与交付契约</title>
+  <style>
+    :root {
+      --bg: #f3f5f8;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --ink: #172033;
+      --muted: #667085;
+      --line: #d9e0ea;
+      --brand: #2554d9;
+      --brand-soft: #eaf0ff;
+      --teal: #087f73;
+      --teal-soft: #e6f6f3;
+      --amber: #a45608;
+      --amber-soft: #fff2df;
+      --violet: #6538b8;
+      --violet-soft: #f0e9ff;
+      --shadow: 0 16px 44px rgba(23, 32, 51, 0.08);
+      --radius: 18px;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101521;
+        --surface: #172033;
+        --surface-soft: #1d2940;
+        --ink: #edf3ff;
+        --muted: #a8b4ca;
+        --line: #30405d;
+        --brand: #86a8ff;
+        --brand-soft: #22365f;
+        --teal: #65d6c8;
+        --teal-soft: #183f3a;
+        --amber: #f7b35f;
+        --amber-soft: #49331a;
+        --violet: #c3a4ff;
+        --violet-soft: #38285b;
+        --shadow: 0 18px 48px rgba(0, 0, 0, 0.28);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(circle at 8% 0%, var(--brand-soft) 0, transparent 34rem),
+        radial-gradient(circle at 95% 18%, var(--teal-soft) 0, transparent 30rem),
+        var(--bg);
+      color: var(--ink);
+      font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+      line-height: 1.65;
+    }
+    button { font: inherit; }
+    .page { width: min(1240px, calc(100% - 36px)); margin: 0 auto; padding: 34px 0 64px; }
+    .hero {
+      position: relative;
+      overflow: hidden;
+      padding: clamp(26px, 5vw, 54px);
+      border: 1px solid var(--line);
+      border-radius: 28px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .hero::after {
+      content: "";
+      position: absolute;
+      inset: auto -80px -140px auto;
+      width: 360px;
+      height: 360px;
+      border: 56px solid var(--brand-soft);
+      border-radius: 50%;
+      opacity: .72;
+      pointer-events: none;
+    }
+    .eyebrow, .section-kicker {
+      margin: 0 0 8px;
+      color: var(--brand);
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: .14em;
+      text-transform: uppercase;
+    }
+    .hero h1 { position: relative; z-index: 1; margin: 0; max-width: 880px; font-size: clamp(30px, 5vw, 54px); line-height: 1.16; letter-spacing: -.035em; }
+    .hero-lead { position: relative; z-index: 1; max-width: 840px; margin: 18px 0 0; color: var(--muted); font-size: clamp(16px, 2vw, 20px); }
+    .stats { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 28px; }
+    .stat { padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px; background: color-mix(in srgb, var(--surface) 78%, transparent); }
+    .stat strong { display: block; font-size: 28px; line-height: 1.1; }
+    .stat span { color: var(--muted); font-size: 13px; }
+    .section { margin-top: 22px; padding: clamp(20px, 4vw, 34px); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: 0 8px 28px rgba(23, 32, 51, .045); }
+    .section-head { display: flex; align-items: end; justify-content: space-between; gap: 18px; margin-bottom: 20px; }
+    .section-head h2 { margin: 0; font-size: clamp(24px, 3vw, 34px); line-height: 1.25; letter-spacing: -.025em; }
+    .section-note { max-width: 620px; margin: 0; color: var(--muted); }
+    .decision-card { display: grid; grid-template-columns: 1.4fr 1fr; gap: 18px; padding: 22px; border: 1px solid color-mix(in srgb, var(--brand) 35%, var(--line)); border-radius: 16px; background: linear-gradient(135deg, var(--brand-soft), var(--surface)); }
+    .decision-card h3 { margin: 0 0 8px; font-size: 23px; }
+    .decision-card p { margin: 0; color: var(--muted); }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; align-content: start; }
+    .chip { display: inline-flex; padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 12px; font-weight: 700; }
+    .department-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .department-card { overflow: hidden; border: 1px solid var(--line); border-radius: 16px; background: var(--surface-soft); }
+    .department-head { padding: 18px 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
+    .department-head h3 { margin: 0 0 5px; font-size: 20px; }
+    .department-head p { margin: 0; color: var(--muted); font-size: 13px; }
+    .department-body { display: grid; gap: 12px; padding: 16px; }
+    .level-block { padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+    .level-caption { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--muted); font-size: 12px; font-weight: 800; letter-spacing: .04em; }
+    .level-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 4px var(--brand-soft); }
+    .level-block.middle .level-dot { background: var(--teal); box-shadow: 0 0 0 4px var(--teal-soft); }
+    .level-block.worker .level-dot { background: var(--amber); box-shadow: 0 0 0 4px var(--amber-soft); }
+    .role-stack { display: grid; gap: 8px; }
+    .role-stack.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .org-node { min-width: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-soft); }
+    .org-node strong { display: block; font-size: 13px; }
+    .org-node span { display: block; margin-top: 3px; overflow-wrap: anywhere; color: var(--muted); font-size: 11px; }
+    .org-node.executive { border-left: 4px solid var(--brand); }
+    .org-node.middle { border-left: 4px solid var(--teal); }
+    .org-node.worker { border-left: 4px solid var(--amber); }
+    .phase-buttons { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    .phase-button { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; align-items: center; padding: 13px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); color: var(--ink); text-align: left; cursor: pointer; }
+    .phase-button:hover { border-color: var(--brand); transform: translateY(-1px); }
+    .phase-button[aria-pressed="true"] { border-color: var(--brand); background: var(--brand-soft); box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 15%, transparent); }
+    .phase-no { grid-row: span 2; display: grid; width: 34px; height: 34px; place-items: center; border-radius: 10px; background: var(--surface); color: var(--brand); font-size: 12px; font-weight: 900; }
+    .phase-button strong { font-size: 13px; line-height: 1.3; }
+    .phase-button span:last-child { color: var(--muted); font-size: 11px; }
+    .phase-view { margin-top: 14px; }
+    .phase-detail { padding: 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
+    .phase-detail[hidden] { display: none; }
+    .phase-detail h3 { margin: 0 0 12px; font-size: 22px; }
+    .owner { margin-bottom: 12px; color: var(--brand); font-weight: 700; }
+    .gate { margin: 14px 0; padding: 14px; border-left: 4px solid var(--teal); border-radius: 10px; background: var(--teal-soft); }
+    .gate ul { margin: 8px 0 0; padding-left: 20px; }
+    .io-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    .io-box { padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+    .io-box b { display: block; margin-bottom: 5px; }
+    .loop-banner { display: flex; align-items: center; gap: 12px; margin-top: 12px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--amber) 40%, var(--line)); border-radius: 10px; background: var(--amber-soft); color: var(--amber); }
+    .loop-banner span { flex: 1; }
+    .policy-grid, .contract-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+    .policy-card, .contract-card { padding: 18px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
+    .policy-card h3, .contract-card h3 { margin: 0 0 8px; font-size: 17px; }
+    .policy-card p { margin: 0; color: var(--muted); }
+    .policy-card.wide { grid-column: 1 / -1; }
+    .flow-label { margin-bottom: 5px; color: var(--teal); font-size: 11px; font-weight: 800; letter-spacing: .08em; }
+    .contract-fields { display: flex; flex-wrap: wrap; gap: 6px; }
+    .contract-fields code { padding: 4px 7px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--muted); font-size: 11px; }
+    .footer { padding: 26px 6px 0; color: var(--muted); font-size: 12px; text-align: center; }
+    @media (max-width: 900px) {
+      .department-grid, .policy-grid { grid-template-columns: 1fr; }
+      .phase-buttons { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .decision-card { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 620px) {
+      .page { width: min(100% - 20px, 1240px); padding-top: 14px; }
+      .stats, .phase-buttons, .contract-grid, .io-grid, .role-stack.two { grid-template-columns: 1fr; }
+      .section-head { align-items: start; flex-direction: column; }
+      .hero { border-radius: 20px; }
+    }
+    @media print {
+      body { background: #fff; }
+      .page { width: 100%; padding: 0; }
+      .section, .hero { box-shadow: none; break-inside: avoid; }
+      .phase-button { display: none; }
+      .phase-detail[hidden] { display: block; margin-top: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header class="hero">
+      <p class="eyebrow">Functional organization</p>
+      <h1>知阁部门岗位数字员工公司</h1>
+      <p class="hero-lead">将甲方目标拆解为可追溯、可验收、可返工、必须经过人工审批的职能责任链。</p>
+      <div class="stats"><div class="stat"><strong>7</strong><span>业务部门</span></div><div class="stat"><strong>38</strong><span>组织岗位</span></div><div class="stat"><strong>13</strong><span>流程阶段</span></div><div class="stat"><strong>18</strong><span>流转规则</span></div></div>
+    </header>
+
+    <section class="section" aria-labelledby="decision-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Decision body</p>
+          <h2 id="decision-title">治理入口与定责边界</h2>
+        </div>
+        <p class="section-note">每个客户任务先进入决策层，区分显性要求、隐含意图、假设、缺料和人工审批边界。</p>
+      </div>
+      <article class="decision-card">
+        <div>
+          <h3>经营管理委员会</h3>
+          <p>复述客户原始任务并区分显性要求、隐含意图和未确认假设</p>
+        </div>
+        <div class="chips" aria-label="必备输出"><span class="chip">客户意图摘要</span><span class="chip">责任部门与主责部门</span><span class="chip">工作方式</span><span class="chip">关键结果与验收口径</span><span class="chip">约束与升级路径</span></div>
+      </article>
+    </section>
+
+    <section class="section" aria-labelledby="departments-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Departments</p>
+          <h2 id="departments-title">部门岗位与汇报线</h2>
+        </div>
+        <p class="section-note">每个部门均由高层领导、中层领导和基层岗位组成，并在本部门知识库与授权工具范围内工作。</p>
+      </div>
+      <div class="department-grid"><article class="department-card"><header class="department-head"><h3>战略与项目管理部</h3><p>把客户目标转为可执行项目，管理范围、节奏、依赖、资源和跨部门协同。</p></header><div class="department-body"><section class="level-block executive"><div class="level-caption"><span class="level-dot"></span>高层领导</div><div class="role-stack"><div class="org-node executive"><strong>项目管理总监</strong><span>pmo-executive · 汇报给 management-committee</span></div></div></section><section class="level-block middle"><div class="level-caption"><span class="level-dot"></span>中层领导</div><div class="role-stack"><div class="org-node middle"><strong>项目经理</strong><span>project-program-manager · 汇报给 pmo-executive</span></div></div></section><section class="level-block worker"><div class="level-caption"><span class="level-dot"></span>基层员工</div><div class="role-stack two"><div class="org-node worker"><strong>需求分析师</strong><span>requirement-analyst · 汇报给 project-program-manager</span></div><div class="org-node worker"><strong>计划与里程碑专员</strong><span>planner · 汇报给 project-program-manager</span></div></div></section></div></article><article class="department-card"><header class="department-head"><h3>产品与客户成功部</h3><p>定义客户问题、产品体验、成功指标，并建设可用、准确、可升级的客户服务内容。</p></header><div class="department-body"><section class="level-block executive"><div class="level-caption"><span class="level-dot"></span>高层领导</div><div class="role-stack"><div class="org-node executive"><strong>产品与客户成功总监</strong><span>product-customer-executive · 汇报给 management-committee</span></div></div></section><section class="level-block middle"><div class="level-caption"><span class="level-dot"></span>中层领导</div><div class="role-stack two"><div class="org-node middle"><strong>产品经理</strong><span>product-manager · 汇报给 product-customer-executive</span></div><div class="org-node middle"><strong>客户成功经理</strong><span>customer-success-manager · 汇报给 product-customer-executive</span></div></div></section><section class="level-block worker"><div class="level-caption"><span class="level-dot"></span>基层员工</div><div class="role-stack two"><div class="org-node worker"><strong>产品专员</strong><span>product-specialist · 汇报给 product-manager</span></div><div class="org-node worker"><strong>用户研究员</strong><span>ux-researcher · 汇报给 product-manager</span></div><div class="org-node worker"><strong>FAQ 专员</strong><span>faq-specialist · 汇报给 customer-success-manager</span></div><div class="org-node worker"><strong>客户成功运营</strong><span>customer-success-ops · 汇报给 customer-success-manager</span></div></div></section></div></article><article class="department-card"><header class="department-head"><h3>技术与数据部</h3><p>负责模型、数据、系统集成、性能、安全接入和上线后的技术回滚能力。</p></header><div class="department-body"><section class="level-block executive"><div class="level-caption"><span class="level-dot"></span>高层领导</div><div class="role-stack"><div class="org-node executive"><strong>技术总监</strong><span>technology-executive · 汇报给 management-committee</span></div></div></section><section class="level-block middle"><div class="level-caption"><span class="level-dot"></span>中层领导</div><div class="role-stack two"><div class="org-node middle"><strong>研发经理</strong><span>engineering-manager · 汇报给 technology-executive</span></div><div class="org-node middle"><strong>数据经理</strong><span>data-manager · 汇报给 technology-executive</span></div></div></section><section class="level-block worker"><div class="level-caption"><span class="level-dot"></span>基层员工</div><div class="role-stack two"><div class="org-node worker"><strong>算法工程师</strong><span>algorithm-engineer · 汇报给 engineering-manager</span></div><div class="org-node worker"><strong>后端工程师</strong><span>backend-engineer · 汇报给 engineering-manager</span></div><div class="org-node worker"><strong>数据分析师</strong><span>data-analyst · 汇报给 data-manager</span></div><div class="org-node worker"><strong>MLOps 工程师</strong><span>mlops-engineer · 汇报给 engineering-manager</span></div></div></section></div></article><article class="department-card"><header class="department-head"><h3>交付与运营部</h3><p>把方案落到日常流程、服务台、监控和应急响应，并保证一线能够稳定使用。</p></header><div class="department-body"><section class="level-block executive"><div class="level-caption"><span class="level-dot"></span>高层领导</div><div class="role-stack"><div class="org-node executive"><strong>交付与运营总监</strong><span>delivery-executive · 汇报给 management-committee</span></div></div></section><section class="level-block middle"><div class="level-caption"><span class="level-dot"></span>中层领导</div><div class="role-stack"><div class="org-node middle"><strong>交付经理</strong><span>delivery-manager · 汇报给 delivery-executive</span></div></div></section><section class="level-block worker"><div class="level-caption"><span class="level-dot"></span>基层员工</div><div class="role-stack two"><div class="org-node worker"><strong>流程设计师</strong><span>process-designer · 汇报给 delivery-manager</span></div><div class="org-node worker"><strong>运营分析师</strong><span>operations-analyst · 汇报给 delivery-manager</span></div><div class="org-node worker"><strong>事件协调员</strong><span>incident-coordinator · 汇报给 delivery-manager</span></div></div></section></div></article><article class="department-card"><header class="department-head"><h3>财务与采购部</h3><p>控制预算、采购、合同、付款、成本、退出和补偿边界。</p></header><div class="department-body"><section class="level-block executive"><div class="level-caption"><span class="level-dot"></span>高层领导</div><div class="role-stack"><div class="org-node executive"><strong>财务总监</strong><span>finance-executive · 汇报给 management-committee</span></div></div></section><section class="level-block middle"><div class="level-caption"><span class="level-dot"></span>中层领导</div><div class="role-stack"><div class="org-node middle"><strong>财务经理</strong><span>finance-manager · 汇报给 finance-executive</span></div></div></section><section class="level-block worker"><div class="level-caption"><span class="level-dot"></span>基层员工</div><div class="role-stack two"><div class="org-node worker"><strong>财务风险官</strong><span>finance-risk-officer · 汇报给 finance-manager</span></div><div class="org-node worker"><strong>采购专员</strong><span>procurement-specialist · 汇报给 finance-manager</span></div></div></section></div></article><article class="department-card"><header class="department-head"><h3>法务合规与安全部</h3><p>审查合同、隐私、数据、安全和对外承诺风险，并定义必须转人工的事项。</p></header><div class="department-body"><section class="level-block executive"><div class="level-caption"><span class="level-dot"></span>高层领导</div><div class="role-stack"><div class="org-node executive"><strong>法务合规与安全总监</strong><span>legal-security-executive · 汇报给 management-committee</span></div></div></section><section class="level-block middle"><div class="level-caption"><span class="level-dot"></span>中层领导</div><div class="role-stack"><div class="org-node middle"><strong>合规经理</strong><span>compliance-manager · 汇报给 legal-security-executive</span></div></div></section><section class="level-block worker"><div class="level-caption"><span class="level-dot"></span>基层员工</div><div class="role-stack two"><div class="org-node worker"><strong>合同审阅员</strong><span>contract-reviewer · 汇报给 compliance-manager</span></div><div class="org-node worker"><strong>隐私专员</strong><span>privacy-officer · 汇报给 compliance-manager</span></div><div class="org-node worker"><strong>安全审阅员</strong><span>security-reviewer · 汇报给 compliance-manager</span></div></div></section></div></article><article class="department-card"><header class="department-head"><h3>知识与质量部</h3><p>管理权威资料、知识缺口、质量评估、测试样本和复盘回流。</p></header><div class="department-body"><section class="level-block executive"><div class="level-caption"><span class="level-dot"></span>高层领导</div><div class="role-stack"><div class="org-node executive"><strong>知识与质量总监</strong><span>quality-executive · 汇报给 management-committee</span></div></div></section><section class="level-block middle"><div class="level-caption"><span class="level-dot"></span>中层领导</div><div class="role-stack"><div class="org-node middle"><strong>知识质量经理</strong><span>knowledge-quality-manager · 汇报给 quality-executive</span></div></div></section><section class="level-block worker"><div class="level-caption"><span class="level-dot"></span>基层员工</div><div class="role-stack two"><div class="org-node worker"><strong>知识运营专员</strong><span>knowledge-ops · 汇报给 knowledge-quality-manager</span></div><div class="org-node worker"><strong>质量评估员</strong><span>quality-analyst · 汇报给 knowledge-quality-manager</span></div><div class="org-node worker"><strong>测试分析师</strong><span>test-analyst · 汇报给 knowledge-quality-manager</span></div></div></section></div></article></div>
+    </section>
+
+    <section class="section" aria-labelledby="workflow-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Workflow</p>
+          <h2 id="workflow-title">任务流转与验收门禁</h2>
+        </div>
+        <p class="section-note">点击阶段查看责任链、输入、输出和进入下一阶段必须满足的门禁。</p>
+      </div>
+      <div class="phase-buttons" role="tablist" aria-label="任务阶段"><button class="phase-button" type="button" data-phase="0" aria-pressed="true"><span class="phase-no">01</span><strong>客户任务受理</strong><span>决策层</span></button><button class="phase-button" type="button" data-phase="1" aria-pressed="false"><span class="phase-no">02</span><strong>决策定责</strong><span>决策层</span></button><button class="phase-button" type="button" data-phase="2" aria-pressed="false"><span class="phase-no">03</span><strong>高层项目设计</strong><span>高层领导</span></button><button class="phase-button" type="button" data-phase="3" aria-pressed="false"><span class="phase-no">04</span><strong>中层拆解派发</strong><span>中层领导</span></button><button class="phase-button" type="button" data-phase="4" aria-pressed="false"><span class="phase-no">05</span><strong>基层岗位执行</strong><span>基层员工</span></button><button class="phase-button" type="button" data-phase="5" aria-pressed="false"><span class="phase-no">06</span><strong>验收与返工</strong><span>中层领导</span></button><button class="phase-button" type="button" data-phase="6" aria-pressed="false"><span class="phase-no">07</span><strong>高层汇报审批</strong><span>高层领导</span></button><button class="phase-button" type="button" data-phase="7" aria-pressed="false"><span class="phase-no">08</span><strong>受控执行复盘</strong><span>基层员工</span></button></div>
+      <div class="phase-view"><article class="stage-detail phase-detail" data-phase="0"><span class="section-kicker">Phase 01</span><h3>客户任务受理</h3><div class="owner">责任链：management-committee</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>原始诉求、目标、期限和已知约束已记录</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>customer_request</span></div><div class="io-box"><b>输出</b><span>accepted_request</span></div></div></article><article class="stage-detail phase-detail" data-phase="1" hidden><span class="section-kicker">Phase 02</span><h3>决策定责</h3><div class="owner">责任链：management-committee</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>显性要求、隐含意图、假设、风险和人工审批边界已分开说明</li><li>主责部门、协同部门、目标指标、预算、SLA、批次和升级路径已确认</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>accepted_request；decision_analysis</span></div><div class="io-box"><b>输出</b><span>decision_analysis；decision_directive</span></div></div></article><article class="stage-detail phase-detail" data-phase="2" hidden><span class="section-kicker">Phase 03</span><h3>高层项目设计</h3><div class="owner">责任链：selected_department_executives → lead_executive</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>各高层基于本部门资料给出目标、证据、约束、风险和核心设计意见</li><li>甲方意图、范围、里程碑、交付物、指标体系、资源、风险和审批矩阵完整</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>decision_directive；department_analyses</span></div><div class="io-box"><b>输出</b><span>department_analyses；project_charter</span></div></div></article><article class="stage-detail phase-detail" data-phase="3" hidden><span class="section-kicker">Phase 04</span><h3>中层拆解派发</h3><div class="owner">责任链：lead_middle_manager</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>每个岗位都有负责人、资料范围、工具、输出模板、禁止事项、截止时间和验收清单</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>project_charter</span></div><div class="io-box"><b>输出</b><span>department_briefs</span></div></div></article><article class="stage-detail phase-detail" data-phase="4" hidden><span class="section-kicker">Phase 05</span><h3>基层岗位执行</h3><div class="owner">责任链：assigned_workers</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>产出包含关键事实引用、未验证项、缺料说明和人工升级事项</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>department_briefs</span></div><div class="io-box"><b>输出</b><span>work_products</span></div></div></article><article class="stage-detail phase-detail" data-phase="5" hidden><span class="section-kicker">Phase 06</span><h3>验收与返工</h3><div class="owner">责任链：assigned_middle_managers → rejected_workers</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>逐项检查完整性、证据、口径、权限、格式和可执行性，并给出通过或打回结论</li><li>逐条回应中层意见并保留修改前后差异</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>work_products；quality_reviews</span></div><div class="io-box"><b>输出</b><span>quality_reviews；revised_work_products</span></div></div><div class="loop-banner"><strong>打回</strong><span>逐条列出不合格项和修正期限，基层修改后再由同一中层复验。</span><strong>↺</strong></div></article><article class="stage-detail phase-detail" data-phase="6" hidden><span class="section-kicker">Phase 07</span><h3>高层汇报审批</h3><div class="owner">责任链：lead_executive → human_approver</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>已完成事项、风险、分歧、未验证项、成本和待人工审批事项均如实说明</li><li>高风险、付款、合同、对外承诺和写操作按审批矩阵取得人工批准</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>accepted_work_products_quality_reviews；executive_brief</span></div><div class="io-box"><b>输出</b><span>executive_brief；approval_decision</span></div></div></article><article class="stage-detail phase-detail" data-phase="7" hidden><span class="section-kicker">Phase 08</span><h3>受控执行复盘</h3><div class="owner">责任链：approved_executor → lead_executive</div><div class="gate"><strong>进入下一阶段的门禁</strong><ul><li>预检、幂等、超时、回执、失败重试和补偿计划均具备</li><li>形成案例、评估样本、知识缺口和规则建议</li></ul></div><div class="io-grid"><div class="io-box"><b>输入</b><span>approval_decision；execution_receipt_and_quality_reviews</span></div><div class="io-box"><b>输出</b><span>execution_receipt；learning_items</span></div></div></article></div>
+    </section>
+
+    <section class="section" aria-labelledby="policy-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Operating policy</p>
+          <h2 id="policy-title">并行、责任与返工规则</h2>
+        </div>
+        <p class="section-note">规模上限防止责任稀释，返工上限保证未通过项不会被静默标记为成功。</p>
+      </div>
+      <div class="policy-grid">
+        <article class="policy-card wide">
+          <h3>工作包并发上限</h3>
+          <p>一个工作包最多 3 个并行部门、3 个基层岗位和 1 个经理 Agent。</p>
+        </article>
+        <article class="policy-card">
+          <h3>单一责任</h3>
+          <p>每个工作包保留一个主责中层和一个主责高层；基层岗位可以并行会签，但最终验收责任保持唯一。</p>
+        </article>
+        <article class="policy-card">
+          <h3>返工与升级</h3>
+          <p>默认最多返工 2 轮；仍未通过时按残余风险升级，不能标记为完成。</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="contracts-title">
+      <div class="section-head">
+        <div>
+          <p class="section-kicker">Delivery contracts</p>
+          <h2 id="contracts-title">标准交付契约</h2>
+        </div>
+        <p class="section-note">不同层级之间的交接必须携带统一字段，便于追责、返工、审计与学习回流。</p>
+      </div>
+      <div class="contract-grid"><article class="contract-card"><div class="flow-label">甲方 → 决策层</div><h3>客户任务</h3><div class="contract-fields"><code>task_id</code><code>customer</code><code>request</code><code>business_goal</code><code>deadline</code><code>constraints</code><code>attachments</code></div></article><article class="contract-card"><div class="flow-label">决策层 → 高层</div><h3>决策指令</h3><div class="contract-fields"><code>intent</code><code>stated_requirements</code><code>inferred_requirements</code><code>assumptions</code><code>lead_department</code><code>departments</code><code>work_packages</code><code>kpis</code><code>budget</code><code>risk_level</code><code>sla</code><code>approval_boundary</code><code>escalation_path</code></div></article><article class="contract-card"><div class="flow-label">高层 → 决策层与中层</div><h3>项目章程</h3><div class="contract-fields"><code>customer_intent</code><code>scope</code><code>non_goals</code><code>deliverables</code><code>milestones</code><code>metrics</code><code>resources</code><code>dependencies</code><code>risks</code><code>acceptance_criteria</code></div></article><article class="contract-card"><div class="flow-label">中层 → 基层</div><h3>岗位任务包</h3><div class="contract-fields"><code>work_package_id</code><code>lead_executive</code><code>middle_manager</code><code>worker</code><code>task</code><code>knowledge_scope</code><code>tools</code><code>required_output</code><code>evidence_rules</code><code>forbidden_actions</code><code>deadline</code><code>acceptance_checklist</code></div></article><article class="contract-card"><div class="flow-label">基层 → 中层</div><h3>工作产出</h3><div class="contract-fields"><code>task_id</code><code>agent_id</code><code>result</code><code>evidence</code><code>assumptions</code><code>gaps</code><code>risks</code><code>handoff_required</code></div></article><article class="contract-card"><div class="flow-label">中层 → 基层/高层</div><h3>质量验收单</h3><div class="contract-fields"><code>task_id</code><code>reviewer_id</code><code>result</code><code>checklist</code><code>rejected_items</code><code>required_fixes</code><code>deadline</code><code>rework_cycle</code></div></article><article class="contract-card"><div class="flow-label">高层 → 决策层与客户</div><h3>高管简报</h3><div class="contract-fields"><code>completed</code><code>outcomes</code><code>evidence_summary</code><code>departments</code><code>cost</code><code>sla</code><code>resolved_disagreements</code><code>residual_risks</code><code>approval_requests</code><code>recommended_next_step</code></div></article></div>
+    </section>
+
+    <footer class="footer">数据来源：config/company_operating_model.json · 由 scripts/render_company_architecture.py 生成</footer>
+  </main>
+  <script>
+    (() => {
+      const buttons = Array.from(document.querySelectorAll(".phase-button"));
+      const details = Array.from(document.querySelectorAll(".phase-detail"));
+      const show = (phase) => {
+        buttons.forEach((button) => {
+          button.setAttribute("aria-pressed", String(button.dataset.phase === phase));
+        });
+        details.forEach((detail) => {
+          detail.hidden = detail.dataset.phase !== phase;
+        });
+      };
+      buttons.forEach((button) => {
+        button.addEventListener("click", () => show(button.dataset.phase));
+      });
+    })();
+  </script>
+</body>
+</html>

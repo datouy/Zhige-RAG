@@ -15,6 +15,7 @@
 - ``saved_agents`` : 保存 Agent（知识范围 / 说明 / 工具权限）
 - ``decision_cases`` : 知识驱动的决策、人工复核与执行结果
 - ``collaboration_runs`` : 可恢复的多数字员工任务 DAG 与进度流
+- ``organization``      : 四层职能组织、岗位在岗情况与公司任务运行总览
 - ``mcp``          : 本机 MCP stdio 服务配置与工具发现
 - ``eval``         : 评估端点
 - ``feedback``     : 反馈层（用户反馈 / 统计 / 差评导出评估集 / 长期记忆管理）
@@ -41,6 +42,7 @@ from .kg import router as kg_router
 from .mcp import router as mcp_router
 from .onboarding import router as onboarding_router
 from .oidc import router as oidc_router
+from .organization import router as organization_router
 from .saved_agents import router as saved_agents_router
 from .scim import router as scim_router
 from .settings import router as settings_router
@@ -65,6 +67,7 @@ __all__ = [
     "mcp_router",
     "onboarding_router",
     "oidc_router",
+    "organization_router",
     "saved_agents_router",
     "scim_router",
     "settings_router",

@@ -69,8 +69,99 @@ def _load(raw: str | None, default: Any) -> Any:
     return value
 
 
+_TRUNCATION_MARKER = "…[已截断]"
+
+
+def _truncate_json_strings(value: Any, text_limit: int) -> Any:
+    if isinstance(value, str):
+        if len(value) <= text_limit:
+            return value
+        keep = max(0, text_limit - len(_TRUNCATION_MARKER))
+        return f"{value[:keep]}{_TRUNCATION_MARKER}"[:text_limit]
+    if isinstance(value, list):
+        return [_truncate_json_strings(item, text_limit) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _truncate_json_strings(item, text_limit)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _limit_json_lists(value: Any, *, list_limit: int, text_limit: int) -> Any:
+    if isinstance(value, list):
+        return [
+            _limit_json_lists(
+                item,
+                list_limit=list_limit,
+                text_limit=text_limit,
+            )
+            for item in value[:list_limit]
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _limit_json_lists(
+                item,
+                list_limit=list_limit,
+                text_limit=text_limit,
+            )
+            for key, item in value.items()
+        }
+    return _truncate_json_strings(value, text_limit)
+
+
 def _dump(value: Any, *, max_chars: int = 64000) -> str:
-    return json.dumps(value, ensure_ascii=False, default=str)[:max_chars]
+    """Serialize persisted JSON while always returning a valid JSON string.
+
+    Raw slicing can cut through an object, quote, or escape sequence, making
+    ``json.loads`` fall back to an empty value. Any size limit is therefore
+    applied to decoded string values first and only drops list items as a last
+    resort.
+    """
+    budget = max(2, int(max_chars))
+    encoded = json.dumps(value, ensure_ascii=False, default=str)
+    if len(encoded) <= budget:
+        return encoded
+    decoded = json.loads(encoded)
+    for text_limit in (16000, 8000, 4000, 2000, 1000, 500, 250, 125, 64, 32):
+        candidate = json.dumps(
+            _truncate_json_strings(decoded, text_limit),
+            ensure_ascii=False,
+            default=str,
+        )
+        if len(candidate) <= budget:
+            return candidate
+    for list_limit in (64, 32, 16, 8, 4, 2, 1):
+        candidate = json.dumps(
+            _limit_json_lists(
+                decoded,
+                list_limit=list_limit,
+                text_limit=32,
+            ),
+            ensure_ascii=False,
+            default=str,
+        )
+        if len(candidate) <= budget:
+            return candidate
+    fallback = {
+        "truncated": True,
+        "original_chars": len(encoded),
+        "preview": "",
+    }
+    if len(json.dumps(fallback, ensure_ascii=False, default=str)) > budget:
+        return "{}"
+    low, high = 0, min(len(encoded), budget)
+    best = "{}"
+    while low <= high:
+        middle = (low + high) // 2
+        fallback["preview"] = encoded[:middle]
+        candidate = json.dumps(fallback, ensure_ascii=False, default=str)
+        if len(candidate) <= budget:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
 
 
 def _risk_max(*values: Optional[str]) -> str:
@@ -474,7 +565,7 @@ def _finalize_run(
         else "由持久化协作 DAG 形成；每条意见均链接独立 AgentRun 与证据。"
     )
     if conflicts:
-        decision_basis += " 检测到岗位分歧，风险升级并要求人工裁决。"
+        decision_basis += " 检测到风险升级或转人工信号，需人工复核。"
 
     member_ids = [task.agent_id for task in successful]
     agents = (
@@ -544,13 +635,45 @@ def _finalize_run(
         )
     run.case_id = case.id
     run.conflicts_json = _dump(conflicts)
+    output_findings = []
+    for item in findings:
+        task_text = str(item.get("task") or "")
+        recommendation_text = str(item.get("recommendation") or "")
+        output_findings.append(
+            {
+                "task_id": item.get("task_id"),
+                "agent_id": item.get("agent_id"),
+                "task": task_text[:200],
+                "task_truncated": len(task_text) > 200,
+                "recommendation": recommendation_text[:300],
+                "recommendation_truncated": len(recommendation_text) > 300,
+                "evidence_count": item.get("evidence_count"),
+                "risk_level": item.get("risk_level"),
+                "company_stage": item.get("company_stage"),
+                "company_level": item.get("company_level"),
+                "department_code": item.get("department_code"),
+                "department_name": item.get("department_name"),
+            }
+        )
+    output_conflicts = [
+        {
+            "task_id": item.get("task_id"),
+            "agent_id": item.get("agent_id"),
+            "marker": item.get("marker"),
+        }
+        for item in conflicts
+    ]
+    output_recommendation = recommendation[:12000]
     run.output_json = _dump(
         {
-            "recommendation": recommendation,
+            "recommendation": output_recommendation,
+            "recommendation_truncated": len(recommendation) > len(output_recommendation),
             "manager_agent_id": run.manager_agent_id,
-            "findings": findings,
+            "findings": output_findings,
+            "finding_count": len(findings),
             "evidence_count": len(evidence),
-            "conflicts": conflicts,
+            "conflicts": output_conflicts,
+            "conflict_count": len(conflicts),
             "usage": usage,
             "case_id": case.id,
             "risk_level": risk_level,
@@ -642,6 +765,16 @@ def process_collaboration_run(
     run_ids = []
     try:
         while max_steps is None or processed < max_steps:
+            # Pause/cancel requests are written by the API in another session
+            # while this worker may still be executing a model call. Reload the
+            # durable run state before claiming the next DAG node so an
+            # in-flight background task cannot ignore the operator's decision.
+            db.refresh(run)
+            if run.status in TERMINAL_STATUSES or run.status == "paused":
+                return run
+            if run.status not in {"pending", "running"}:
+                return run
+
             tasks = (
                 db.query(CollaborationTask)
                 .filter(CollaborationTask.run_id == run.id)
@@ -711,6 +844,18 @@ def process_collaboration_run(
                     raise CollaborationRunError(
                         result.draft.decision_basis or "数字员工未产生可审计运行记录"
                     )
+                # A model call can take long enough for the operator to pause
+                # or cancel the run. Reload before checkpointing the result so
+                # cancellation is not overwritten and a completed in-flight
+                # node is safely recorded before a pause takes effect.
+                db.refresh(run)
+                db.refresh(task)
+                if run.status in TERMINAL_STATUSES or task.status == "cancelled":
+                    if run.lease_owner == worker_id:
+                        run.lease_owner = None
+                        run.lease_expires_at = None
+                        db.commit()
+                    return run
                 task.status = "succeeded"
                 task.agent_run_id = result.run_ids[0]
                 task.delegation_id = result.delegations[0].id if result.delegations else None
@@ -719,6 +864,7 @@ def process_collaboration_run(
                 task.error_summary = None
                 task.finished_at = utcnow()
                 task_metadata, _task_instruction = parse_task_instruction(task.task)
+                rework_review = None
                 if task_metadata.get("stage") == "M1":
                     rework_review = create_company_rework_task(
                         db,
@@ -729,10 +875,17 @@ def process_collaboration_run(
                     if rework_review is not None:
                         run.stage = "company_rework_queued"
                 processed += 1
+                total_task_count = len(tasks)
+                if rework_review is not None:
+                    total_task_count = (
+                        db.query(CollaborationTask)
+                        .filter(CollaborationTask.run_id == run.id)
+                        .count()
+                    )
                 succeeded_count = sum(
                     1 for item in tasks if item.status == "succeeded" or item.id == task.id
                 )
-                run.progress = min(0.9, succeeded_count / max(1, len(tasks)))
+                run.progress = min(0.9, succeeded_count / max(1, total_task_count))
                 run.lease_expires_at = utcnow() + timedelta(minutes=15)
                 db.commit()
             except Exception as exc:  # noqa: BLE001 - persisted for operator retry

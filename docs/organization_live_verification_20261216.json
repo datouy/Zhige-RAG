@@ -1,0 +1,147 @@
+{
+  "verified_at": "2026-12-16T07:51:26.109Z",
+  "base_url": "http://127.0.0.1:8765",
+  "organization": {
+    "model_valid": true,
+    "departments": 7,
+    "ready_departments": 7,
+    "total_roles": 38,
+    "active_employees": 38,
+    "knowledge_bases": 7,
+    "company_runs": {
+      "total": 7,
+      "active": 0,
+      "paused": 0,
+      "succeeded": 3,
+      "failed": 0,
+      "cancelled": 4,
+      "workflow_completed": 0,
+      "awaiting_review": 3,
+      "rejected": 0,
+      "pending_approvals": 3,
+      "success_rate": 1,
+      "success_rate_scope": "workflow output succeeded / (succeeded + failed), excluding cancelled; approval and execution outcomes are tracked separately"
+    },
+    "approval_queue": 6,
+    "actionable_approvals": 6,
+    "approval_sources": {
+      "company_run": 3,
+      "decision_case": 3
+    }
+  },
+  "ui": {
+    "tabs": [
+      "我的员工 38",
+      "组织架构 7",
+      "任务办理 7",
+      "待我审批 6"
+    ],
+    "time_probe": {
+      "naiveUtc": "昨天 11:32",
+      "zuluUtc": "昨天 11:32",
+      "explicitOffset": "昨天 11:32"
+    },
+    "employee_cards": 38,
+    "employees_with_recent_activity": 17,
+    "employee_search_matches": 1,
+    "department_filter_matches": 7,
+    "desktop_overflow": {
+      "scrollWidth": 1440,
+      "innerWidth": 1440
+    },
+    "decision_detail_verified": true,
+    "decision_detail_overflow": {
+      "scrollWidth": 1440,
+      "innerWidth": 1440
+    },
+    "mobile_employees_overflow": {
+      "scrollWidth": 390,
+      "innerWidth": 390
+    },
+    "mobile_list_overflow": {
+      "scrollWidth": 390,
+      "innerWidth": 390
+    },
+    "mobile_detail_overflow": {
+      "scrollWidth": 390,
+      "innerWidth": 390
+    },
+    "mobile_approvals_overflow": {
+      "scrollWidth": 390,
+      "innerWidth": 390
+    },
+    "mobile_decision_detail_overflow": {
+      "scrollWidth": 390,
+      "innerWidth": 390
+    },
+    "mobile_decision_layout": {
+      "innerWidth": 390,
+      "detail": {
+        "left": 14,
+        "right": 376,
+        "width": 362
+      },
+      "buttons": [
+        {
+          "left": 27,
+          "right": 363,
+          "width": 336
+        },
+        {
+          "left": 38,
+          "right": 126,
+          "width": 88
+        },
+        {
+          "left": 131,
+          "right": 219,
+          "width": 88
+        },
+        {
+          "left": 224,
+          "right": 312,
+          "width": 88
+        },
+        {
+          "left": 27,
+          "right": 363,
+          "width": 336
+        },
+        {
+          "left": 27,
+          "right": 363,
+          "width": 336
+        },
+        {
+          "left": 27,
+          "right": 363,
+          "width": 336
+        },
+        {
+          "left": 27,
+          "right": 363,
+          "width": 336
+        }
+      ]
+    },
+    "mobile_tab_rows": 2,
+    "approval_cards": 6,
+    "screenshots": {
+      "desktop_employees": "docs/assets/my_org_employees_desktop_20261216.png",
+      "agents_modal": "docs/assets/my_org_agents_modal_20261216.png",
+      "employee_profile": "docs/assets/my_org_employee_profile_20261216.png",
+      "structure": "docs/assets/my_org_structure_20261216.png",
+      "approval_detail": "docs/assets/my_org_approval_detail_20261216.png",
+      "approvals": "docs/assets/my_org_approvals_desktop_20261216.png",
+      "decision_detail": "docs/assets/my_org_decision_detail_20261216.png",
+      "mobile_home": "docs/assets/my_org_mobile_home_20261216.png",
+      "mobile_employees": "docs/assets/my_org_mobile_employees_20261216.png",
+      "mobile_run_detail": "docs/assets/my_org_mobile_run_detail_20261216.png",
+      "mobile_approvals": "docs/assets/my_org_mobile_approvals_20261216.png",
+      "mobile_decision_detail": "docs/assets/my_org_mobile_decision_detail_20261216.png",
+      "mobile_approval_detail": "docs/assets/my_org_mobile_approval_detail_20261216.png"
+    },
+    "page_errors": [],
+    "console_errors": []
+  }
+}

@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light dark">
     <title>知阁</title>
     <link rel="stylesheet" href="/css/main.css">
-    <link rel="stylesheet" href="/css/shell.css?v=20261214-4">
+    <link rel="stylesheet" href="/css/shell.css?v=20261215-1">
 </head>
 <body>
     <a class="skip-link" href="#chat-input">跳到提问</a>
@@ -66,6 +66,10 @@
                     <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13 13 4 4"/></svg>
                     <span>搜索</span>
                     <kbd>⌘ K</kbd>
+                </button>
+                <button class="utility-button organization-entry" id="organization-btn" type="button">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="14" cy="5" r="2"/><circle cx="10" cy="15" r="2"/><path d="M8 5h4M6.8 6.8l2.4 6.4M13.2 6.8l-2.4 6.4"/></svg>
+                    <span>我的智能组织</span>
                 </button>
             </div>
 
@@ -141,7 +145,7 @@
                             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
                         </button>
                         <div id="mode-menu" class="mode-menu" role="menu" hidden>
-                            <button type="button" role="menuitemradio" aria-checked="false" data-mode="company">公司项目</button>
+                            <button type="button" role="menuitemradio" aria-checked="false" data-mode="company">我的智能组织</button>
                             <button type="button" role="menuitemradio" aria-checked="false" data-mode="team">数字员工团队</button>
                             <button type="button" role="menuitemradio" aria-checked="true" data-mode="knowledge">知识库</button>
                             <button type="button" role="menuitemradio" aria-checked="false" data-mode="direct">模型</button>
@@ -150,6 +154,9 @@
                     </div>
                 </div>
             </header>
+
+            <section id="organization-workspace" class="organization-workspace"
+                     aria-label="我的智能组织数字员工工作区" hidden></section>
 
             <section id="messages" class="messages" aria-label="对话内容" aria-live="polite">
                 <div class="empty-state welcome-overview" id="welcome-state">
@@ -402,25 +409,25 @@
     <div id="agents-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="agents-title">
         <div class="modal-content modal-wide agents-modal-content">
             <div class="modal-header">
-                <h2 id="agents-title">Agents</h2>
+                <h2 id="agents-title">数字员工管理</h2>
                 <button class="modal-close icon-button" type="button" aria-label="关闭">
                     <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>
                 </button>
             </div>
             <div id="agents-list-view">
                 <div class="agents-toolbar">
-                    <button id="agent-new" class="btn btn-primary btn-sm" type="button">新建</button>
-                    <button id="mcp-open" class="btn btn-ghost btn-sm" type="button">连接</button>
+                    <button id="agent-new" class="btn btn-primary btn-sm" type="button">新建数字员工</button>
+                    <button id="mcp-open" class="btn btn-ghost btn-sm" type="button">连接业务工具</button>
                 </div>
                 <div id="agents-list" class="agents-list" aria-live="polite"></div>
             </div>
             <form id="agent-form" class="stack-form agent-form" hidden>
                 <input id="agent-id" type="hidden">
-                <label class="form-label" for="agent-name">名称</label>
+                <label class="form-label" for="agent-name">员工名称</label>
                 <input id="agent-name" class="form-control" maxlength="80" required>
                 <label class="form-label" for="agent-kb">知识库</label>
                 <select id="agent-kb" class="form-control" required></select>
-                <label class="form-label" for="agent-instructions">工作说明</label>
+                <label class="form-label" for="agent-instructions">岗位职责与工作说明</label>
                 <textarea id="agent-instructions" class="form-control" rows="4" maxlength="4000"></textarea>
                 <div class="agent-policy-grid">
                     <label class="form-label" for="agent-role-code">岗位编码
@@ -431,24 +438,24 @@
                     </label>
                     <label class="form-label" for="agent-status">运行状态
                         <select id="agent-status" class="form-control">
-                            <option value="active">active · 可运行</option>
-                            <option value="paused">paused · 暂停接单</option>
-                            <option value="retired">retired · 已停用</option>
+                            <option value="active">在岗 · 可接任务</option>
+                            <option value="paused">暂停接单</option>
+                            <option value="retired">已停用</option>
                         </select>
                     </label>
                 </div>
-                <details class="agent-policy-details" open>
-                    <summary>岗位边界、SLA、预算、班次与升级路径</summary>
-                    <p class="settings-hint">下列配置使用 JSON；岗位边界支持 departments、decision_types、source_channels、allowed_action_modes、max_amount。</p>
+                <details class="agent-policy-details">
+                    <summary>高级治理规则（响应时限、预算、值班与转人工）</summary>
+                    <p class="settings-hint">日常使用可以保持默认。只有需要精确限制岗位边界、响应时限、费用预算或交接人时才展开修改。</p>
                     <label class="form-label" for="agent-scope">岗位范围</label>
                     <textarea id="agent-scope" class="form-control" rows="5" spellcheck="false">{}</textarea>
-                    <label class="form-label" for="agent-sla">员工 SLA</label>
+                    <label class="form-label" for="agent-sla">响应时限（SLA）</label>
                     <textarea id="agent-sla" class="form-control" rows="4" spellcheck="false">{"hours_by_risk":{"low":72,"medium":24,"high":8,"critical":2}}</textarea>
                     <label class="form-label" for="agent-budget">成本与并发预算</label>
                     <textarea id="agent-budget" class="form-control" rows="5" spellcheck="false">{}</textarea>
-                    <label class="form-label" for="agent-shift">班次</label>
+                    <label class="form-label" for="agent-shift">班次与值班时间</label>
                     <textarea id="agent-shift" class="form-control" rows="4" spellcheck="false">{}</textarea>
-                    <label class="form-label" for="agent-escalation">升级路径</label>
+                    <label class="form-label" for="agent-escalation">升级与转人工路径</label>
                     <textarea id="agent-escalation" class="form-control" rows="5" spellcheck="false">[]</textarea>
                 </details>
                 <fieldset class="agent-tools-fieldset">

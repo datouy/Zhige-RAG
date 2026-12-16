@@ -46,6 +46,7 @@ class ChatApp {
         this.lastAssistantMessage = null;
         this.feedbackContext = null;
         this.agentTemplates = [];
+        this.agentEditorFromOrganization = false;
         this.adminTab = "overview";
         this.adminTeamData = null;
         this.evaluationResult = null;
@@ -56,6 +57,31 @@ class ChatApp {
         this.governanceReminders = [];
         this.governanceDetail = null;
         this.decisionData = null;
+        this.orgOverview = null;
+        this.orgLoading = false;
+        this.orgError = "";
+        this.orgTab = "employees";
+        this.orgEmployeeQuery = "";
+        this.orgDepartmentFilter = "all";
+        this.orgEmployeeStatus = "all";
+        this.orgRunQuery = "";
+        this.orgRunFilter = "all";
+        this.orgDetailPaneOpen = false;
+        this.orgReviewNote = "";
+        this.orgSelectedRunId = null;
+        this.orgRun = null;
+        this.orgCase = null;
+        this.orgApprovalCaseId = null;
+        this.orgApprovalCase = null;
+        this.orgApprovalCaseError = "";
+        this.orgApprovalCaseLoading = false;
+        this.orgApprovalCaseCanReview = false;
+        this.orgRunError = "";
+        this.orgPollTimer = null;
+        this.orgPollRunId = null;
+        this.orgRiskLevel = "medium";
+        this.orgRequiresApproval = true;
+        this.orgSubmitting = false;
         this.el = {};
         this.capabilities = null;
         this.aclTemplates = [];
@@ -122,6 +148,7 @@ class ChatApp {
             "connector-config", "connector-enabled", "connector-form-result",
             "connector-reset", "connector-save",
             "decision-btn", "decisions-modal", "decisions-content",
+            "organization-workspace", "organization-btn",
         ];
         ids.forEach((id) => { this.el[id] = document.getElementById(id); });
     }
@@ -180,6 +207,46 @@ class ChatApp {
         this.el["admin-open"]?.addEventListener("click", () => this.openAdmin());
         this.el["connectors-open"]?.addEventListener("click", () => this.openConnectors());
         this.el["decision-btn"]?.addEventListener("click", () => this.openDecisions());
+        this.el["organization-btn"]?.addEventListener("click", () => {
+            this.modeInitialized = true;
+            this.setConversationMode("company");
+            this.syncUrl();
+            this.setSidebarOpen(false);
+        });
+        this.el["organization-workspace"]?.addEventListener("click", (event) => {
+            this.handleOrganizationWorkspaceClick(event);
+        });
+        this.el["organization-workspace"]?.addEventListener("change", (event) => {
+            const target = event.target;
+            if (!(target instanceof HTMLElement)) return;
+            if (target.matches("[data-org-risk]")) {
+                this.orgRiskLevel = target.value || "medium";
+            } else if (target.matches("[data-org-requires-approval]")) {
+                this.orgRequiresApproval = target.checked;
+            } else if (target.matches("[data-org-employee-department]")) {
+                this.orgDepartmentFilter = target.value || "all";
+                this.updateOrganizationEmployeeResults();
+            } else if (target.matches("[data-org-employee-status]")) {
+                this.orgEmployeeStatus = target.value || "all";
+                this.updateOrganizationEmployeeResults();
+            } else if (target.matches("[data-org-run-filter]")) {
+                this.orgRunFilter = target.value || "all";
+                this.replaceOrganizationRunPanels();
+            }
+        });
+        this.el["organization-workspace"]?.addEventListener("input", (event) => {
+            const target = event.target;
+            if (!(target instanceof HTMLElement)) return;
+            if (target.matches("[data-org-employee-search]")) {
+                this.orgEmployeeQuery = target.value || "";
+                this.updateOrganizationEmployeeResults();
+            } else if (target.matches("[data-org-run-search]")) {
+                this.orgRunQuery = target.value || "";
+                this.replaceOrganizationRunPanels();
+            } else if (target.matches("[data-org-review-note]")) {
+                this.orgReviewNote = target.value || "";
+            }
+        });
         this.el["connector-kind"]?.addEventListener("change", () => this.fillConnectorTemplate());
         this.el["connector-reset"]?.addEventListener("click", () => this.resetConnectorForm());
         this.el["connector-form"]?.addEventListener("submit", (event) => {
@@ -452,6 +519,11 @@ class ChatApp {
         await this.loadSessions();
         this.refreshGovernanceBadge();
         await this.restoreSessionFromUrl();
+        if (this.urlState().mode === "company") {
+            this.modeInitialized = true;
+            this.setConversationMode("company");
+            this.syncUrl();
+        }
         this.connectWebSocket();
         this.el["chat-input"].focus();
         const params = new URLSearchParams(window.location.search);
@@ -650,7 +722,11 @@ class ChatApp {
 
     urlState() {
         const params = new URLSearchParams(window.location.search);
-        return { kbId: params.get("kb"), sessionId: params.get("session") };
+        return {
+            kbId: params.get("kb"),
+            sessionId: params.get("session"),
+            mode: params.get("mode"),
+        };
     }
 
     syncUrl() {
@@ -659,12 +735,14 @@ class ChatApp {
         else url.searchParams.delete("kb");
         if (this.currentSession?.id) url.searchParams.set("session", this.currentSession.id);
         else url.searchParams.delete("session");
+        if (this.companyMode) url.searchParams.set("mode", "company");
+        else if (url.searchParams.get("mode") === "company") url.searchParams.delete("mode");
         window.history.replaceState(null, "", url);
     }
 
     async restoreSessionFromUrl() {
         const state = this.urlState();
-        if (!state.sessionId) return;
+        if (!state.sessionId || state.mode === "company" || this.companyMode) return;
         const session = this.sessions.find((item) => item.id === state.sessionId);
         if (session) await this.openSession(session.id, { syncUrl: false });
     }
@@ -1133,65 +1211,1731 @@ class ChatApp {
     }
 
     async sendCompanyTask(query) {
-        if (!this.currentSession && !(await this.newSession())) return;
+        if (this.orgSubmitting) return;
+        const taskText = String(query || "").trim();
+        if (!taskText) return;
+        if (!this.companyMode) this.setConversationMode("company", { loadOrganization: false });
+        this.orgSubmitting = true;
         const input = this.el["chat-input"];
-        this.appendMessage("user", query);
-        input.value = "";
-        this.resizeComposer();
-        this.isStreaming = true;
-        this.teamAbortController = new AbortController();
-        this.lastUserQuery = query;
-        this.setInputBusy(true);
-        this.showTypingIndicator();
-
-        let message = null;
+        const sendButton = this.el["send-btn"];
+        input.disabled = true;
+        if (sendButton) sendButton.disabled = true;
         try {
-            let run = await this.api("/company-workflow/runs", {
+            const run = await this.api("/company-workflow/runs", {
                 method: "POST",
-                signal: this.teamAbortController.signal,
                 body: {
-                    title: query.slice(0, 80),
-                    question: query,
-                    risk_level: "medium",
-                    requires_approval: true,
+                    title: taskText.slice(0, 80),
+                    question: taskText,
+                    event_summary: "",
+                    risk_level: this.orgRiskLevel || "medium",
+                    requires_approval: Boolean(this.orgRequiresApproval),
                     auto_start: true,
                 },
             });
-            this.hideTypingIndicator();
-            message = this.appendMessage("assistant", "");
-            this.renderCompanyWorkflowResult(message, run);
-
-            for (
-                let attempt = 0;
-                attempt < 300 && ["pending", "running"].includes(run.status);
-                attempt += 1
-            ) {
-                await new Promise((resolve) => setTimeout(resolve, 2000));
-                run = await this.api(`/collaboration-runs/${encodeURIComponent(run.id)}`, {
-                    signal: this.teamAbortController.signal,
-                });
-                this.renderCompanyWorkflowResult(message, run);
-            }
-
-            const answer = run.output?.recommendation
-                || (run.status === "succeeded"
-                    ? "公司项目流程已完成，等待中层验收与高层汇报记录归档。"
-                    : `公司项目当前状态：${run.status || "unknown"}；${run.error_summary || "请查看任务节点。"}`);
-            message.dataset.persistContent = answer;
-            await this.persistTeamTurn(query, { answer }, []);
-            this.loadSessions();
+            input.value = "";
+            this.resizeComposer();
+            this.modeInitialized = true;
+            this.orgTab = "runs";
+            this.orgSelectedRunId = run.id;
+            this.orgRun = run;
+            this.orgCase = null;
+            this.orgRunError = "";
+            this.stopOrganizationPolling();
+            await this.loadOrganizationOverview({ render: false });
+            this.renderOrganizationWorkspace();
+            this.replaceOrganizationRunPanels();
+            const nodeCount = Array.isArray(run.tasks) ? run.tasks.length : 0;
+            this.showAlert(`公司任务已生成 ${nodeCount} 个四层协同节点`, "success");
+            this.startOrganizationRunPolling(run.id);
         } catch (error) {
-            this.hideTypingIndicator();
-            if (error.name !== "AbortError") {
-                const content = `公司项目启动失败：${error.message}`;
-                if (!message) message = this.appendMessage("assistant", "");
-                message.querySelector(".message-content").textContent = content;
-                this.showAlert(content, "error");
-            }
+            this.showAlert(`公司任务启动失败：${error.message}`, "error");
         } finally {
-            this.teamAbortController = null;
-            this.isStreaming = false;
-            this.setInputBusy(false);
+            this.orgSubmitting = false;
+            input.disabled = false;
+            if (sendButton) sendButton.disabled = false;
+            if (this.companyMode) input.focus();
+        }
+    }
+
+    updateOrganizationTopbar() {
+        if (!this.companyMode) return;
+        const summary = this.orgOverview?.summary || null;
+        this.el["current-kb-name"].textContent = "我的智能组织";
+        this.el["kb-meta"].textContent = summary
+            ? `${summary.active_employees} 位数字员工在岗 · ${summary.ready_departments}/${summary.department_count} 个部门就绪`
+            : "数字员工与任务办理";
+    }
+
+    organizationStatusLabel(status) {
+        const labels = {
+            active: "在岗",
+            paused: "已暂停",
+            retired: "已停用",
+            missing: "待部署",
+            pending: "等待",
+            ready: "可执行",
+            running: "执行中",
+            succeeded: "已完成",
+            failed: "失败",
+            blocked: "阻断",
+            cancelled: "已取消",
+            queued: "排队中",
+            completed: "已完成",
+            pending_review: "待审批",
+            changes_requested: "待补充",
+            approved: "已批准",
+            rejected: "已拒绝",
+            executing: "执行中",
+            awaiting_approval: "待审批",
+            unknown: "未知",
+        };
+        return labels[String(status || "").toLowerCase()] || String(status || "未知");
+    }
+
+    organizationEmployeeName(employee) {
+        const raw = String(employee?.name || employee?.role_name || "数字员工").trim();
+        return raw.replace(/数字员工$/, "") || raw || "数字员工";
+    }
+
+    organizationDepartmentName(code) {
+        const value = String(code || "");
+        if (!value) return "公司";
+        const department = (this.orgOverview?.departments || [])
+            .find((item) => item.code === value || item.name === value);
+        return department?.name || value;
+    }
+
+    organizationRoleName(roleCode) {
+        const value = String(roleCode || "");
+        if (!value) return "数字员工";
+        const role = (this.orgOverview?.roles || [])
+            .find((item) => item.role_code === value);
+        return role?.name || value;
+    }
+
+    organizationRunStageLabel(stage) {
+        const labels = {
+            queued: "等待受理",
+            pending: "等待开始",
+            decision: "决策层定责",
+            decision_tasks: "决策层定责",
+            intake: "客户任务受理",
+            running_tasks: "各部门办理中",
+            executing: "岗位执行中",
+            awaiting_review: "等待人工审批",
+            case_pending_review: "等待人工审批",
+            pending_review: "等待人工审批",
+            changes_requested: "待补充材料",
+            approved: "审批已通过",
+            rejected: "审批未通过",
+            completed: "办理完成",
+            succeeded: "办理完成",
+            failed: "需要处理",
+            cancelled: "已取消",
+        };
+        return labels[String(stage || "").toLowerCase()] || "任务办理中";
+    }
+
+    organizationRunDisplayStatus(run) {
+        const linkedCaseStatus = this.orgCase && run?.case_id && this.orgCase.id === run.case_id
+            ? String(this.orgCase.status || "")
+            : "";
+        const caseStatus = linkedCaseStatus || String(run?.case_status || "");
+        if (caseStatus === "changes_requested") return "changes_requested";
+        if (run?.needs_review || caseStatus === "pending_review") {
+            return "pending_review";
+        }
+        if (caseStatus === "rejected") return "rejected";
+        if (caseStatus === "approved") return "approved";
+        return String(run?.status || "pending");
+    }
+
+    organizationRunTone(run) {
+        const status = this.organizationRunDisplayStatus(run);
+        if (["pending_review", "changes_requested"].includes(status)) return "warn";
+        return this.organizationTone(status, "run");
+    }
+
+    organizationRiskLabel(risk) {
+        const labels = { low: "常规任务", medium: "需要关注", high: "高风险", critical: "重大风险" };
+        return labels[String(risk || "medium").toLowerCase()] || String(risk || "未知风险");
+    }
+
+    organizationTone(status, kind = "run") {
+        const value = String(status || "").toLowerCase();
+        if (kind === "role") {
+            if (value === "active") return "ok";
+            if (value === "paused") return "warn";
+            return "bad";
+        }
+        if (kind === "case") {
+            if (["approved", "completed", "succeeded"].includes(value)) return "ok";
+            if (["pending_review", "changes_requested", "awaiting_approval"].includes(value)) return "warn";
+            if (["rejected", "failed", "cancelled"].includes(value)) return "bad";
+            return "info";
+        }
+        if (["succeeded", "completed", "approved"].includes(value)) return "ok";
+        if (["paused", "blocked", "awaiting_approval"].includes(value)) return "warn";
+        if (["failed", "cancelled", "missing", "rejected"].includes(value)) return "bad";
+        return "info";
+    }
+
+    organizationStageLabel(stage) {
+        const labels = {
+            D1: "客户任务受理",
+            D2: "意图与风险分析",
+            D3: "责任与工作方式决策",
+            E1: "高层部门分析",
+            E2: "项目核心方案设计",
+            P1: "任务拆解与派发",
+            W1: "基层岗位执行",
+            M1: "中层逐项验收",
+            W2: "基层返工",
+            E3: "高层最终汇报",
+            H1: "人工审批",
+            A1: "受控执行",
+            L1: "复盘与规则回流",
+        };
+        return labels[String(stage || "")] || String(stage || "任务节点");
+    }
+
+    organizationLevelLabel(level) {
+        const labels = {
+            decision: "决策层",
+            executive: "高层领导",
+            middle: "中层领导",
+            worker: "基层岗位",
+        };
+        return labels[String(level || "")] || String(level || "协作节点");
+    }
+
+    organizationFormatTime(value) {
+        if (!value) return "—";
+        let parsed = value;
+        if (typeof value === "string") {
+            const text = value.trim();
+            // 服务端统一保存不带时区的 UTC 时间；直接交给 Date 会被浏览器误当成本地时间。
+            const naiveUtc = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+            parsed = naiveUtc.test(text) ? `${text.replace(" ", "T")}Z` : text;
+        }
+        const date = new Date(parsed);
+        if (Number.isNaN(date.getTime())) return String(value);
+        const pad = (number) => String(number).padStart(2, "0");
+        const now = new Date();
+        const sameDay = date.getFullYear() === now.getFullYear()
+            && date.getMonth() === now.getMonth()
+            && date.getDate() === now.getDate();
+        const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+        const isYesterday = date.getFullYear() === yesterday.getFullYear()
+            && date.getMonth() === yesterday.getMonth()
+            && date.getDate() === yesterday.getDate();
+        const clock = pad(date.getHours()) + ":" + pad(date.getMinutes());
+        if (sameDay) return "今天 " + clock;
+        if (isYesterday) return "昨天 " + clock;
+        const day = date.getFullYear() === now.getFullYear()
+            ? (date.getMonth() + 1) + "月" + date.getDate() + "日 " + clock
+            : date.getFullYear() + "年" + (date.getMonth() + 1) + "月" + date.getDate() + "日 " + clock;
+        return day;
+    }
+
+    organizationListMarkup(items, emptyText = "未配置") {
+        const values = Array.isArray(items) ? items : (items ? [items] : []);
+        if (!values.length) return '<p class="org-muted">' + this.esc(emptyText) + '</p>';
+        return '<ul class="org-bullet-list">' + values.map((item) => {
+            const text = typeof item === "string" ? item : JSON.stringify(item);
+            return '<li>' + this.esc(text) + '</li>';
+        }).join("") + '</ul>';
+    }
+
+    stopOrganizationPolling() {
+        if (this.orgPollTimer) clearTimeout(this.orgPollTimer);
+        this.orgPollTimer = null;
+        this.orgPollRunId = null;
+    }
+
+    async loadOrganizationOverview({ render = true } = {}) {
+        if (this.orgLoading && this.orgLoadPromise) return this.orgLoadPromise;
+        this.orgLoading = true;
+        this.orgError = "";
+        if (render && this.companyMode) this.renderOrganizationWorkspace();
+        this.orgLoadPromise = (async () => {
+            try {
+                const data = await this.api("/organization");
+                this.orgOverview = data;
+                this.updateOrganizationTopbar();
+                return data;
+            } catch (error) {
+                this.orgError = error.message || "组织总览加载失败";
+                return null;
+            } finally {
+                this.orgLoading = false;
+                this.orgLoadPromise = null;
+                if (render && this.companyMode) this.renderOrganizationWorkspace();
+            }
+        })();
+        return this.orgLoadPromise;
+    }
+
+    async ensureOrganizationWorkspace() {
+        if (!this.companyMode) return;
+        if (!this.orgOverview) {
+            await this.loadOrganizationOverview({ render: true });
+        }
+        if (!this.companyMode) return;
+        const runs = this.orgOverview?.recent_runs || [];
+        if (this.orgTab === "runs" && !this.orgSelectedRunId && runs.length && window.innerWidth > 900) {
+            await this.selectOrganizationRun(runs[0].id);
+            return;
+        }
+        this.renderOrganizationWorkspace();
+        if (this.orgTab === "runs" && this.orgSelectedRunId && this.orgRun
+            && ["pending", "running"].includes(this.orgRun.status)) {
+            this.startOrganizationRunPolling(this.orgSelectedRunId);
+        }
+    }
+
+    async refreshOrganizationWorkspace() {
+        if (this.orgLoading) return;
+        const data = await this.loadOrganizationOverview({ render: true });
+        if (!data) {
+            this.showAlert(`刷新失败：${this.orgError || "未知错误"}`, "error");
+            return;
+        }
+        if (this.orgTab === "runs" && this.orgSelectedRunId) {
+            await this.fetchOrganizationRun(this.orgSelectedRunId, { refreshOverviewOnTerminal: false });
+        }
+        this.showAlert("组织总览已刷新", "success");
+    }
+
+    handleOrganizationWorkspaceClick(event) {
+        if (!(event.target instanceof Element)) return;
+        const button = event.target.closest("button");
+        if (!button) return;
+        if (button.dataset.orgTab) {
+            this.switchOrganizationTab(button.dataset.orgTab);
+            return;
+        }
+        if (button.hasAttribute("data-org-refresh")) {
+            this.refreshOrganizationWorkspace();
+            return;
+        }
+        if (button.hasAttribute("data-org-focus-input")) {
+            this.focusOrganizationComposer();
+            return;
+        }
+        if (button.hasAttribute("data-org-back-runs")) {
+            this.orgDetailPaneOpen = false;
+            this.renderOrganizationWorkspace();
+            return;
+        }
+        if (button.hasAttribute("data-org-clear-employee-filters")) {
+            this.orgEmployeeQuery = "";
+            this.orgDepartmentFilter = "all";
+            this.orgEmployeeStatus = "all";
+            this.renderOrganizationWorkspace();
+            return;
+        }
+        if (button.hasAttribute("data-org-clear-run-filters")) {
+            this.orgRunQuery = "";
+            this.orgRunFilter = "all";
+            this.renderOrganizationWorkspace();
+            return;
+        }
+        if (button.hasAttribute("data-org-open-agents")) {
+            this.openAgents();
+            return;
+        }
+        if (button.hasAttribute("data-org-open-decisions")) {
+            this.openDecisions();
+            return;
+        }
+        if (button.dataset.orgRole) {
+            this.openOrganizationRole(button.dataset.orgRole);
+            return;
+        }
+        if (button.dataset.orgEmployee) {
+            this.openOrganizationEmployee(button.dataset.orgEmployee);
+            return;
+        }
+        if (button.dataset.orgEmployeeChat) {
+            this.chatWithOrganizationEmployee(button.dataset.orgEmployeeChat);
+            return;
+        }
+        if (button.dataset.orgApprovalRun) {
+            this.selectOrganizationRun(button.dataset.orgApprovalRun, { focusCase: true });
+            return;
+        }
+        if (button.dataset.orgApprovalCase) {
+            this.selectOrganizationApprovalCase(button.dataset.orgApprovalCase);
+            return;
+        }
+        if (button.hasAttribute("data-org-approval-close")) {
+            this.orgApprovalCaseId = null;
+            this.orgApprovalCase = null;
+            this.orgApprovalCaseError = "";
+            this.orgReviewNote = "";
+            this.renderOrganizationWorkspace();
+            return;
+        }
+        if (button.dataset.orgReviewPreset) {
+            this.fillOrganizationReviewNote(button.dataset.orgReviewPreset, button.dataset.orgReviewText || "");
+            return;
+        }
+        if (button.dataset.orgRun) {
+            this.selectOrganizationRun(button.dataset.orgRun);
+            return;
+        }
+        if (button.dataset.orgAction && button.dataset.orgRunId) {
+            this.controlOrganizationRun(button.dataset.orgRunId, button.dataset.orgAction);
+            return;
+        }
+        if (button.dataset.orgSuggestion) {
+            const input = this.el["chat-input"];
+            input.value = button.dataset.orgSuggestion;
+            this.resizeComposer();
+            input.focus();
+            this.showAlert("示例任务已填入输入框，可直接发送或继续修改", "success");
+            return;
+        }
+        if (button.dataset.orgCaseAction && button.dataset.orgCaseId) {
+            this.reviewOrganizationCase(button.dataset.orgCaseId, button.dataset.orgCaseAction);
+        }
+    }
+
+    switchOrganizationTab(tab) {
+        const allowed = new Set(["employees", "structure", "runs", "approvals"]);
+        this.orgTab = allowed.has(tab) ? tab : "employees";
+        if (this.orgTab !== "runs") this.stopOrganizationPolling();
+        const runs = this.orgOverview?.recent_runs || [];
+        if (this.orgTab === "runs" && !this.orgSelectedRunId && runs.length && window.innerWidth > 900) {
+            this.selectOrganizationRun(runs[0].id);
+            return;
+        }
+        this.renderOrganizationWorkspace();
+        if (this.orgTab === "runs" && this.orgSelectedRunId) {
+            if (!this.orgRun) this.fetchOrganizationRun(this.orgSelectedRunId);
+            else if (["pending", "running"].includes(this.orgRun.status)) {
+                this.startOrganizationRunPolling(this.orgSelectedRunId);
+            }
+        }
+    }
+
+    renderOrganizationWorkspace() {
+        const box = this.el["organization-workspace"];
+        if (!box) return;
+        const data = this.orgOverview;
+        if (!data) {
+            const title = this.orgLoading ? "正在加载我的智能组织" : "我的智能组织暂时无法加载";
+            const detail = this.orgLoading
+                ? "正在汇总公司模型、岗位员工、部门知识库和公司任务。"
+                : (this.orgError || "请刷新后重试。");
+            box.innerHTML = [
+                '<div class="org-shell">',
+                '<section class="org-empty-state">',
+                '<strong>' + this.esc(title) + '</strong>',
+                '<p>' + this.esc(detail) + '</p>',
+                '<button class="btn btn-secondary btn-sm" type="button" data-org-refresh>重新加载</button>',
+                '</section>',
+                '</div>',
+            ].join("");
+            return;
+        }
+        const summary = data.summary || {};
+        const approvalCount = Number(summary.pending_approvals || 0);
+        const content = this.orgTab === "runs"
+            ? this.renderOrganizationRunsTab()
+            : this.orgTab === "employees"
+                ? this.renderOrganizationEmployeesTab()
+                : this.orgTab === "approvals"
+                    ? this.renderOrganizationApprovalsTab()
+                    : this.renderOrganizationStructureTab();
+        box.innerHTML = [
+            '<div class="org-shell">',
+            this.renderOrganizationHero(),
+            this.renderOrganizationMetrics(),
+            this.renderOrganizationNotices(),
+            '<section class="org-toolbar">',
+            '<div class="org-tabs" role="tablist" aria-label="我的智能组织视图">',
+            '<button type="button" role="tab" aria-selected="' + String(this.orgTab === "employees") + '" data-org-tab="employees">我的员工 <span class="org-tabs-count">' + Number(summary.active_employees || 0) + '</span></button>',
+            '<button type="button" role="tab" aria-selected="' + String(this.orgTab === "structure") + '" data-org-tab="structure">组织架构 <span class="org-tabs-count">' + Number(summary.department_count || 0) + '</span></button>',
+            '<button type="button" role="tab" aria-selected="' + String(this.orgTab === "runs") + '" data-org-tab="runs">任务办理 <span class="org-tabs-count">' + Number(summary.company_runs?.total || 0) + '</span></button>',
+            '<button type="button" role="tab" aria-selected="' + String(this.orgTab === "approvals") + '" data-org-tab="approvals">待我审批 <span class="org-tabs-count' + (approvalCount ? ' is-warn' : '') + '">' + approvalCount + '</span></button>',
+            '</div>',
+            '<span class="org-toolbar-meta">办理流程：明确责任 → 逐层验收 → 你确认后执行</span>',
+            '</section>',
+            '<div id="org-tab-content">' + content + '</div>',
+            '</div>',
+        ].join("");
+    }
+
+    renderOrganizationHero() {
+        const company = this.orgOverview?.company || {};
+        const summary = this.orgOverview?.summary || {};
+        const riskLevels = [
+            ["low", "常规任务"],
+            ["medium", "需要重点关注"],
+            ["high", "高风险"],
+            ["critical", "重大风险"],
+        ];
+        const riskOptions = riskLevels.map((item) => (
+            '<option value="' + item[0] + '"' + (this.orgRiskLevel === item[0] ? ' selected' : '') + '>' + item[1] + '</option>'
+        )).join("");
+        return [
+            '<section class="org-hero">',
+            '<div class="org-hero-copy">',
+            '<p class="org-eyebrow">' + this.esc(company.name || "AI 数字员工工作台") + '</p>',
+            '<h2>我的智能组织</h2>',
+            '<p class="org-hero-lead">' + this.esc(Number(summary.active_employees || 0) + ' 位数字员工在岗，覆盖 ' + Number(summary.department_count || 0) + ' 个部门。把目标交给组织，系统会安排责任部门、拆解任务、逐层验收，并在关键动作前请你确认。') + '</p>',
+            '<div class="org-hero-rules">',
+            '<div class="org-rule"><span>每个任务都有明确的责任人、交付标准和办理记录。</span></div>',
+            company.human_governance_rule ? '<div class="org-rule"><span>' + this.esc(company.human_governance_rule) + '</span></div>' : '',
+            '<div class="org-rule"><span>资料不足时先补齐依据，不猜测，也不编造已完成状态。</span></div>',
+            '</div>',
+            '<div class="org-hero-actions">',
+            '<button class="btn btn-primary btn-sm" type="button" data-org-focus-input>交代一项任务</button>',
+            '<button class="btn btn-secondary btn-sm" type="button" data-org-open-agents>管理数字员工</button>',
+            '<button class="btn btn-ghost btn-sm org-hero-refresh" type="button" data-org-refresh' + (this.orgLoading ? ' disabled' : '') + '>' + (this.orgLoading ? '刷新中…' : '刷新') + '</button>',
+            '</div>',
+            '</div>',
+            '<aside class="org-policy-card">',
+            '<h3>新任务默认规则</h3>',
+            '<label>风险等级<select data-org-risk>' + riskOptions + '</select></label>',
+            '<label class="org-policy-check"><input type="checkbox" data-org-requires-approval' + (this.orgRequiresApproval ? ' checked' : '') + '><span>关键动作执行前必须由我确认</span></label>',
+            '<p>在下方写下目标、期限、预算或验收要求，系统会自动安排对应岗位办理。</p>',
+            '</aside>',
+            '</section>',
+        ].join("");
+    }
+
+    renderOrganizationMetrics() {
+        const summary = this.orgOverview?.summary || {};
+        const runs = summary.company_runs || {};
+        const actionableApprovals = Number(summary.pending_approvals || 0);
+        const pendingApprovalItems = Number(summary.pending_approval_items || actionableApprovals);
+        const approvalHint = actionableApprovals > 0
+            ? (pendingApprovalItems > actionableApprovals
+                ? '另有 ' + (pendingApprovalItems - actionableApprovals) + ' 项正在等待他人审批'
+                : '点击“待我审批”立即处理')
+            : pendingApprovalItems > 0
+                ? pendingApprovalItems + ' 项正在等待他人审批'
+                : '当前没有待审批事项';
+        const cards = [
+            {
+                label: "在岗数字员工",
+                value: Number(summary.active_employees || 0) + "/" + Number(summary.total_roles || 0),
+                hint: Number(summary.paused_employees || 0) + " 人暂停 · " + Number(summary.missing_roles || 0) + " 个岗位待补",
+            },
+            {
+                label: "部门知识库",
+                value: Number(summary.knowledge_bases || 0) + "/" + Number(summary.department_count || 0),
+                hint: "资料、制度与业务口径分开管理",
+            },
+            {
+                label: "正在办理",
+                value: String(Number(runs.active || 0)),
+                hint: Number(runs.paused || 0) + " 项暂停 · " + Number(summary.ready_departments || 0) + " 个部门可接任务",
+            },
+            {
+                label: "待我审批",
+                value: String(actionableApprovals),
+                hint: approvalHint,
+                attention: actionableApprovals > 0,
+            },
+            {
+                label: "累计任务",
+                value: String(Number(runs.total || 0)),
+                hint: "已确认 " + Number(runs.workflow_completed || 0) + " · 待确认 " + Number(runs.awaiting_review || 0) + " · 已取消 " + Number(runs.cancelled || 0),
+            },
+        ];
+        return '<section class="org-metrics">' + cards.map((card) => (
+            '<article class="org-metric-card' + (card.attention ? ' is-attention' : '') + '">' +
+            '<span>' + this.esc(card.label) + '</span>' +
+            '<strong>' + this.esc(card.value) + '</strong>' +
+            '<small>' + this.esc(card.hint) + '</small>' +
+            '</article>'
+        )).join("") + '</section>';
+    }
+
+    renderOrganizationNotices() {
+        const data = this.orgOverview || {};
+        const summary = data.summary || {};
+        const model = data.model || {};
+        const notices = [];
+        if (model.valid === false) {
+            const errors = Array.isArray(model.errors) && model.errors.length
+                ? model.errors.join("；")
+                : "请运行组织模型校验。";
+            notices.push('<div class="org-notice is-bad"><span>组织模型校验未通过：' + this.esc(errors) + '</span></div>');
+        }
+        if (Number(summary.missing_roles || 0) > 0) {
+            const missing = (summary.missing_role_codes || []).join("、");
+            notices.push('<div class="org-notice"><span>仍有 ' + Number(summary.missing_roles) + ' 个岗位待部署' + (missing ? '：' + this.esc(missing) : '') + '。缺岗部门不会被标记为可运行。</span></div>');
+        }
+        if (Number(summary.duplicate_roles || 0) > 0) {
+            notices.push('<div class="org-notice"><span>有 ' + Number(summary.duplicate_roles) + ' 个岗位绑定多个员工，请确认唯一责任边界。</span></div>');
+        }
+        if (Number(summary.unmodeled_employees || 0) > 0) {
+            notices.push('<div class="org-notice"><span>发现 ' + Number(summary.unmodeled_employees) + ' 个未归档员工，不计入当前公司岗位，可在组织架构底部查看。</span></div>');
+        }
+        if (!notices.length && model.valid) {
+            notices.push('<div class="org-notice is-ok"><span>组织运行正常：' + Number(summary.active_employees || 0) + ' 位数字员工在岗，' + Number(summary.ready_departments || 0) + ' 个部门资料与责任链已就绪。</span></div>');
+        }
+        return notices.join("");
+    }
+
+    renderOrganizationEmployeesTab() {
+        const employees = Array.isArray(this.orgOverview?.employees) ? this.orgOverview.employees : [];
+        const departments = Array.isArray(this.orgOverview?.departments) ? this.orgOverview.departments : [];
+        const departmentOptions = [
+            '<option value="all"' + (this.orgDepartmentFilter === "all" ? ' selected' : '') + '>全部部门</option>',
+            ...departments.map((item) => (
+                '<option value="' + this.esc(item.code) + '"' + (this.orgDepartmentFilter === item.code ? ' selected' : '') + '>' + this.esc(item.name || item.code) + '</option>'
+            )),
+        ].join("");
+        const statusOptions = [
+            ["all", "全部状态"],
+            ["active", "在岗"],
+            ["paused", "暂停接单"],
+            ["retired", "已停用"],
+        ].map((item) => (
+            '<option value="' + item[0] + '"' + (this.orgEmployeeStatus === item[0] ? ' selected' : '') + '>' + item[1] + '</option>'
+        )).join("");
+        return [
+            '<section class="org-employee-panel">',
+            '<div class="org-section-head"><div><h3>我的数字员工</h3><p>查看每位员工负责什么、最近做了什么，也可以直接找对应岗位沟通。</p></div><span>' + employees.length + ' 人</span></div>',
+            '<div class="org-employee-toolbar">',
+            '<label class="org-search-field"><span>搜索</span><input type="search" data-org-employee-search value="' + this.esc(this.orgEmployeeQuery) + '" placeholder="姓名、岗位、部门或职责"></label>',
+            '<label><span>部门</span><select data-org-employee-department>' + departmentOptions + '</select></label>',
+            '<label><span>状态</span><select data-org-employee-status>' + statusOptions + '</select></label>',
+            '</div>',
+            '<div id="org-employee-results">' + this.renderOrganizationEmployeeResults() + '</div>',
+            '</section>',
+        ].join("");
+    }
+
+    filteredOrganizationEmployees() {
+        const employees = Array.isArray(this.orgOverview?.employees) ? this.orgOverview.employees : [];
+        const query = String(this.orgEmployeeQuery || "").trim().toLowerCase();
+        return employees.filter((employee) => {
+            if (this.orgDepartmentFilter !== "all" && employee.department_code !== this.orgDepartmentFilter) {
+                return false;
+            }
+            if (this.orgEmployeeStatus !== "all" && String(employee.status || "") !== this.orgEmployeeStatus) {
+                return false;
+            }
+            if (!query) return true;
+            const text = [
+                employee.name,
+                employee.role_name,
+                employee.department_name,
+                employee.level_name,
+                employee.purpose,
+                employee.kb_name,
+                ...(employee.tasks || []),
+            ].join(" ").toLowerCase();
+            return text.includes(query);
+        });
+    }
+
+    renderOrganizationEmployeeResults() {
+        const all = Array.isArray(this.orgOverview?.employees) ? this.orgOverview.employees : [];
+        const employees = this.filteredOrganizationEmployees();
+        if (!all.length) {
+            return '<div class="org-empty-state"><strong>还没有数字员工</strong><p>可先创建员工并绑定部门知识库，再回到这里安排任务。</p><button class="btn btn-primary btn-sm" type="button" data-org-open-agents>创建数字员工</button></div>';
+        }
+        if (!employees.length) {
+            return '<div class="org-empty-state"><strong>没有找到符合条件的员工</strong><p>可以换一个关键词，或清除部门与状态筛选。</p><button class="btn btn-secondary btn-sm" type="button" data-org-clear-employee-filters>清除筛选</button></div>';
+        }
+        return [
+            '<div class="org-employee-result-meta"><span>显示 ' + employees.length + ' / ' + all.length + ' 位数字员工</span><span>所有结论均受岗位职责、知识库范围和审批边界约束</span></div>',
+            '<div class="org-employee-grid">' + employees.map((employee) => this.renderOrganizationEmployeeCard(employee)).join("") + '</div>',
+        ].join("");
+    }
+
+    updateOrganizationEmployeeResults() {
+        const box = document.getElementById("org-employee-results");
+        if (box) box.innerHTML = this.renderOrganizationEmployeeResults();
+    }
+
+    renderOrganizationEmployeeCard(employee) {
+        const status = String(employee.status || "active");
+        const active = status === "active";
+        const activity = employee.activity || {};
+        const label = this.organizationEmployeeName(employee);
+        const initial = Array.from(label)[0] || "员";
+        const docs = Number(employee.kb_doc_count || 0);
+        const runs = Number(activity.runs_30d || 0);
+        const succeeded = Number(activity.succeeded_30d || 0);
+        const activeTasks = Number(activity.active_company_tasks || 0);
+        const recent = Array.isArray(activity.recent_activity) ? activity.recent_activity : [];
+        const latest = recent[0];
+        const activityText = runs
+            ? ('近 30 天办理 ' + runs + ' 次 · 成功 ' + succeeded + ' 次')
+            : "近 30 天暂无单独办理记录";
+        const taskText = activeTasks > 0 ? ('手头有 ' + activeTasks + ' 项待办') : "当前没有在办任务";
+        return [
+            '<article class="org-employee-card dept-' + this.esc(employee.department_code || "company") + (active ? '' : ' is-inactive') + '" data-employee-card="' + this.esc(employee.id) + '">',
+            '<div class="org-employee-head">',
+            '<span class="org-avatar" aria-hidden="true">' + this.esc(initial) + '</span>',
+            '<div class="org-employee-title">',
+            '<div><h4>' + this.esc(label) + '</h4><span class="status-pill ' + this.organizationTone(status, "role") + '">' + this.esc(this.organizationStatusLabel(status)) + '</span></div>',
+            '<p>' + this.esc((employee.department_name || this.organizationDepartmentName(employee.department_code)) + " · " + (employee.level_name || this.organizationLevelLabel(employee.level)) + " · 汇报给 " + (employee.reports_to_name || "经营管理委员会")) + '</p>',
+            '</div>',
+            '</div>',
+            '<p class="org-employee-purpose">' + this.esc(employee.purpose || "按岗位职责和知识库范围完成工作。") + '</p>',
+            '<div class="org-employee-stats">',
+            '<div><strong>' + runs + '</strong><span>近 30 天办理</span></div>',
+            '<div><strong>' + activeTasks + '</strong><span>在办事项</span></div>',
+            '<div><strong>' + docs + '</strong><span>份部门资料</span></div>',
+            '</div>',
+            '<div class="org-employee-activity"><span>' + this.esc(activityText) + '</span><span>' + this.esc(taskText) + '</span></div>',
+            '<div class="org-employee-latest">' + (latest
+                ? '<span>最近履职</span><strong>' + this.esc(latest.summary || "已记录办理结果") + '</strong><small>' + this.esc(this.organizationFormatTime(latest.at)) + '</small>'
+                : '<span>最近履职</span><strong>暂无个人办理记录</strong>') + '</div>',
+            '<div class="org-employee-foot">',
+            '<span class="org-employee-kb">' + this.esc(employee.kb_name || "未绑定知识库") + '</span>',
+            '<div class="org-employee-actions">',
+            '<button class="btn btn-ghost btn-sm" type="button" data-org-employee="' + this.esc(employee.id) + '">查看档案</button>',
+            '<button class="btn btn-primary btn-sm" type="button" data-org-employee-chat="' + this.esc(employee.id) + '"' + (active ? '' : ' disabled') + '>' + (active ? '找 TA 聊聊' : '当前不可接单') + '</button>',
+            '</div>',
+            '</div>',
+            '</article>',
+        ].join("");
+    }
+
+    focusOrganizationComposer() {
+        const input = this.el["chat-input"];
+        if (!input) return;
+        input.placeholder = "例如：请在周五前评估新的客服 FAQ 方案，重点检查准确率、资料缺口和需要我审批的风险";
+        input.scrollIntoView({ behavior: "smooth", block: "center" });
+        input.focus();
+    }
+
+    async chatWithOrganizationEmployee(employeeId) {
+        const employee = (this.orgOverview?.employees || []).find((item) => item.id === employeeId);
+        if (!employee) return;
+        if (employee.status !== "active") {
+            this.showAlert("这位数字员工当前不在岗，请先恢复接单", "error");
+            return;
+        }
+        if (!this.agents.length) await this.loadAgents();
+        let agent = this.agents.find((item) => item.id === employeeId);
+        if (!agent) {
+            try {
+                agent = await this.api("/agents/" + encodeURIComponent(employeeId));
+            } catch (error) {
+                this.showAlert("读取员工信息失败：" + error.message, "error");
+                return;
+            }
+        }
+        if (!agent) return;
+        await this.activateAgent(agent);
+        this.closeAllModals();
+        this.showAlert('已切换到“' + this.organizationEmployeeName(employee) + '”，可以直接交代事情', "success");
+    }
+
+    openOrganizationEmployee(employeeId) {
+        const employee = (this.orgOverview?.employees || []).find((item) => item.id === employeeId);
+        if (!employee) return;
+        const status = String(employee.status || "active");
+        const activity = employee.activity || {};
+        const label = this.organizationEmployeeName(employee);
+        const section = (title, value, fallback) => {
+            const body = Array.isArray(value)
+                ? this.organizationListMarkup(value, fallback)
+                : '<p>' + this.esc(value || fallback) + '</p>';
+            return '<section class="org-role-detail-section"><h4>' + this.esc(title) + '</h4>' + body + '</section>';
+        };
+        const fields = [
+            ["所属部门", employee.department_name || this.organizationDepartmentName(employee.department_code)],
+            ["岗位层级", employee.level_name || this.organizationLevelLabel(employee.level)],
+            ["直属上级", employee.reports_to_name || "经营管理委员会"],
+            ["绑定知识库", employee.kb_name || "未绑定"],
+            ["近 30 天办理", Number(activity.runs_30d || 0) + " 次 · 成功 " + Number(activity.succeeded_30d || 0) + " 次"],
+            ["当前在办", Number(activity.active_company_tasks || 0) + " 项 · 累计完成节点 " + Number(activity.completed_company_tasks || 0) + " 个"],
+        ].map((item) => '<div class="org-role-detail-field"><span>' + this.esc(item[0]) + '</span><strong>' + this.esc(String(item[1])) + '</strong></div>').join("");
+        const recent = Array.isArray(activity.recent_activity) ? activity.recent_activity : [];
+        const recentMarkup = recent.length
+            ? '<ul class="org-recent-list">' + recent.slice(0, 6).map((item) => [
+                '<li>',
+                '<div class="org-recent-head">',
+                '<span class="status-pill ' + this.organizationTone(item.status, "run") + '">' + this.esc(this.organizationStatusLabel(item.status)) + '</span>',
+                '<time>' + this.esc(this.organizationFormatTime(item.at)) + '</time>',
+                '</div>',
+                '<p>' + this.esc(item.summary || "已记录办理结果") + '</p>',
+                '</li>',
+            ].join("")).join("") + '</ul>'
+            : '<p class="org-muted">近 30 天暂无个人办理记录；组织协作产生的履职统计会显示在上方。</p>';
+        this.el["modal-title"].textContent = label + " · 数字员工档案";
+        this.el["modal-body"].innerHTML = [
+            '<div class="org-role-detail">',
+            '<div class="org-role-detail-hero org-employee-profile-hero">',
+            '<span class="org-avatar" aria-hidden="true">' + this.esc(Array.from(label)[0] || "员") + '</span>',
+            '<div><span class="status-pill ' + this.organizationTone(status, "role") + '">' + this.esc(this.organizationStatusLabel(status)) + '</span>',
+            '<h3>' + this.esc(label) + '</h3><p>' + this.esc(employee.purpose || "按岗位职责和知识库范围完成工作。") + '</p></div>',
+            '</div>',
+            '<div class="org-role-detail-grid">' + fields + '</div>',
+            '<section class="org-role-detail-section"><h4>最近办理记录</h4>' + recentMarkup + '</section>',
+            section("主要职责", employee.tasks || employee.responsibilities, "未配置职责"),
+            section("办理时需要这些资料", employee.inputs, "按任务补充输入资料"),
+            section("需要交付的结果", employee.outputs || employee.required_outputs, "按任务约定交付物"),
+            section("审批边界", employee.approval, "涉及关键动作时提交人工审批"),
+            section("禁止事项", employee.must_not, "不得越权、编造或绕过审批"),
+            section("不适用范围", employee.exclude, "无额外排除项"),
+            '<div class="org-profile-actions">',
+            '<button class="btn btn-primary btn-sm" type="button" data-org-modal-chat="' + this.esc(employee.id) + '"' + (status === "active" ? '' : ' disabled') + '>找 ' + this.esc(label) + ' 聊聊</button>',
+            '<button class="btn btn-secondary btn-sm" type="button" data-org-modal-edit="' + this.esc(employee.id) + '">调整岗位设置</button>',
+            '</div>',
+            '</div>',
+        ].join("");
+        this.openModalElement(this.el["modal"]);
+        this.el["modal-body"].querySelector("[data-org-modal-chat]")?.addEventListener("click", () => {
+            this.closeAllModals();
+            this.chatWithOrganizationEmployee(employee.id);
+        });
+        this.el["modal-body"].querySelector("[data-org-modal-edit]")?.addEventListener("click", async () => {
+            this.closeAllModals();
+            this.agentEditorFromOrganization = true;
+            await this.openAgents();
+            const agent = this.agents.find((item) => item.id === employee.id);
+            if (agent) await this.startAgentEditor(agent);
+        });
+    }
+
+    renderOrganizationApprovalsTab() {
+        const queue = Array.isArray(this.orgOverview?.approval_queue) ? this.orgOverview.approval_queue : [];
+        const actionable = queue.filter((item) => item.can_review).length;
+        const waitingOthers = Math.max(0, queue.length - actionable);
+        const summaryText = actionable
+            ? '待你确认 ' + actionable + ' 项' + (waitingOthers ? ' · 另 ' + waitingOthers + ' 项等待他人' : '')
+            : (queue.length ? '共 ' + queue.length + ' 项待审批 · 当前等待他人处理' : '当前没有待审批事项');
+        const head = '<div class="org-section-head"><div><h3>待我审批</h3><p>组织任务和独立决策事项统一汇总；先看超期与高风险，再核对依据作决定。</p></div><span>' + this.esc(summaryText) + '</span></div>';
+        if (!queue.length) {
+            if (this.orgApprovalCaseId && this.orgApprovalCase) {
+                return head + this.renderOrganizationApprovalDetail() + '<div class="org-empty-state"><strong>当前没有待审批事项</strong><p>有新的事项需要你确认时，会出现在这里，并在任务列表中标记为“待我审批”。</p><button class="btn btn-secondary btn-sm" type="button" data-org-tab="runs">查看全部任务</button></div>';
+            }
+            return head + '<div class="org-empty-state"><strong>当前没有待审批事项</strong><p>有新的事项需要你确认时，会出现在这里，并在任务列表中标记为“待我审批”。</p><button class="btn btn-secondary btn-sm" type="button" data-org-tab="runs">查看全部任务</button></div>';
+        }
+        const cards = queue.map((item) => {
+            const canReview = Boolean(item.can_review);
+            const sourceLabel = item.source_kind === "company_run" ? "组织任务" : "决策事项";
+            const selected = this.orgApprovalCaseId === item.case_id ? ' is-selected' : '';
+            const due = item.sla_overdue
+                ? '<span class="org-due-chip is-overdue">已超期</span>'
+                : item.sla_due_at
+                    ? '<span class="org-due-chip">截止 ' + this.esc(this.organizationFormatTime(item.sla_due_at)) + '</span>'
+                    : '<span class="org-due-chip is-muted">未设时限</span>';
+            const stepText = '第 ' + (Number(item.current_approval_step || 0) + 1) + ' / ' + Number(item.total_approval_steps || 1) + ' 步 · ' + (item.current_step_label || '人工复核');
+            const actionAttr = item.run_id
+                ? ' data-org-approval-run="' + this.esc(item.run_id) + '"'
+                : ' data-org-approval-case="' + this.esc(item.case_id) + '"';
+            const actionLabel = canReview ? '去审批' : (item.run_id ? '查看任务' : '查看详情');
+            return [
+                '<article class="org-approval-card risk-' + this.esc(String(item.risk_level || "medium")) + selected + '">',
+                '<div class="org-approval-main">',
+                '<div class="org-pill-row">',
+                '<span class="org-origin-chip' + (item.source_kind === "company_run" ? ' is-run' : '') + '">' + this.esc(sourceLabel) + '</span>',
+                '<span class="org-origin-chip' + (canReview ? ' is-mine' : '') + '">' + (canReview ? '待你处理' : '等待他人') + '</span>',
+                '<span class="risk-chip ' + this.esc(String(item.risk_level || "medium")) + '">' + this.esc(this.organizationRiskLabel(item.risk_level)) + '</span>',
+                due,
+                '</div>',
+                '<h4>' + this.esc(item.title || "未命名任务") + '</h4>',
+                '<p>' + this.esc(stepText) + '</p>',
+                '<p>提交于 ' + this.esc(this.organizationFormatTime(item.created_at)) + ' · 最近更新 ' + this.esc(this.organizationFormatTime(item.updated_at)) + '</p>',
+                '</div>',
+                '<button class="btn ' + (canReview ? 'btn-primary' : 'btn-secondary') + ' btn-sm" type="button"' + actionAttr + '>' + actionLabel + '</button>',
+                '</article>',
+            ].join("");
+        }).join("");
+        const detail = this.orgApprovalCaseId ? this.renderOrganizationApprovalDetail() : "";
+        return head + detail + '<div class="org-approval-list">' + cards + '</div>';
+    }
+
+    renderOrganizationApprovalDetail() {
+        if (!this.orgApprovalCaseId) return "";
+        const queueItem = (this.orgOverview?.approval_queue || [])
+            .find((item) => item.case_id === this.orgApprovalCaseId);
+        const header = [
+            '<div class="org-approval-detail-head">',
+            '<div><p class="org-eyebrow">' + this.esc(queueItem?.source_kind === "company_run" ? "组织任务审批" : "独立决策事项") + '</p><h3>' + this.esc(this.orgApprovalCase?.title || queueItem?.title || "审批事项详情") + '</h3></div>',
+            '<button class="btn btn-ghost btn-sm" type="button" data-org-approval-close>关闭详情</button>',
+            '</div>',
+        ].join("");
+        if (this.orgApprovalCaseLoading) {
+            return '<section class="org-approval-detail" id="org-approval-detail">' + header + '<div class="org-empty-state"><strong>正在读取审批材料</strong><p>正在加载完整问题、证据、审批链和审批意见。</p></div></section>';
+        }
+        if (this.orgApprovalCaseError) {
+            return '<section class="org-approval-detail" id="org-approval-detail">' + header + '<div class="org-empty-state"><strong>审批材料读取失败</strong><p>' + this.esc(this.orgApprovalCaseError) + '</p><button class="btn btn-secondary btn-sm" type="button" data-org-approval-case="' + this.esc(this.orgApprovalCaseId) + '">重试读取</button></div></section>';
+        }
+        const item = this.orgApprovalCase;
+        if (!item || item.id !== this.orgApprovalCaseId) {
+            return '<section class="org-approval-detail" id="org-approval-detail">' + header + '<div class="org-empty-state"><strong>正在读取审批材料</strong></div></section>';
+        }
+        const canReview = Boolean(queueItem ? queueItem.can_review : this.orgApprovalCaseCanReview)
+            && ["pending_review", "changes_requested"].includes(String(item.status || ""));
+        const chain = Array.isArray(item.approval_chain) ? item.approval_chain : [];
+        const totalSteps = Math.max(chain.length, Array.isArray(item.approvals) ? item.approvals.length : 0, 1);
+        const currentStep = Number(item.current_approval_step || 0);
+        const stepMeta = chain.find((step) => Number(step?.step) === currentStep) || chain[currentStep] || {};
+        const stepLabel = stepMeta?.label || queueItem?.current_step_label || "人工复核";
+        const evidenceCount = Array.isArray(item.evidence) ? item.evidence.length : 0;
+        const dueText = item.sla_overdue
+            ? '已超期'
+            : item.sla_due_at ? '截止 ' + this.organizationFormatTime(item.sla_due_at) : '未设时限';
+        const reviewForm = this.renderOrganizationCaseDecisionForm(item, canReview, stepLabel, totalSteps);
+        return [
+            '<section class="org-approval-detail" id="org-approval-detail">',
+            header,
+            '<div class="org-pill-row">',
+            '<span class="status-pill ' + this.organizationTone(item.status, "case") + '">' + this.esc(this.organizationStatusLabel(item.status)) + '</span>',
+            '<span class="risk-chip ' + this.esc(String(item.risk_level || "medium")) + '">' + this.esc(this.organizationRiskLabel(item.risk_level)) + '</span>',
+            '<span class="org-origin-chip' + (canReview ? ' is-mine' : '') + '">' + (canReview ? '待你处理' : '等待他人') + '</span>',
+            '<span class="status-pill">第 ' + (currentStep + 1) + ' / ' + totalSteps + ' 步 · ' + this.esc(stepLabel) + '</span>',
+            '<span class="status-pill ' + (item.sla_overdue ? 'warn' : '') + '">' + this.esc(dueText) + '</span>',
+            '</div>',
+            item.question ? '<div class="org-approval-question"><span>需要决定的问题</span><p>' + this.esc(item.question) + '</p></div>' : '',
+            item.event_summary ? '<div class="org-approval-section"><h4>业务背景</h4><div class="org-output-text">' + this.esc(item.event_summary) + '</div></div>' : '',
+            item.impact ? '<div class="org-approval-section"><h4>影响范围</h4><div class="org-output-text">' + this.esc(item.impact) + '</div></div>' : '',
+            '<div class="org-approval-section"><h4>关键依据（' + evidenceCount + ' 条）</h4>' + this.organizationEvidenceMarkup(item.evidence || []) + '</div>',
+            item.recommendation ? '<div class="org-approval-section"><h4>建议方案</h4>' + this.organizationReadableText(item.recommendation, {
+                previewLength: 220,
+                previewLabel: "建议摘要",
+                expandLabel: "查看完整建议方案",
+            }) + '</div>' : '',
+            item.decision_basis ? '<div class="org-approval-section"><h4>判断依据</h4><div class="org-output-text">' + this.esc(item.decision_basis) + '</div></div>' : '',
+            reviewForm,
+            '<div class="org-case-actions"><button class="btn btn-ghost btn-sm" type="button" data-org-open-decisions>在决策工作台查看</button></div>',
+            '</section>',
+        ].join("");
+    }
+
+    renderOrganizationCaseDecisionForm(item, canReview, stepLabel, totalSteps) {
+        if (!canReview) {
+            return '<div class="org-notice"><span>当前步骤由其他审批人处理。你可以先核对材料，待审批流转到你的权限后再作决定。</span></div>';
+        }
+        return [
+            '<div class="org-review-box">',
+            '<div class="org-review-progress"><div><strong>' + this.esc(stepLabel) + '</strong><span>第 ' + (Number(item.current_approval_step || 0) + 1) + ' / ' + totalSteps + ' 步</span></div><span>可先点选常用意见自动填入，再点击“批准”“要求补充”或“不批准”提交；要求补充或拒绝时必须写明原因。</span></div>',
+            '<div class="org-review-presets" aria-label="常用审批意见（点击填入）">',
+            '<button type="button" class="org-review-preset" data-org-review-preset="approve" data-org-review-text="同意按当前方案办理，涉及付款、合同、发布和外部写入时仍按约定逐项确认。">填入：同意办理</button>',
+            '<button type="button" class="org-review-preset" data-org-review-preset="request_changes" data-org-review-text="请补充关键证据、责任人和验收口径，调整后重新提交。">填入：补充依据</button>',
+            '<button type="button" class="org-review-preset" data-org-review-preset="reject" data-org-review-text="当前方案与我的约束或风险要求不一致，请暂缓执行。">填入：暂不执行</button>',
+            '</div>',
+            '<textarea class="org-review-note" data-org-review-note rows="3" maxlength="1000" placeholder="填写审批意见（要求补充或不批准时必填）">' + this.esc(this.orgReviewNote || "") + '</textarea>',
+            '</div>',
+            '<div class="org-case-actions">',
+            '<button class="btn btn-primary btn-sm" type="button" data-org-case-action="approve" data-org-case-id="' + this.esc(item.id) + '">批准' + (totalSteps > 1 ? '本步' : '') + '</button>',
+            '<button class="btn btn-secondary btn-sm" type="button" data-org-case-action="request_changes" data-org-case-id="' + this.esc(item.id) + '">要求补充</button>',
+            '<button class="btn btn-ghost btn-sm" type="button" data-org-case-action="reject" data-org-case-id="' + this.esc(item.id) + '">不批准</button>',
+            '</div>',
+        ].join("");
+    }
+
+    renderOrganizationStructureTab() {
+        const data = this.orgOverview || {};
+        const levels = Array.isArray(data.levels) ? data.levels : [];
+        const departments = Array.isArray(data.departments) ? data.departments : [];
+        const decision = data.decision_body || {};
+        const unmodeled = Array.isArray(data.unmodeled_employees) ? data.unmodeled_employees : [];
+        const levelCards = levels.map((level) => (
+            '<article class="org-level-card" data-level="' + this.esc(level.code) + '">' +
+            '<div class="org-level-head"><strong>' + this.esc(level.name || level.code) + '</strong><span>' + Number(level.role_count || 0) + ' 个岗位</span></div>' +
+            '<p>' + this.esc(level.authority || "按岗位授权和审批边界执行。") + '</p>' +
+            '<div class="org-level-meta">' +
+            '<span class="org-mini-chip">' + Number(level.role_count || 0) + ' 岗位</span>' +
+            '<span class="org-mini-chip">' + Number(level.active_roles || 0) + ' 在岗</span>' +
+            '</div>' +
+            '</article>'
+        )).join("");
+        const decisionStatus = decision.status || (decision.staffed ? "active" : "missing");
+        const decisionEmployee = decision.employee?.name
+            || decision.employees?.[0]?.name
+            || "未绑定数字员工";
+        const committee = [
+            '<section class="org-committee">',
+            '<div>',
+            '<div class="org-committee-head">',
+            '<div><h3>' + this.esc(decision.name || "经营管理委员会") + '</h3><p>' + this.esc(decision.purpose || "受理甲方任务，确认真实意图、风险、责任部门和人工审批边界。") + '</p></div>',
+            '<span class="status-pill ' + this.organizationTone(decisionStatus, "role") + '">' + this.esc(this.organizationStatusLabel(decisionStatus)) + '</span>',
+            '</div>',
+            '<div class="org-committee-columns">',
+            '<div><h4 class="org-list-title">核心职责</h4>' + this.organizationListMarkup(decision.responsibilities || decision.tasks, "未配置职责") + '</div>',
+            '<div><h4 class="org-list-title">必备输出</h4>' + this.organizationListMarkup(decision.required_outputs || decision.outputs, "未配置输出") + '</div>',
+            '</div>',
+            '</div>',
+            '<aside class="org-committee-side">',
+            '<div><h4 class="org-list-title">决策机构员工</h4><strong>' + this.esc(decisionEmployee) + '</strong></div>',
+            '<div><h4 class="org-list-title">权限边界</h4><p class="org-muted">' + this.esc(decision.authority || "在岗位范围内作出受理、定责和上报决定。") + '</p></div>',
+            this.renderOrganizationRoleButton(decision),
+            '</aside>',
+            '</section>',
+        ].join("");
+        const deptCards = departments.map((department) => {
+            const kb = department.knowledge_base;
+            const kbText = kb
+                ? kb.name + ' · ' + Number(kb.doc_count || 0) + ' 文档 / ' + Number(kb.chunk_count || 0) + ' 分块'
+                : "未绑定部门知识库";
+            const groups = [
+                ["高层领导", department.executive || []],
+                ["中层领导", department.middle || []],
+                ["基层岗位", department.worker || []],
+            ];
+            const tree = groups.map((group) => (
+                '<div class="org-tree-row">' +
+                '<div class="org-tree-label">' + this.esc(group[0]) + ' · ' + group[1].length + '</div>' +
+                '<div class="org-role-grid">' + group[1].map((role) => this.renderOrganizationRoleButton(role)).join("") + '</div>' +
+                '</div>'
+            )).join("");
+            return [
+                '<article class="org-dept-card ' + (department.ready ? '' : 'is-incomplete') + '">',
+                '<div class="org-dept-head">',
+                '<div><h4>' + this.esc(department.name || department.code) + '</h4><p>' + this.esc(department.mission || "") + '</p></div>',
+                '<div class="org-dept-badges">',
+                '<span class="status-pill ' + (department.ready ? 'ok' : 'warn') + '">' + (department.ready ? '可运行' : '未齐备') + '</span>',
+                '<span class="org-kb-badge">' + this.esc(kbText) + '</span>',
+                '</div>',
+                '</div>',
+                '<div class="org-dept-tree">' + tree + '</div>',
+                '</article>',
+            ].join("");
+        }).join("");
+        const unmodeledPanel = unmodeled.length
+            ? '<details class="org-unmodeled"><summary>查看 ' + unmodeled.length + ' 个未归档员工</summary><ul>' +
+                unmodeled.map((item) => '<li>' + this.esc(item.name || item.id) + ' · ' + this.esc(item.role_code || "无岗位编码") + ' · ' + this.esc(item.reason || "未归档") + '</li>').join("") +
+                '</ul></details>'
+            : "";
+        return [
+            '<section class="org-section">',
+            '<div class="org-section-head"><div><h3>四层治理结构</h3><p>决策层定责、高层设计、中层派发与验收、基层执行并引用证据。</p></div><span>' + levels.length + ' 个层级</span></div>',
+            '<div class="org-level-grid">' + levelCards + '</div>',
+            '</section>',
+            '<section class="org-section" style="margin-top:16px">',
+            '<div class="org-section-head"><div><h3>经营管理委员会</h3><p>每个甲方任务首先进入决策层，形成清晰的责任链与人工审批边界。</p></div><span>决策层根节点</span></div>',
+            committee,
+            '</section>',
+            '<section class="org-section" style="margin-top:16px">',
+            '<div class="org-section-head"><div><h3>部门与岗位编制</h3><p>7 个职能部门，每个岗位都绑定员工、知识库、权限范围与汇报关系。</p></div><span>' + departments.length + ' 个部门</span></div>',
+            '<div class="org-dept-grid">' + deptCards + '</div>',
+            '</section>',
+            unmodeledPanel,
+        ].join("");
+    }
+
+    renderOrganizationRoleButton(role) {
+        if (!role || !role.role_code) return "";
+        const status = role.status || (role.staffed ? "active" : "missing");
+        const employees = Array.isArray(role.employees) ? role.employees : (role.employee ? [role.employee] : []);
+        const employeeName = employees.length
+            ? (employees.length > 1 ? employees[0].name + " 等 " + employees.length + " 人" : employees[0].name)
+            : "未绑定员工";
+        return [
+            '<button class="org-role-chip is-' + this.esc(status) + '" type="button" data-org-role="' + this.esc(role.role_code) + '" title="查看岗位职责、权限与绑定员工">',
+            '<strong>' + this.esc(role.name || role.role_code) + '</strong>',
+            '<small>' + this.esc(employeeName) + '</small>',
+            '<span class="org-role-state">' + this.esc(this.organizationStatusLabel(status)) + '</span>',
+            '</button>',
+        ].join("");
+    }
+
+    openOrganizationRole(roleCode) {
+        const data = this.orgOverview || {};
+        const roles = Array.isArray(data.roles) ? data.roles : [];
+        const role = roles.find((item) => item.role_code === roleCode)
+            || (data.decision_body?.role_code === roleCode ? data.decision_body : null);
+        if (!role) return;
+        const employees = Array.isArray(role.employees)
+            ? role.employees
+            : (role.employee ? [role.employee] : []);
+        const employeeText = employees.length
+            ? employees.map((item) => item.name + (item.kb_name ? " · " + item.kb_name : "")).join("；")
+            : "待部署";
+        const status = role.status || (role.staffed ? "active" : "missing");
+        const scalarFields = [
+            ["岗位编码", role.role_code || "—"],
+            ["所属部门", role.department_name || role.department_code || "公司"],
+            ["治理层级", role.level_name || this.organizationLevelLabel(role.level)],
+            ["汇报对象", role.reports_to_name || role.reports_to || "—"],
+            ["绑定员工", employeeText],
+            ["岗位状态", this.organizationStatusLabel(status)],
+        ];
+        const fieldMarkup = scalarFields.map((field) => (
+            '<div class="org-role-detail-field"><span>' + this.esc(field[0]) + '</span><strong>' + this.esc(field[1]) + '</strong></div>'
+        )).join("");
+        const sections = [
+            ["岗位使命", role.purpose || role.authority, "未配置岗位使命"],
+            ["主要职责", role.responsibilities || role.tasks, "未配置职责"],
+            ["输入资料", role.inputs, "未配置输入"],
+            ["必须输出", role.required_outputs || role.outputs, "未配置输出"],
+            ["审批边界", role.approval, "无额外审批要求"],
+            ["授权范围", role.authority, "按层级通用授权执行"],
+            ["禁止事项", role.must_not, "未配置禁止事项"],
+            ["不适用范围", role.exclude, "无额外排除项"],
+        ].map((section) => {
+            const value = section[1];
+            const isList = Array.isArray(value);
+            const body = isList
+                ? this.organizationListMarkup(value, section[2])
+                : '<p>' + this.esc(value || section[2]) + '</p>';
+            return '<section class="org-role-detail-section"><h4>' + this.esc(section[0]) + '</h4>' + body + '</section>';
+        }).join("");
+        this.el["modal-title"].textContent = (role.name || role.role_code) + " · 岗位说明";
+        this.el["modal-body"].innerHTML = [
+            '<div class="org-role-detail">',
+            '<div class="org-role-detail-hero">',
+            '<span class="status-pill ' + this.organizationTone(status, "role") + '">' + this.esc(this.organizationStatusLabel(status)) + '</span>',
+            '<h3>' + this.esc(role.name || role.role_code) + '</h3>',
+            '<p>' + this.esc(role.purpose || role.authority || "此岗位按公司运行模型承担对应层级责任。") + '</p>',
+            '</div>',
+            '<div class="org-role-detail-grid">' + fieldMarkup + '</div>',
+            sections,
+            '</div>',
+        ].join("");
+        this.el["modal-body"].style.fontFamily = "";
+        this.openModalElement(this.el["modal"]);
+    }
+
+    renderOrganizationRunsTab() {
+        const runs = this.orgOverview?.recent_runs || [];
+        const filters = [
+            ["all", "全部状态"],
+            ["active", "正在办理"],
+            ["review", "待我审批"],
+            ["succeeded", "已完成"],
+            ["cancelled", "已取消"],
+        ].map((item) => '<option value="' + item[0] + '"' + (this.orgRunFilter === item[0] ? ' selected' : '') + '>' + item[1] + '</option>').join("");
+        return [
+            '<div class="org-runs-layout' + (this.orgDetailPaneOpen ? ' is-detail-open' : '') + '">',
+            '<aside class="org-run-panel">',
+            '<div class="org-run-panel-head"><strong>任务列表</strong><span id="org-run-count">显示 ' + this.filteredOrganizationRuns().length + ' / ' + runs.length + '</span></div>',
+            '<div class="org-run-filter-bar">',
+            '<input type="search" data-org-run-search value="' + this.esc(this.orgRunQuery) + '" placeholder="搜索任务名称或要求" aria-label="搜索任务">',
+            '<select data-org-run-filter aria-label="按任务状态筛选">' + filters + '</select>',
+            '</div>',
+            '<div id="org-run-list" class="org-run-list">' + this.renderOrganizationRunList() + '</div>',
+            '</aside>',
+            '<section class="org-run-stage" id="org-run-detail">' + this.renderOrganizationRunDetail() + '</section>',
+            '</div>',
+        ].join("");
+    }
+
+    filteredOrganizationRuns() {
+        const runs = Array.isArray(this.orgOverview?.recent_runs) ? this.orgOverview.recent_runs : [];
+        const query = String(this.orgRunQuery || "").trim().toLowerCase();
+        return runs.filter((run) => {
+            const status = this.organizationRunDisplayStatus(run);
+            const filter = this.orgRunFilter || "all";
+            if (filter === "active" && !["pending", "running", "paused"].includes(status)) return false;
+            if (filter === "review" && !["pending_review", "changes_requested"].includes(status)) return false;
+            if (filter === "succeeded" && !["succeeded", "approved"].includes(status)) return false;
+            if (filter === "cancelled" && status !== "cancelled") return false;
+            if (!query) return true;
+            return [run.title, run.question, run.case_status, run.risk_level]
+                .join(" ").toLowerCase().includes(query);
+        });
+    }
+
+    renderOrganizationRunList() {
+        const allRuns = this.orgOverview?.recent_runs || [];
+        const runs = this.filteredOrganizationRuns();
+        if (!allRuns.length) {
+            return [
+                '<div class="org-empty-state">',
+                '<strong>还没有办理记录</strong>',
+                '<p>在下方写下目标、期限和验收要求，系统会自动安排对应岗位逐层办理。</p>',
+                '</div>',
+            ].join("");
+        }
+        if (!runs.length) {
+            return '<div class="org-empty-state"><strong>没有符合条件的任务</strong><p>换一个关键词或状态再试试。</p><button class="btn btn-secondary btn-sm" type="button" data-org-clear-run-filters>清除筛选</button></div>';
+        }
+        return runs.map((run) => {
+            const progress = Math.max(0, Math.min(100, Math.round(Number(run.progress || 0) * 100)));
+            const active = run.id === this.orgSelectedRunId ? ' is-active' : '';
+            const displayStatus = this.organizationRunDisplayStatus(run);
+            return [
+                '<button class="org-run-item' + active + '" type="button" data-org-run="' + this.esc(run.id) + '">',
+                '<span class="org-run-item-top">',
+                '<strong>' + this.esc(run.title || "未命名任务") + '</strong>',
+                '<span class="status-pill ' + this.organizationRunTone(run) + '">' + this.esc(this.organizationStatusLabel(displayStatus)) + '</span>',
+                '</span>',
+                '<span class="org-run-item-meta">',
+                '<span>' + this.esc(this.organizationFormatTime(run.created_at)) + '</span>',
+                '<span>' + Number(run.succeeded_tasks || 0) + '/' + Number(run.task_count || 0) + ' 节点完成</span>',
+                ["pending_review", "changes_requested"].includes(displayStatus) ? '<span>等待你确认</span>' : '<span>' + progress + '%</span>',
+                '</span>',
+                '<span class="org-progress-track"><span style="width:' + progress + '%"></span></span>',
+                '</button>',
+            ].join("");
+        }).join("");
+    }
+
+    renderOrganizationRunDetail() {
+        const suggestions = [
+            "请在本周五前审阅这份采购合同，重点核对付款、验收、违约责任和保密条款，并列出需要我确认的风险。",
+            "请整理本月客户投诉与重复咨询，找出前三个高频问题，给出客服 FAQ 更新清单和验收标准。",
+            "请核对本月部门费用与采购预算的异常项，说明金额、原因、责任人，并列出需要人工审批的付款事项。",
+            "请根据本周项目进展生成管理层周报，写明已完成事项、延期风险、下一步负责人和需要我协调的问题。",
+        ];
+        if (!this.orgSelectedRunId) {
+            return [
+                '<div class="org-empty-state">',
+                '<strong>选择一项任务查看办理进度</strong>',
+                '<p>也可以先把示例要求填入输入框，再按实际情况补充期限、预算或验收标准。</p>',
+                '<div class="org-suggestion-list">',
+                suggestions.map((text) => '<button class="org-suggestion" type="button" data-org-suggestion="' + this.esc(text) + '">' + this.esc(text) + '</button>').join(""),
+                '</div>',
+                '</div>',
+            ].join("");
+        }
+        if (this.orgRunError) {
+            return [
+                '<div class="org-empty-state">',
+                '<strong>任务详情读取失败</strong>',
+                '<p>' + this.esc(this.orgRunError) + '</p>',
+                '<button class="btn btn-secondary btn-sm" type="button" data-org-run="' + this.esc(this.orgSelectedRunId) + '">重试读取</button>',
+                '</div>',
+            ].join("");
+        }
+        const run = this.orgRun;
+        if (!run || run.id !== this.orgSelectedRunId) {
+            return '<div class="org-empty-state"><strong>正在读取任务详情</strong><p>正在加载节点、依赖、产出和审批状态。</p></div>';
+        }
+        const status = run.status || "pending";
+        const terminal = ["succeeded", "failed", "cancelled"].includes(status);
+        const displayStatus = this.organizationRunDisplayStatus(run);
+        const progress = Math.max(0, Math.min(100, Math.round(Number(run.progress || 0) * 100)));
+        const tasks = Array.isArray(run.tasks) ? run.tasks : [];
+        const hierarchy = Array.isArray(run.hierarchy) ? run.hierarchy : [];
+        const succeededTasks = tasks.filter((task) => task.status === "succeeded").length;
+        const requiresApproval = run.input?.requires_approval !== false;
+        const riskLevel = String(run.risk_level || "medium").toLowerCase();
+        const departmentNames = hierarchy.map((item) => item.name || item.department_name || item.code || item.department_code).filter(Boolean);
+        const casePanel = this.renderOrganizationCasePanel();
+        const caseFirst = displayStatus === "pending_review";
+        const controls = [];
+        if (status === "paused") {
+            controls.push('<button class="btn btn-primary btn-sm" type="button" data-org-action="resume" data-org-run-id="' + this.esc(run.id) + '">继续执行</button>');
+        } else if (status === "failed") {
+            controls.push('<button class="btn btn-primary btn-sm" type="button" data-org-action="retry" data-org-run-id="' + this.esc(run.id) + '">重试失败节点</button>');
+        } else if (!terminal) {
+            controls.push('<button class="btn btn-secondary btn-sm" type="button" data-org-action="pause" data-org-run-id="' + this.esc(run.id) + '">暂停</button>');
+        }
+        if (!terminal) {
+            controls.push('<button class="btn btn-ghost btn-sm" type="button" data-org-action="cancel" data-org-run-id="' + this.esc(run.id) + '">取消任务</button>');
+        }
+        const groups = [
+            { code: "decision", name: "决策层" },
+            { code: "executive", name: "高层领导" },
+            { code: "middle", name: "中层领导" },
+            { code: "worker", name: "基层岗位" },
+        ];
+        const dag = groups.map((group, index) => {
+            const groupTasks = tasks.filter((task) => this.organizationTaskLevel(task) === group.code);
+            const groupSucceeded = groupTasks.filter((task) => task.status === "succeeded").length;
+            const groupNeedsAttention = groupTasks.some((task) => ["failed", "paused", "blocked", "running", "ready", "pending"].includes(task.status));
+            const open = groupTasks.length > 0 && (index === 0 || groupNeedsAttention);
+            const cards = groupTasks.length
+                ? groupTasks.map((task) => this.renderOrganizationTaskCard(task)).join("")
+                : '<p class="org-muted">本层暂无节点</p>';
+            return [
+                '<details class="org-dag-level"' + (open ? ' open' : '') + '>',
+                '<summary class="org-dag-level-head"><strong>' + this.esc(group.name) + '</strong><span>' + groupSucceeded + '/' + groupTasks.length + ' 已完成 · 展开核对</span></summary>',
+                '<div class="org-task-list">' + cards + '</div>',
+                '</details>',
+            ].join("");
+        }).join("");
+        let nextAction = "";
+        if (displayStatus === "pending_review") {
+            nextAction = '<div class="org-next-action is-warn"><strong>需要你确认</strong><span>岗位已经完成交付，请在下方审阅依据并批准、要求补充或拒绝。</span></div>';
+        } else if (["pending", "running"].includes(status)) {
+            nextAction = '<div class="org-next-action is-info"><strong>正在办理</strong><span>组织正在按责任链推进，完成后会进入验收与人工确认环节。</span></div>';
+        } else if (status === "paused") {
+            nextAction = '<div class="org-next-action is-warn"><strong>任务已暂停</strong><span>当前不会继续推进，点击“继续执行”即可恢复。</span></div>';
+        } else if (status === "failed") {
+            nextAction = '<div class="org-next-action is-bad"><strong>办理受阻</strong><span>请先查看失败节点的原因，修复后再重试。</span></div>';
+        } else if (status === "cancelled") {
+            nextAction = '<div class="org-next-action"><strong>任务已取消</strong><span>已完成的办理记录会保留，便于之后核对或重新发起。</span></div>';
+        } else if (run.case_status === "approved") {
+            nextAction = '<div class="org-next-action is-ok"><strong>已确认</strong><span>这项任务的人工审批已完成，后续动作按审批范围继续。</span></div>';
+        }
+        return [
+            '<button class="btn btn-ghost btn-sm org-mobile-back" type="button" data-org-back-runs>返回任务列表</button>',
+            '<div class="org-run-head">',
+            '<div>',
+            '<p class="org-run-kicker">创建于 ' + this.esc(this.organizationFormatTime(run.created_at)) + ' · 最近更新 ' + this.esc(this.organizationFormatTime(run.updated_at)) + '</p>',
+            '<h3>' + this.esc(run.title || "未命名任务") + '</h3>',
+            '</div>',
+            '<div class="org-run-actions">' + controls.join("") + '</div>',
+            '</div>',
+            '<div class="org-pill-row">',
+            '<span class="status-pill ' + this.organizationRunTone(run) + '">' + this.esc(this.organizationStatusLabel(displayStatus)) + '</span>',
+            '<span class="status-pill info">' + progress + '%</span>',
+            '<span class="risk-chip ' + this.esc(riskLevel) + '">' + this.esc(this.organizationRiskLabel(riskLevel)) + '</span>',
+            '<span class="status-pill ' + (requiresApproval ? 'warn' : '') + '">' + (requiresApproval ? '关键动作需我确认' : '无需人工确认') + '</span>',
+            run.stage ? '<span class="status-pill">' + this.esc(this.organizationRunStageLabel(run.stage)) + '</span>' : '',
+            run.case_id ? '<span class="status-pill info">已生成审批事项</span>' : '',
+            '</div>',
+            nextAction,
+            caseFirst ? casePanel : '',
+            '<div class="org-run-progress">',
+            '<div class="org-run-progress-meta"><span>进度 ' + progress + '%</span><span>' + succeededTasks + '/' + tasks.length + ' 节点完成</span></div>',
+            '<div class="org-progress-track"><span style="width:' + progress + '%"></span></div>',
+            '</div>',
+            '<p class="org-run-question"><strong>你的要求</strong> ' + this.esc(run.question || "未记录任务要求") + '</p>',
+            run.error_summary ? '<div class="org-notice is-bad" style="margin-top:12px"><span>' + this.esc(run.error_summary) + '</span></div>' : '',
+            '<div class="org-meta-grid">',
+            '<div class="org-meta-item"><span>责任部门</span><strong>' + this.esc(departmentNames.length ? departmentNames.join("、") : "等待决策层确认") + '</strong></div>',
+            '<div class="org-meta-item"><span>协同岗位节点</span><strong>' + tasks.length + ' 个</strong></div>',
+            '<div class="org-meta-item"><span>更新时间</span><strong>' + this.esc(this.organizationFormatTime(run.updated_at)) + '</strong></div>',
+            '<div class="org-meta-item"><span>任务来源</span><strong>公司协同任务</strong></div>',
+            '</div>',
+            '<div class="org-flow-head"><h4>办理过程</h4><span>默认展开需要关注的一层，其他层级可展开核对</span></div>',
+            '<div class="org-dag-grid">' + dag + '</div>',
+            this.renderOrganizationOutput(run, {
+                hideRecommendation: caseFirst && Boolean(this.orgCase?.recommendation),
+            }),
+            caseFirst ? '' : casePanel,
+        ].join("");
+    }
+
+    organizationTaskLevel(task) {
+        if (task.level) return String(task.level);
+        const stage = task.stage || "";
+        if (["D1", "D2", "D3"].includes(stage)) return "decision";
+        if (["E1", "E2", "E3"].includes(stage)) return "executive";
+        if (["P1", "M1"].includes(stage)) return "middle";
+        return "worker";
+    }
+
+    renderOrganizationTaskCard(task) {
+        const stage = task.stage || String(task.kind || "TASK").split(":").pop();
+        const stageName = this.organizationStageLabel(stage);
+        const status = task.status || "pending";
+        const deps = Array.isArray(task.dependencies) ? task.dependencies : [];
+        const depText = deps.length
+            ? "需要先完成 " + deps.length + " 个前置节点"
+            : "无需等待前置节点";
+        const cycle = Number(task.cycle || 0);
+        const instruction = task.task || "未记录任务说明";
+        const output = task.output_text || "";
+        const evidence = Array.isArray(task.evidence) ? task.evidence : [];
+        const error = task.error_summary || "";
+        const open = ["failed", "blocked"].includes(status) ? " open" : "";
+        const agentLabel = this.organizationEmployeeName({ name: task.agent_name || task.agent_id || "未分配岗位" });
+        const emptyOutput = ["pending", "ready"].includes(status)
+            ? "这个岗位还没有开始办理。"
+            : status === "running"
+                ? "正在办理，完成后会显示交付内容。"
+                : status === "succeeded"
+                    ? "节点已完成，但没有留下可展示的文本。"
+                    : "当前没有可展示的交付内容。";
+        return [
+            '<article class="org-task-card is-' + this.esc(status) + '">',
+            '<div class="org-task-head">',
+            '<span class="org-task-order">第 ' + (Number(task.position || 0) + 1) + ' 项</span>',
+            '<strong>' + this.esc(stageName) + '</strong>',
+            '<span class="status-pill ' + this.organizationTone(status, "run") + '">' + this.esc(this.organizationStatusLabel(status)) + '</span>',
+            '</div>',
+            '<div class="org-task-meta">' + this.esc(agentLabel) + ' · ' + this.esc(task.department_name || task.department_code || "公司") + '</div>',
+            '<div class="org-task-deps">' + this.esc(depText) + (cycle > 0 ? ' · 第 ' + cycle + ' 轮返工' : '') + '</div>',
+            '<p class="org-task-instruction">' + this.esc(instruction) + '</p>',
+            error ? '<p class="org-task-error">' + this.esc(error) + '</p>' : '',
+            '<details class="org-task-details" data-org-task-detail="' + this.esc(task.id || task.position) + '"' + open + '>',
+            '<summary>查看办理记录、交付与依据</summary>',
+            '<div class="org-task-detail-block"><span>办理要求（流程节点 ' + this.esc(stage) + '）</span><div class="org-output-text">' + this.esc(instruction) + '</div></div>',
+            '<div class="org-task-detail-block"><span>岗位交付</span><div class="org-output-text">' + this.esc(output || emptyOutput) + '</div></div>',
+            '<div class="org-task-detail-block"><span>引用与依据</span>' + this.organizationEvidenceMarkup(evidence) + '</div>',
+            '</details>',
+            '</article>',
+        ].join("");
+    }
+
+    organizationEvidenceMarkup(evidence) {
+        if (!Array.isArray(evidence) || !evidence.length) {
+            return '<p class="org-muted">本节点没有记录引用来源</p>';
+        }
+        const rows = evidence.slice(0, 12).map((item) => {
+            if (item == null) return "";
+            if (typeof item === "string") {
+                return '<li><strong>引用来源</strong><span>' + this.esc(item) + '</span></li>';
+            }
+            if (typeof item !== "object") {
+                return '<li><strong>证据</strong><span>' + this.esc(String(item)) + '</span></li>';
+            }
+            const title = item.title || item.source || item.citation || item.document_title || item.kb_name || item.source_name || "引用来源";
+            const quote = item.quote || item.snippet || item.text || item.content || item.excerpt || "";
+            const extras = [];
+            if (item.page != null) extras.push("第 " + item.page + " 页");
+            if (item.score != null) extras.push("相关度 " + item.score);
+            const detail = [quote, extras.join(" · ")].filter(Boolean).join(" · ");
+            const fallback = detail || JSON.stringify(item).slice(0, 600);
+            return '<li><strong>' + this.esc(title) + '</strong><span>' + this.esc(fallback) + '</span></li>';
+        }).filter(Boolean).join("");
+        return '<ul class="org-evidence-list">' + rows + '</ul>';
+    }
+
+    renderOrganizationOutput(run, { hideRecommendation = false } = {}) {
+        const output = run.output && typeof run.output === "object" ? run.output : {};
+        const recommendation = typeof output.recommendation === "string" ? output.recommendation : "";
+        const conflicts = Array.isArray(run.conflicts)
+            ? run.conflicts
+            : (Array.isArray(output.conflicts) ? output.conflicts : []);
+        const findings = Array.isArray(output.findings) ? output.findings : [];
+        const evidenceCount = Number(output.evidence_count || 0);
+        if (!recommendation && !conflicts.length && !findings.length) return "";
+        const summary = [
+            "汇总 " + findings.length + " 个岗位结论",
+            "引用 " + evidenceCount + " 条依据",
+            conflicts.length ? "有 " + conflicts.length + " 项风险需要你确认" : "未发现需要额外升级的冲突",
+        ].join(" · ");
+        return [
+            '<section class="org-final-output">',
+            '<h4>组织建议</h4>',
+            !hideRecommendation && recommendation
+                ? this.organizationReadableText(recommendation, {
+                    previewLength: 200,
+                    previewLabel: "组织建议摘要",
+                    expandLabel: "查看完整组织建议",
+                })
+                : (!hideRecommendation ? '<p>任务已经汇总，但尚未形成可展示的最终建议。</p>' : ''),
+            '<p>' + this.esc(summary) + '</p>',
+            conflicts.length ? '<div class="org-notice is-bad"><span>岗位意见存在分歧或风险升级，实际执行前必须由你复核。</span></div>' : '',
+            '</section>',
+        ].join("");
+    }
+
+    organizationReadableText(text, {
+        previewLength = 180,
+        previewLabel = "内容摘要",
+        expandLabel = "查看完整原文",
+    } = {}) {
+        const raw = String(text || "").trim();
+        if (!raw) return "";
+        const chars = Array.from(raw);
+        if (chars.length <= previewLength) {
+            return '<div class="org-output-text">' + this.esc(raw) + '</div>';
+        }
+        const normalized = raw.replace(/\s+/g, " ").trim();
+        const normalizedChars = Array.from(normalized);
+        const preview = normalizedChars.slice(0, previewLength).join("").trim();
+        return [
+            '<div class="org-case-brief"><span>' + this.esc(previewLabel) + '</span><p>' + this.esc(preview + "…") + '</p></div>',
+            '<details class="org-case-fulltext"><summary>' + this.esc(expandLabel) + '（共 ' + chars.length + ' 字）</summary>',
+            '<div class="org-output-text">' + this.esc(raw) + '</div>',
+            '</details>',
+        ].join("");
+    }
+
+    renderOrganizationCasePanel() {
+        const caseId = this.orgRun?.case_id;
+        if (!caseId) return "";
+        const item = this.orgCase;
+        if (!item || item.id !== caseId) {
+            return '<section class="org-case-card"><p class="org-muted">正在加载关联决策案例与审批链…</p></section>';
+        }
+        if (item._error) {
+            return '<section class="org-case-card"><p class="org-muted">关联案例加载失败：' + this.esc(item._error) + '</p></section>';
+        }
+        const status = item.status || "pending_review";
+        const canReview = ["pending_review", "changes_requested"].includes(status);
+        const evidenceCount = Array.isArray(item.evidence) ? item.evidence.length : 0;
+        const recommendation = item.recommendation || "";
+        const fallbackRecommendation = recommendation.includes("系统未返回可通过安全校验的生成式结论")
+            || recommendation.includes("生成式建议未通过引用或事实校验");
+        const chain = Array.isArray(item.approval_chain) ? item.approval_chain : [];
+        const currentStep = Number(item.current_approval_step || 0);
+        const totalSteps = Math.max(chain.length, Array.isArray(item.approvals) ? item.approvals.length : 0, 1);
+        const stepMeta = chain.find((step) => Number(step?.step) === currentStep) || chain[currentStep] || {};
+        const stepLabel = stepMeta?.label || "人工复核";
+        const actions = [];
+        if (canReview) {
+            actions.push('<button class="btn btn-primary btn-sm" type="button" data-org-case-action="approve" data-org-case-id="' + this.esc(item.id) + '">批准' + (totalSteps > 1 ? '本步' : '') + '</button>');
+            actions.push('<button class="btn btn-secondary btn-sm" type="button" data-org-case-action="request_changes" data-org-case-id="' + this.esc(item.id) + '">要求补充</button>');
+            actions.push('<button class="btn btn-ghost btn-sm" type="button" data-org-case-action="reject" data-org-case-id="' + this.esc(item.id) + '">不批准</button>');
+        }
+        actions.push('<button class="btn btn-ghost btn-sm" type="button" data-org-open-decisions>在决策工作台查看</button>');
+        const reviewForm = canReview ? [
+            '<div class="org-review-box">',
+            '<div class="org-review-progress"><div><strong>' + this.esc(stepLabel) + '</strong><span>第 ' + (currentStep + 1) + ' / ' + totalSteps + ' 步</span></div><span>可先点选常用意见自动填入，再点击“批准”“要求补充”或“不批准”提交；要求补充或拒绝时必须写明原因。</span></div>',
+            '<div class="org-review-presets" aria-label="常用审批意见（点击填入）">',
+            '<button type="button" class="org-review-preset" data-org-review-preset="approve" data-org-review-text="同意按当前交付办理，涉及付款、合同、发布和外部写入时仍按约定逐项确认。">填入：同意办理</button>',
+            '<button type="button" class="org-review-preset" data-org-review-preset="request_changes" data-org-review-text="请补充关键证据、责任人和验收口径，调整后重新提交。">填入：补充依据</button>',
+            '<button type="button" class="org-review-preset" data-org-review-preset="reject" data-org-review-text="当前方案与我的约束或风险要求不一致，请暂缓执行。">填入：暂不执行</button>',
+            '</div>',
+            '<textarea class="org-review-note" data-org-review-note rows="3" maxlength="1000" placeholder="填写审批意见（要求补充或不批准时必填）">' + this.esc(this.orgReviewNote || "") + '</textarea>',
+            '</div>',
+        ].join("") : "";
+        return [
+            '<section class="org-case-card">',
+            '<div class="org-case-head">',
+            '<div><strong>需要你确认的事项</strong><p>' + this.esc(item.title || this.orgRun.title || "") + '</p></div>',
+            '<span class="status-pill ' + this.organizationTone(status, "case") + '">' + this.esc(this.organizationStatusLabel(status)) + '</span>',
+            '</div>',
+            '<div class="org-pill-row">',
+            '<span class="status-pill">' + this.esc(this.organizationRiskLabel(item.risk_level || this.orgRun.risk_level || "medium")) + '</span>',
+            '<span class="status-pill">依据 ' + evidenceCount + ' 条</span>',
+            item.current_approval_step != null ? '<span class="status-pill">' + this.esc(stepLabel) + '</span>' : '',
+            '</div>',
+            fallbackRecommendation
+                ? '<div class="org-notice"><span>本次汇总没有获得通过校验的生成式结论，下方展示的是岗位依据摘录。请先核对依据，必要时要求补充或暂不执行。</span></div>'
+                : '',
+            recommendation
+                ? '<div class="org-case-recommendation"><h5>岗位汇总原文</h5>' + this.organizationReadableText(recommendation, {
+                    previewLength: 160,
+                    previewLabel: "审批参考摘要",
+                    expandLabel: "查看完整审批依据",
+                }) + '</div>'
+                : '',
+            reviewForm,
+            '<div class="org-case-actions">' + actions.join("") + '</div>',
+            '</section>',
+        ].join("");
+    }
+
+    replaceOrganizationRunPanels() {
+        const detail = document.getElementById("org-run-detail");
+        const list = document.getElementById("org-run-list");
+        if (!detail && !list) return;
+        const openTaskIds = new Set();
+        if (detail) {
+            detail.querySelectorAll("details[data-org-task-detail][open]").forEach((element) => {
+                openTaskIds.add(element.dataset.orgTaskDetail);
+            });
+        }
+        const detailScroll = detail ? detail.scrollTop : 0;
+        const listScroll = list ? list.scrollTop : 0;
+        if (list) {
+            list.innerHTML = this.renderOrganizationRunList();
+            list.scrollTop = listScroll;
+        }
+        const count = document.getElementById("org-run-count");
+        if (count) {
+            const total = (this.orgOverview?.recent_runs || []).length;
+            count.textContent = "显示 " + this.filteredOrganizationRuns().length + " / " + total;
+        }
+        document.querySelector(".org-runs-layout")?.classList.toggle("is-detail-open", Boolean(this.orgDetailPaneOpen));
+        if (detail) {
+            detail.innerHTML = this.renderOrganizationRunDetail();
+            detail.querySelectorAll("details[data-org-task-detail]").forEach((element) => {
+                if (openTaskIds.has(element.dataset.orgTaskDetail)) element.open = true;
+            });
+            detail.scrollTop = detailScroll;
+        }
+    }
+
+    async selectOrganizationRun(runId, { focusCase = false } = {}) {
+        if (!runId) return;
+        this.stopOrganizationPolling();
+        if (this.orgSelectedRunId !== runId) this.orgReviewNote = "";
+        this.orgSelectedRunId = runId;
+        this.orgDetailPaneOpen = true;
+        this.orgPendingFocusCase = Boolean(focusCase);
+        if (!this.orgRun || this.orgRun.id !== runId) {
+            this.orgRun = null;
+            this.orgCase = null;
+        }
+        this.orgRunError = "";
+        this.orgTab = "runs";
+        this.renderOrganizationWorkspace();
+        await this.fetchOrganizationRun(runId, { refreshOverviewOnTerminal: false });
+        if (this.orgPendingFocusCase) {
+            this.orgPendingFocusCase = false;
+            requestAnimationFrame(() => {
+                const target = window.innerWidth <= 900
+                    ? document.querySelector("#org-run-detail")
+                    : document.querySelector("#org-run-detail .org-case-card");
+                target?.scrollIntoView({ behavior: "smooth", block: "start" });
+            });
+        }
+    }
+
+    async fetchOrganizationRun(runId, { refreshOverviewOnTerminal = true } = {}) {
+        if (!runId) return;
+        try {
+            const run = await this.api("/collaboration-runs/" + encodeURIComponent(runId));
+            if (this.orgSelectedRunId !== runId) return;
+            const previous = this.orgRun;
+            const wasActive = Boolean(previous && ["pending", "running"].includes(previous.status));
+            this.orgRun = run;
+            this.orgRunError = "";
+            if (run.case_id) {
+                if (!this.orgCase || this.orgCase.id !== run.case_id) {
+                    await this.fetchOrganizationCase(run.case_id);
+                }
+            } else {
+                this.orgCase = null;
+            }
+            this.replaceOrganizationRunPanels();
+            if (!this.companyMode || this.orgTab !== "runs" || this.orgSelectedRunId !== runId) {
+                this.stopOrganizationPolling();
+                return;
+            }
+            if (["pending", "running"].includes(run.status)) {
+                this.startOrganizationRunPolling(runId);
+            } else {
+                this.stopOrganizationPolling();
+                if (refreshOverviewOnTerminal && wasActive && ["succeeded", "failed", "cancelled"].includes(run.status)) {
+                    await this.refreshOrganizationOverviewSilently();
+                }
+            }
+        } catch (error) {
+            if (this.orgSelectedRunId !== runId) return;
+            this.orgRunError = error.message || "任务详情读取失败";
+            this.stopOrganizationPolling();
+            this.replaceOrganizationRunPanels();
+        }
+    }
+
+    async fetchOrganizationCase(caseId) {
+        if (!caseId) return null;
+        try {
+            const item = await this.api("/decision-cases/" + encodeURIComponent(caseId));
+            if (this.orgRun?.case_id !== caseId) return null;
+            this.orgCase = item;
+            return item;
+        } catch (error) {
+            if (this.orgRun?.case_id === caseId) {
+                this.orgCase = { id: caseId, status: "unknown", _error: error.message || "读取失败" };
+            }
+            return null;
+        }
+    }
+
+    async selectOrganizationApprovalCase(caseId) {
+        if (!caseId) return;
+        const queueItem = (this.orgOverview?.approval_queue || [])
+            .find((item) => item.case_id === caseId);
+        this.orgApprovalCaseId = caseId;
+        this.orgApprovalCase = null;
+        this.orgApprovalCaseError = "";
+        this.orgApprovalCaseLoading = true;
+        this.orgApprovalCaseCanReview = Boolean(queueItem?.can_review);
+        this.orgReviewNote = "";
+        this.orgTab = "approvals";
+        this.renderOrganizationWorkspace();
+        try {
+            const item = await this.api("/decision-cases/" + encodeURIComponent(caseId));
+            if (this.orgApprovalCaseId !== caseId) return;
+            this.orgApprovalCase = item;
+        } catch (error) {
+            if (this.orgApprovalCaseId !== caseId) return;
+            this.orgApprovalCaseError = error.message || "审批材料读取失败";
+        } finally {
+            if (this.orgApprovalCaseId === caseId) {
+                this.orgApprovalCaseLoading = false;
+                this.renderOrganizationWorkspace();
+                requestAnimationFrame(() => {
+                    document.getElementById("org-approval-detail")?.scrollIntoView({
+                        behavior: "smooth",
+                        block: "start",
+                    });
+                });
+            }
+        }
+    }
+
+    startOrganizationRunPolling(runId) {
+        this.stopOrganizationPolling();
+        if (!runId || !this.companyMode || this.orgTab !== "runs") return;
+        this.orgPollRunId = runId;
+        this.orgPollTimer = setTimeout(async () => {
+            this.orgPollTimer = null;
+            if (this.orgPollRunId !== runId) return;
+            if (!this.companyMode || this.orgTab !== "runs" || this.orgSelectedRunId !== runId) return;
+            await this.fetchOrganizationRun(runId);
+        }, 1600);
+    }
+
+    async controlOrganizationRun(runId, action) {
+        if (!runId || !action) return;
+        if (action === "cancel" && !window.confirm("确定取消这项任务吗？尚未开始的节点会停止办理，已完成的记录会保留。")) return;
+        try {
+            const updated = await this.api("/collaboration-runs/" + encodeURIComponent(runId) + "/" + action, {
+                method: "POST",
+            });
+            if (this.orgSelectedRunId === runId) {
+                this.orgRun = updated;
+                if (updated.case_id && (!this.orgCase || this.orgCase.id !== updated.case_id)) {
+                    await this.fetchOrganizationCase(updated.case_id);
+                }
+                this.replaceOrganizationRunPanels();
+                if (["pending", "running"].includes(updated.status)) {
+                    this.startOrganizationRunPolling(runId);
+                } else {
+                    this.stopOrganizationPolling();
+                }
+            }
+            this.showAlert("任务已更新为：" + this.organizationStatusLabel(updated.status), "success");
+            await this.refreshOrganizationOverviewSilently();
+        } catch (error) {
+            this.showAlert("任务操作失败：" + error.message, "error");
+        }
+    }
+
+    async reviewOrganizationCase(caseId, action) {
+        if (!caseId || !action) return;
+        const actionLabels = { approve: "批准", request_changes: "要求补充", reject: "不批准" };
+        const noteInput = document.querySelector("[data-org-review-note]");
+        const note = String((noteInput instanceof HTMLTextAreaElement ? noteInput.value : this.orgReviewNote) || "").trim();
+        if (action !== "approve" && !note) {
+            this.showAlert("请先写明需要补充什么，或为什么不批准", "error");
+            noteInput?.focus();
+            return;
+        }
+        try {
+            const updated = await this.api("/decision-cases/" + encodeURIComponent(caseId) + "/review", {
+                method: "POST",
+                body: { action, note },
+            });
+            this.orgCase = updated;
+            if (this.orgApprovalCaseId === caseId) {
+                this.orgApprovalCase = updated;
+                if (["pending_review", "changes_requested"].includes(String(updated.status || ""))) {
+                    this.orgApprovalCaseCanReview = true;
+                } else {
+                    this.orgApprovalCaseId = null;
+                    this.orgApprovalCase = null;
+                    this.orgApprovalCaseCanReview = false;
+                }
+            }
+            this.orgReviewNote = "";
+            if (this.orgTab === "runs") this.replaceOrganizationRunPanels();
+            else this.renderOrganizationWorkspace();
+            this.showAlert("审批已提交：" + (actionLabels[action] || "已处理"), "success");
+            if (document.querySelector(".modal.active #decisions-content")) {
+                await this.loadDecisions();
+            }
+            await this.refreshOrganizationOverviewSilently();
+        } catch (error) {
+            this.showAlert("审批失败：" + error.message, "error");
+        }
+    }
+
+    fillOrganizationReviewNote(_action, text) {
+        this.orgReviewNote = String(text || "");
+        const noteInput = document.querySelector("[data-org-review-note]");
+        if (noteInput instanceof HTMLTextAreaElement) {
+            noteInput.value = this.orgReviewNote;
+            noteInput.focus();
+            noteInput.setSelectionRange(noteInput.value.length, noteInput.value.length);
+        }
+    }
+
+    async refreshOrganizationOverviewSilently() {
+        if (!this.companyMode) return;
+        try {
+            const data = await this.api("/organization");
+            if (!this.companyMode) return;
+            this.orgOverview = data;
+            if (this.orgApprovalCaseId) {
+                const queueItem = (data.approval_queue || [])
+                    .find((item) => item.case_id === this.orgApprovalCaseId);
+                this.orgApprovalCaseCanReview = Boolean(queueItem?.can_review);
+            }
+            this.updateOrganizationTopbar();
+            this.renderOrganizationWorkspace();
+        } catch {
+            // Keep the current overview when a background refresh fails.
         }
     }
 
@@ -2488,25 +4232,28 @@ class ChatApp {
         this.modeInitialized = true;
         if (mode === "team") {
             this.setConversationMode("team");
+            this.syncUrl();
             if (!this.agents.length) this.openAgents();
             return;
         }
         if (mode === "agent") {
             if (this.activeAgent && !this.agentMode) this.setConversationMode("agent");
             else this.openAgents();
+            this.syncUrl();
             return;
         }
         this.setConversationMode(mode);
+        this.syncUrl();
     }
 
-    setConversationMode(mode) {
+    setConversationMode(mode, { loadOrganization = true } = {}) {
         this.directMode = mode === "direct";
         this.agentMode = mode === "agent" && !!this.activeAgent;
         this.companyMode = mode === "company";
         this.teamMode = mode === "team";
         this.el["mode-label"].textContent = this.agentMode
             ? this.activeAgent.name
-            : this.companyMode ? "公司项目"
+            : this.companyMode ? "我的智能组织"
             : this.teamMode ? "数字员工团队"
             : (this.directMode ? "模型" : "知识库");
         this.el["chat-input"].placeholder = this.companyMode
@@ -2519,8 +4266,27 @@ class ChatApp {
         });
         this.el["mode-btn"].title = this.agentMode
             ? `${this.activeAgent.name} · ${this.currentKb?.name || ""}`
-            : this.companyMode ? "甲方任务将按决策层、高层、中层、基层四层流程执行"
+            : this.companyMode ? "我的智能组织、数字员工、公司任务与待审批"
             : this.teamMode ? "问题将由匹配的数字员工自动认领" : "";
+        this.el["organization-btn"]?.classList.toggle("is-active", this.companyMode);
+        const workspace = this.el["organization-workspace"];
+        if (this.companyMode) {
+            this.el.messages.hidden = true;
+            if (workspace) workspace.hidden = false;
+            if (!this.el["citation-panel"]?.hidden) this.closeCitation();
+            this.updateOrganizationTopbar();
+            if (loadOrganization) this.ensureOrganizationWorkspace();
+        } else {
+            this.stopOrganizationPolling();
+            if (workspace) workspace.hidden = true;
+            this.el.messages.hidden = false;
+            if (this.currentKb) {
+                this.renderCurrentKb();
+            } else {
+                this.el["current-kb-name"].textContent = "知识库";
+                this.el["kb-meta"].textContent = "";
+            }
+        }
     }
 
     async loadAgents() {
@@ -2538,7 +4304,8 @@ class ChatApp {
             this.activeAgent = this.agents.find((agent) => agent.id === this.activeAgent.id) || null;
         }
         const activeEmployees = this.agents.filter((agent) => agent.status === "active");
-        if (!this.modeInitialized && activeEmployees.length) {
+        const requestedCompany = this.urlState().mode === "company";
+        if (!this.modeInitialized && !requestedCompany && activeEmployees.length) {
             this.modeInitialized = true;
             this.setConversationMode("team");
         } else if (this.teamMode && !activeEmployees.length) {
@@ -2549,6 +4316,7 @@ class ChatApp {
 
     async openAgents() {
         this.showAgentsList();
+        if (!this.orgOverview) await this.loadOrganizationOverview({ render: false });
         await this.loadAgents();
         this.renderAgents();
         this.openModalElement(this.el["agents-modal"]);
@@ -2574,16 +4342,25 @@ class ChatApp {
             </section>` : "";
         const rows = this.agents.length ? this.agents.map((agent) => {
             const kbName = this.knowledgeBases.find((kb) => kb.id === agent.kb_id)?.name || "知识库";
-            return `<div class="agent-row ${this.activeAgent?.id === agent.id ? "active" : ""}" data-agent-row="${this.esc(agent.id)}">
+            const status = String(agent.status || "active");
+            const active = status === "active";
+            const roleName = this.organizationRoleName(agent.role_code) || "通用岗位";
+            const departmentName = this.organizationDepartmentName(agent.department) || "未设部门";
+            const displayName = this.organizationEmployeeName(agent);
+            const toggleLabel = active ? "暂停接单" : (status === "retired" ? "重新启用" : "恢复接单");
+            return `<div class="agent-row ${this.activeAgent?.id === agent.id ? "active" : ""} agent-row-${this.esc(status)}" data-agent-row="${this.esc(agent.id)}">
                 <button class="agent-select" type="button" data-agent-use="${this.esc(agent.id)}">
-                    <span class="agent-name">${this.esc(agent.name)}</span>
-                    <span class="agent-meta">${this.esc(agent.role_code || "general")} · ${this.esc(agent.department || "未设部门")} · ${this.esc(kbName)} · ${agent.allowed_tools.length} 工具</span>
+                    <span class="agent-name">${this.esc(displayName)} <span class="status-pill ${active ? "ok" : status === "paused" ? "warn" : "bad"}">${this.esc(this.organizationStatusLabel(status))}</span></span>
+                    <span class="agent-meta">${this.esc(roleName)} · ${this.esc(departmentName)} · ${this.esc(kbName)} · ${agent.allowed_tools.length} 项工具</span>
                 </button>
-                <button class="icon-button agent-edit" type="button" data-agent-edit="${this.esc(agent.id)}" aria-label="编辑 ${this.esc(agent.name)}">
-                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12.5 4 3.5 3.5-8 8H4.5V12z"/><path d="m11 5.5 3.5 3.5"/></svg>
-                </button>
+                <div class="agent-row-actions">
+                    <button class="btn btn-ghost btn-sm" type="button" data-agent-toggle="${this.esc(agent.id)}" data-agent-next-status="${active ? "paused" : "active"}">${toggleLabel}</button>
+                    <button class="icon-button agent-edit" type="button" data-agent-edit="${this.esc(agent.id)}" aria-label="编辑 ${this.esc(agent.name)}">
+                        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m12.5 4 3.5 3.5-8 8H4.5V12z"/><path d="m11 5.5 3.5 3.5"/></svg>
+                    </button>
+                </div>
             </div>`;
-        }).join("") : '<div class="command-empty">还没有自定义 Agent；可从上方模板开始。</div>';
+        }).join("") : '<div class="command-empty">还没有数字员工；可以从上方模板开始创建。</div>';
         box.innerHTML = `${templates}${rows}`;
         box.querySelectorAll("[data-agent-template]").forEach((button) => {
             button.addEventListener("click", () => {
@@ -2594,7 +4371,14 @@ class ChatApp {
         box.querySelectorAll("[data-agent-use]").forEach((button) => {
             button.addEventListener("click", () => {
                 const agent = this.agents.find((item) => item.id === button.dataset.agentUse);
-                if (agent) this.activateAgent(agent);
+                if (!agent) return;
+                if (agent.status === "active") this.activateAgent(agent);
+                else this.startAgentEditor(agent);
+            });
+        });
+        box.querySelectorAll("[data-agent-toggle]").forEach((button) => {
+            button.addEventListener("click", () => {
+                this.toggleAgentStatus(button.dataset.agentToggle, button.dataset.agentNextStatus);
             });
         });
         box.querySelectorAll("[data-agent-edit]").forEach((button) => {
@@ -2603,6 +4387,30 @@ class ChatApp {
                 if (agent) this.startAgentEditor(agent);
             });
         });
+    }
+
+    async toggleAgentStatus(agentId, nextStatus) {
+        if (!agentId || !["active", "paused"].includes(nextStatus)) return;
+        const current = this.agents.find((agent) => agent.id === agentId);
+        const wasRetired = current?.status === "retired";
+        try {
+            const updated = await this.api("/agents/" + encodeURIComponent(agentId), {
+                method: "PATCH",
+                body: { status: nextStatus },
+            });
+            this.agents = this.agents.map((agent) => agent.id === agentId ? updated : agent);
+            if (this.activeAgent?.id === agentId) this.activeAgent = updated;
+            this.renderAgents();
+            this.showAlert(
+                nextStatus === "active"
+                    ? (wasRetired ? "数字员工已重新启用" : "数字员工已恢复接单")
+                    : "数字员工已暂停接单，正在办理的记录不受影响",
+                "success",
+            );
+            if (this.companyMode) await this.refreshOrganizationOverviewSilently();
+        } catch (error) {
+            this.showAlert("状态调整失败：" + error.message, "error");
+        }
     }
 
     async activateAgent(agent) {
@@ -2644,7 +4452,7 @@ class ChatApp {
         this.el["agent-shift"].value = JSON.stringify(source.shift || {}, null, 2);
         this.el["agent-escalation"].value = JSON.stringify(source.escalation || [], null, 2);
         this.el["agent-delete"].hidden = !agent;
-        this.el["agent-form-result"].textContent = template && !agent ? "模板已填入；保存后会创建你自己的 Agent。" : "";
+        this.el["agent-form-result"].textContent = template && !agent ? "模板已填入；保存后会创建一位新的数字员工。" : "";
         this.agentMaxSteps = source.max_steps || 5;
         const defaults = ["search_documents", "list_documents", "get_document_chunks", "calculator", "get_current_time", "text_stats"];
         this.agentSelectedTools = new Set(source.allowed_tools || defaults);
@@ -2708,7 +4516,7 @@ class ChatApp {
             shift = JSON.parse(this.el["agent-shift"].value || "{}");
             escalation = JSON.parse(this.el["agent-escalation"].value || "[]");
         } catch (error) {
-            this.el["agent-form-result"].textContent = `岗位 JSON 格式错误：${error.message}`;
+            this.el["agent-form-result"].textContent = `高级规则格式有误，请检查括号、引号和逗号：${error.message}`;
             return;
         }
         const payload = {
@@ -2735,7 +4543,17 @@ class ChatApp {
                 body: payload,
             });
             await this.loadAgents();
-            await this.activateAgent(saved);
+            if (this.agentEditorFromOrganization) {
+                this.agentEditorFromOrganization = false;
+                this.closeAllModals();
+                await this.loadOrganizationOverview({ render: false });
+                this.modeInitialized = true;
+                this.setConversationMode("company");
+                this.renderOrganizationWorkspace();
+                this.showAlert("数字员工设置已保存", "success");
+            } else {
+                await this.activateAgent(saved);
+            }
         } catch (error) {
             this.el["agent-form-result"].textContent = error.message;
         } finally {
@@ -2745,7 +4563,7 @@ class ChatApp {
 
     async deleteAgent() {
         const id = this.el["agent-id"].value;
-        if (!id || !confirm("删除这个 Agent？")) return;
+        if (!id || !confirm("确定删除这位数字员工吗？删除后无法恢复，已有办理记录会继续保留。")) return;
         try {
             await this.api(`/agents/${id}`, { method: "DELETE" });
             if (this.activeAgent?.id === id) {
@@ -4970,9 +6788,14 @@ class ChatApp {
         this.lastFocus = document.activeElement;
         document.querySelectorAll(".modal.active").forEach((modal) => modal.classList.remove("active"));
         this.el["app-layout"].inert = true;
+        element.querySelectorAll(".modal-body, .modal-content").forEach((node) => {
+            node.scrollTop = 0;
+        });
         element.classList.add("active");
-        const focusable = element.querySelector("input, textarea, select, button:not(.modal-close)");
-        requestAnimationFrame(() => focusable?.focus());
+        const field = Array.from(element.querySelectorAll("input:not([type='hidden']), textarea, select"))
+            .find((candidate) => candidate.offsetParent !== null && !candidate.disabled);
+        const focusable = field || element.querySelector(".modal-close");
+        requestAnimationFrame(() => focusable?.focus({ preventScroll: true }));
     }
 
     closeAllModals() {

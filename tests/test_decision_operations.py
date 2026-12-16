@@ -362,6 +362,147 @@ def test_employee_fallback_replaces_insufficient_answer_with_grounded_evidence()
     assert "未找到相关信息" not in draft.recommendation
 
 
+def test_employee_retries_with_focused_prompt_when_initial_answer_is_insufficient():
+    user = _user("owner", department="algorithm")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-algorithm",
+        name="算法工程师数字员工",
+        role_code="algorithm-engineer",
+        instructions="审核模型灰度门禁",
+        max_steps=5,
+        department="algorithm",
+    )
+    prompts = []
+
+    class Pipeline:
+        def answer(self, question, *args, **kwargs):
+            prompts.append(question)
+            source = {
+                "source": "algorithm-gates.md",
+                "snippet": "进入 5% 灰度前必须完成容量压测和回滚演练。",
+                "score": 0.9,
+            }
+            if len(prompts) == 1:
+                return SimpleNamespace(
+                    answer="抱歉，根据当前知识库我没有找到相关信息。",
+                    sources=[source],
+                    raw_hits=[],
+                    verification={},
+                )
+            return SimpleNamespace(
+                answer="岗位聚焦结论：容量压测和回滚演练尚未完成，不能进入灰度 [1]。",
+                sources=[source],
+                raw_hits=[],
+                verification={},
+            )
+
+    draft = generate_decision_draft(
+        user=user,
+        question="缺少压测和回滚演练，能否进入灰度？",
+        agent=agent,
+        pipeline=Pipeline(),
+    )
+
+    assert len(prompts) == 2
+    assert prompts[1].startswith("算法工程师数字员工职责评审：")
+    assert draft.recommendation == "岗位聚焦结论：容量压测和回滚演练尚未完成，不能进入灰度 [1]。"
+
+
+def test_employee_keeps_substantive_answer_that_mentions_an_unanswerable_input():
+    user = _user("owner", department="algorithm")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-algorithm",
+        name="算法工程师数字员工",
+        role_code="algorithm-engineer",
+        instructions="审核模型灰度门禁",
+        max_steps=5,
+        department="algorithm",
+    )
+    long_answer = (
+        "岗位聚焦结论：现有知识库无法回答该问题的全部业务数据，因此本岗位先给出可执行的灰度门禁框架。"
+        "进入灰度前必须补齐容量压测、回滚演练和权限复核证据，由研发经理逐项验收；"
+        "未通过项须逐条返工并保留修改前后差异。任何生产发布、安全例外和真实系统写入都必须转人工审批。"
+        "对于缺失指标，应登记为未验证项，不得写成已验证事实，也不得用假设替代审批。"
+        "通过条件包括证据来源可追溯、责任人明确、回滚步骤经过演练、监控阈值获运营确认，并形成人工审批记录。"
+        "若两轮返工仍未达标，按残余风险升级至技术总监与人工负责人，不在本岗位伪报完成。"
+        "以上框架仅依据本岗位职责与交付规则 [1]，具体数值待业务方补证后确认。"
+    )
+    assert len(long_answer) > 240
+
+    class Pipeline:
+        def answer(self, *args, **kwargs):
+            return SimpleNamespace(
+                answer=long_answer,
+                sources=[
+                    {
+                        "source": "algorithm-gates.md",
+                        "snippet": "进入灰度前必须完成容量压测、回滚演练和人工审批。",
+                        "score": 0.9,
+                    }
+                ],
+                raw_hits=[],
+                verification={},
+            )
+
+    draft = generate_decision_draft(
+        user=user,
+        question="缺少压测数据，能否进入灰度？",
+        agent=agent,
+        pipeline=Pipeline(),
+    )
+
+    assert draft.recommendation == long_answer
+    assert "系统未返回可通过安全校验的生成式结论" not in draft.recommendation
+
+
+def test_employee_retries_when_initial_answer_is_empty():
+    user = _user("owner", department="algorithm")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-algorithm",
+        name="算法工程师数字员工",
+        role_code="algorithm-engineer",
+        instructions="审核模型灰度门禁",
+        max_steps=5,
+        department="algorithm",
+    )
+    prompts = []
+
+    class Pipeline:
+        def answer(self, question, *args, **kwargs):
+            prompts.append(question)
+            source = {
+                "source": "algorithm-gates.md",
+                "snippet": "进入灰度前必须完成容量压测和回滚演练。",
+                "score": 0.9,
+            }
+            if len(prompts) == 1:
+                return SimpleNamespace(
+                    answer="",
+                    sources=[source],
+                    raw_hits=[],
+                    verification={"refused": False},
+                )
+            return SimpleNamespace(
+                answer="岗位聚焦结论：容量压测和回滚演练尚未完成，不能进入灰度 [1]。",
+                sources=[source],
+                raw_hits=[],
+                verification={},
+            )
+
+    draft = generate_decision_draft(
+        user=user,
+        question="缺少压测和回滚演练，能否进入灰度？",
+        agent=agent,
+        pipeline=Pipeline(),
+    )
+
+    assert len(prompts) == 2
+    assert draft.recommendation == "岗位聚焦结论：容量压测和回滚演练尚未完成，不能进入灰度 [1]。"
+
+
 def test_execution_idempotency_receipt_and_compensation(db_session, monkeypatch):
     user = _user("owner", role="admin")
     db_session.add(user)

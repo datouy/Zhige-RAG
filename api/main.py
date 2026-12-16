@@ -465,6 +465,7 @@ from api.routes import (
     mcp_router,
     onboarding_router,
     oidc_router,
+    organization_router,
     saved_agents_router,
     scim_router,
     settings_router,
@@ -481,6 +482,7 @@ app.include_router(settings_router)
 app.include_router(kb_router)
 app.include_router(chat_router)
 app.include_router(collaboration_runs_router)
+app.include_router(organization_router)
 app.include_router(connectors_router)
 app.include_router(documents_router)
 app.include_router(governance_router)

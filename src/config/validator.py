@@ -44,7 +44,7 @@ class LLMQuantizationConfig(_StrictModel):
 
 class LLMGenerationConfig(_StrictModel):
     """LLM 生成参数配置。"""
-    max_new_tokens: int = Field(512, ge=1, le=4096, description="最大生成 token 数")
+    max_new_tokens: int = Field(512, ge=1, le=8192, description="最大生成 token 数")
     temperature: float = Field(0.2, ge=0.0, le=2.0, description="采样温度")
     top_p: float = Field(0.9, ge=0.0, le=1.0, description="Top-p 采样")
     repetition_penalty: float = Field(1.0, ge=1.0, le=2.0, description="重复惩罚")
