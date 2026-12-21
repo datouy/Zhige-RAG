@@ -329,7 +329,7 @@ def _sync_connector(
         sources = sorted({str(chunk.metadata.get("source") or "") for chunk in chunks})
 
         def _commit() -> None:
-            from api.routes.chat import _commit_ingestion_metadata
+            from api.routes.chat_ingest import _commit_ingestion_metadata
 
             _commit_ingestion_metadata(connector.user_id, chunks, report, kb)
 

@@ -165,7 +165,7 @@ def ingest_path(
         str(c.metadata.get("source") or c.metadata.get("filepath") or "unknown")
         for c in all_chunks
     }
-    from api.routes.chat import _commit_ingestion_metadata
+    from api.routes.chat_ingest import _commit_ingestion_metadata
 
     n = store.replace_chunks_for_sources(
         all_chunks,

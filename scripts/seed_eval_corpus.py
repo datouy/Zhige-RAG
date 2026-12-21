@@ -78,7 +78,7 @@ def seed_eval_corpus(config_path: str = "config/config.yaml") -> Dict[str, Any]:
         store = TenantAwareFactory.get_chroma_store_by_name(kb.collection_name, cfg)
 
         def _commit() -> None:
-            from api.routes.chat import _commit_ingestion_metadata
+            from api.routes.chat_ingest import _commit_ingestion_metadata
 
             _commit_ingestion_metadata(user.id, chunks, report, kb.id)
 

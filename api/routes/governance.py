@@ -46,7 +46,7 @@ from src.version_service import (
     version_summary,
 )
 
-from .chat import _commit_ingestion_metadata, _sync_document_assets
+from .chat_ingest import _commit_ingestion_metadata, _sync_document_assets
 from .documents import _editable_document, _invalidate_document_runtime
 
 logger = get_logger("api.routes.governance")

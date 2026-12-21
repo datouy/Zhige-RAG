@@ -33,10 +33,10 @@ from src.utils import get_logger, resolve_path
 
 from .chat import (
     _allowed_groups,
-    _commit_ingestion_metadata,
     _ingest_guard_provider,
     _resolve_kb,
 )
+from .chat_ingest import _commit_ingestion_metadata
 
 logger = get_logger("api.routes.documents")
 router = APIRouter()
