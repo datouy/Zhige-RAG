@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 import math
 import re
@@ -887,7 +888,7 @@ class RAGPipeline:
             except Exception:
                 pass
 
-    def _query_variants(self, query: str) -> List[str]:
+    def _query_variants(self, query: str, *, allow_hyde: bool = True) -> List[str]:
         """P1 多路召回：原问 + 去填充词 + HyDE假设答案（可选）取并集RRF。
 
         零LLM开销默认开前两路；hyde_enabled=true 且有llm时再加第三路假设答案。
@@ -919,7 +920,7 @@ class RAGPipeline:
             except Exception as exc:
                 logger.debug("规则查询拆解失败：%s", exc)
         # 第3路：HyDE——用LLM生成假设答案再检（缩写/别称查询召回+明显）
-        if retrieval_cfg.get("hyde_enabled") and len(variants) < max_v:
+        if allow_hyde and retrieval_cfg.get("hyde_enabled") and len(variants) < max_v:
             try:
                 hyde = self._hyde_passage(query)
                 if hyde and hyde not in variants:
@@ -959,12 +960,102 @@ class RAGPipeline:
         """
         return rrf_fuse_hits(ranked_lists, limit)
 
+    @staticmethod
+    def _diagnostic_hit(
+        hit: Hit,
+        *,
+        rank: int,
+        text_limit: int = 1200,
+    ) -> Dict[str, Any]:
+        """Build a JSON-safe, metadata-minimised hit for retrieval diagnostics.
+
+        Retrieval testing is visible to ordinary authenticated members, so raw
+        storage metadata (PDF word boxes, ACL groups, internal layout data) is
+        not returned. Only fields needed to explain ranking and provenance
+        cross this boundary.
+        """
+        md = dict(hit.metadata or {})
+        channels = md.get("_matched_channels")
+        if not isinstance(channels, list) or not channels:
+            channels = []
+            if md.get("_vector_rank") is not None:
+                channels.append("vector")
+            if md.get("_keyword_rank") is not None:
+                channels.append("keyword")
+            if not channels:
+                channels = [str(md.get("_score_kind") or "vector")]
+
+        def _number(value: Any) -> Optional[float]:
+            if value is None:
+                return None
+            try:
+                return round(float(value), 6)
+            except (TypeError, ValueError):
+                return None
+
+        def _integer(value: Any) -> Optional[int]:
+            if value is None or value == "":
+                return None
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+
+        section: Any = (
+            md.get("section")
+            or md.get("heading_path")
+            or md.get("breadcrumb")
+            or md.get("chunk_prefix")
+            or ""
+        )
+        if isinstance(section, str):
+            candidate = section.strip()
+            if candidate.startswith("[") and candidate.endswith("]"):
+                try:
+                    parsed_section = ast.literal_eval(candidate)
+                    if isinstance(parsed_section, (list, tuple)):
+                        section = parsed_section
+                except (ValueError, SyntaxError):
+                    pass
+        if isinstance(section, (list, tuple)):
+            section = " > ".join(str(item) for item in section if item)
+        section = str(section).strip().strip("[]").strip("'\"")
+        source_text = str(hit.text or "")
+        return {
+            "id": hit.id,
+            "rank": rank,
+            "title": md.get("title") or md.get("source") or "未命名资料",
+            "source": md.get("source") or "",
+            "section": section[:200],
+            "page": md.get("page"),
+            "chunk_index": _integer(md.get("chunk_index")),
+            "doc_status": md.get("doc_status") or "active",
+            "score": _number(hit.score),
+            "score_kind": str(getattr(hit, "score_kind", "vector") or "vector"),
+            "fusion_rank": _integer(md.get("_fusion_rank")),
+            "fusion_score": _number(md.get("_fusion_score")),
+            "vector_rank": _integer(md.get("_vector_rank")),
+            "vector_score": _number(md.get("_vector_score")),
+            "keyword_rank": _integer(md.get("_keyword_rank")),
+            "keyword_raw_score": _number(md.get("_keyword_raw_score")),
+            "keyword_score": _number(md.get("_keyword_score")),
+            "matched_channels": [str(item) for item in channels],
+            "rerank_score": _number(md.get("_rerank_score")),
+            "rerank_rank": _integer(md.get("_rerank_rank")),
+            "source_diversity_guard": bool(md.get("_source_diversity_guard")),
+            "text": source_text[: max(0, int(text_limit))],
+            "text_truncated": len(source_text) > int(text_limit),
+            "char_count": len(source_text),
+        }
+
     def _retrieve(
         self,
         query: str,
         top_k: int,
         where: Optional[Dict[str, Any]],
         allowed_groups: Optional[List[str]] = None,
+        trace: Optional[Dict[str, Any]] = None,
+        allow_hyde: bool = True,
     ) -> List[Hit]:
         # 两阶段召回：向量+BM25 先取 fetch_k 候选做 RRF 融合，再截回调用方要的 K。
         # 旧实现是 max(requested, corpus_size) 全库打分：万级以上直接爆炸，
@@ -980,15 +1071,36 @@ class RAGPipeline:
             fetch_k = max(requested_k, int(retrieval_cfg.get("fetch_k", requested_k) or requested_k))
         # 硬上限：防止误配 rerank_candidates=500 把整库拖回
         fetch_k = min(fetch_k, 100)
+        if trace is not None:
+            trace.update(
+                {
+                    "requested_k": requested_k,
+                    "fetch_k": fetch_k,
+                    "reranker_configured": getattr(self, "reranker", None) is not None,
+                    "hybrid_enabled": bool(
+                        getattr(self.vector_store, "hybrid_enabled", False)
+                    ),
+                    "neighbor_expand": bool(
+                        (retrieval_cfg.get("neighbor_expand", True))
+                    ),
+                    "hyde_configured": bool(retrieval_cfg.get("hyde_enabled", False)),
+                    "hyde_allowed": bool(allow_hyde),
+                    "variant_results": [],
+                }
+            )
         security_where = self._security_where(where, allowed_groups)
         norm_query = normalize_query(query)
         # P1 多路召回：原问+去填充词(+HyDE)取并集RRF，零LLM默认开两路
         try:
-            variants = self._query_variants(norm_query)
+            variants = self._query_variants(norm_query, allow_hyde=allow_hyde)
         except Exception:
             variants = [norm_query]
         if not variants:
             variants = [norm_query]
+        if trace is not None:
+            trace["variants"] = list(variants)
+            trace["variant_count"] = len(variants)
+            trace["security_where_applied"] = security_where is not None
         if len(variants) == 1:
             hits = self._cached_vector_query(
                 self._apply_query_instruction(variants[0]),
@@ -996,6 +1108,17 @@ class RAGPipeline:
                 security_where,
                 keyword_query=variants[0],
             )
+            if trace is not None:
+                trace["variant_results"].append(
+                    {
+                        "query": variants[0],
+                        "hit_count": len(hits),
+                        "top_hits": [
+                            self._diagnostic_hit(hit, rank=index, text_limit=160)
+                            for index, hit in enumerate(hits[:5], start=1)
+                        ],
+                    }
+                )
         else:
             # P0 并发：多路召回各自编码+检索，串行 for 会累加每路 embedding
             # encode 与 Chroma 查询延迟。ONNX InferenceSession 与 tokenizers
@@ -1008,7 +1131,7 @@ class RAGPipeline:
             ]
             ranked_lists: List[List[Hit]] = []
             with ThreadPoolExecutor(max_workers=max(1, min(len(queries), 4))) as pool:
-                for result in pool.map(
+                mapped = pool.map(
                     lambda pair: self._cached_vector_query(
                         pair[0],
                         fetch_k,
@@ -1016,10 +1139,34 @@ class RAGPipeline:
                         keyword_query=pair[1],
                     ),
                     queries,
-                ):
+                )
+                for pair, result in zip(queries, mapped):
                     if result:
                         ranked_lists.append(result)
+                    if trace is not None:
+                        trace["variant_results"].append(
+                            {
+                                "query": pair[1],
+                                "hit_count": len(result or []),
+                                "top_hits": [
+                                    self._diagnostic_hit(
+                                        hit, rank=index, text_limit=160
+                                    )
+                                    for index, hit in enumerate((result or [])[:5], start=1)
+                                ],
+                            }
+                        )
             hits = self._rrf_fuse_variants(ranked_lists, fetch_k) if ranked_lists else []
+        if trace is not None:
+            trace["fusion"] = {
+                "method": "rrf" if len(variants) > 1 else "hybrid",
+                "k": 60,
+                "fused_count": len(hits),
+                "top_hits": [
+                    self._diagnostic_hit(hit, rank=index, text_limit=160)
+                    for index, hit in enumerate(hits[:5], start=1)
+                ],
+            }
         # 旧索引兼容：doc_status 过滤导致全空时回退一次（仅状态过滤，ACL 不回退）
         if (
             not hits
@@ -1049,6 +1196,8 @@ class RAGPipeline:
                     keyword_query=norm_query,
                 )
             if hits:
+                if trace is not None:
+                    trace["status_fallback_used"] = True
                 logger.warning(
                     "doc_status 过滤后 0 命中，已回退为不过滤检索（%d 条）。"
                     "说明索引中存在无 doc_status 元数据的旧分块，请重新入库以启用状态过滤。",
@@ -1071,12 +1220,20 @@ class RAGPipeline:
         min_score = float(
             self.config.get("retrieval", {}).get("min_score", DEFAULT_MIN_SCORE) or 0.0
         )
+        threshold_trace: Optional[Dict[str, Any]] = None
         if hits and min_score > 0:
             semantic_hits = [h for h in hits if h.score_kind != "keyword"]
             keyword_hits = [h for h in hits if h.score_kind == "keyword"]
             if semantic_hits:
                 best = max(h.score for h in semantic_hits)
                 passed = best >= min_score
+                threshold_trace = {
+                    "applied": True,
+                    "mode": "semantic",
+                    "best_score": round(float(best), 6),
+                    "required": round(float(min_score), 6),
+                    "passed": bool(passed),
+                }
             else:
                 # 纯关键词召回：没有语义分可比，用关键词口径的独立门槛。
                 # 关键词分天然虚高（长文档命中词多），门槛因此定得更高。
@@ -1086,6 +1243,13 @@ class RAGPipeline:
                 )
                 best = max((h.score for h in keyword_hits), default=0.0)
                 passed = kw_min <= 0 or best >= kw_min
+                threshold_trace = {
+                    "applied": True,
+                    "mode": "keyword",
+                    "best_score": round(float(best), 6),
+                    "required": round(float(kw_min), 6),
+                    "passed": bool(passed),
+                }
             if not passed:
                 logger.info(
                     "检索最高分 %.3f 低于阈值 %.3f，按未命中处理（查询：%s）",
@@ -1093,7 +1257,20 @@ class RAGPipeline:
                     min_score if semantic_hits else kw_min,
                     norm_query[:50],
                 )
+                if trace is not None:
+                    trace["threshold"] = threshold_trace
+                    trace["final_candidate_count"] = 0
                 return []
+        elif trace is not None:
+            threshold_trace = {
+                "applied": False,
+                "mode": "disabled",
+                "best_score": round(max((h.score for h in hits), default=0.0), 6),
+                "required": 0.0,
+                "passed": bool(hits),
+            }
+        if trace is not None:
+            trace["threshold"] = threshold_trace
         # 截回调用方要的 K：全库打分只用来"发现"，不该整包塞进 prompt。
         #
         # ⚠️ 这里**必须按融合序截断，不能按 h.score 重排**。
@@ -1104,8 +1281,17 @@ class RAGPipeline:
         # 融合层已把名次写进 _fusion_rank，这里直接按原序（融合序）截断。
         if requested_k > 0 and len(hits) > requested_k:
             hits = hits[:requested_k]
+        before_neighbors = len(hits)
         # P0-4 small-to-big：命中块回填前后邻居，还原文脉（跨段因果题最吃这个）。
         hits = self._expand_with_neighbors(hits, where=where, allowed_groups=allowed_groups)
+        if trace is not None:
+            trace["neighbor_expansion"] = {
+                "enabled": bool(retrieval_cfg.get("neighbor_expand", True)),
+                "before": before_neighbors,
+                "after": len(hits),
+                "added": max(0, len(hits) - before_neighbors),
+            }
+            trace["final_candidate_count"] = len(hits)
         return hits
 
     def _expand_with_neighbors(
@@ -1353,15 +1539,11 @@ class RAGPipeline:
         return context_chunks
 
     # ------------------------------------------------------------------
-    def _structured_count_answer(self, question: str, hits: List[Hit]) -> Optional[RAGResult]:
-        """聚合统计类问题（"引用了多少文献"）的结构化直接作答。
-
-        分块检索 + 小参数量模型对"数条数"类问题不可靠：上下文只见列表
-        碎片，且正文引用角标 [1][2] 会诱导模型去数角标。入库时已对编号
-        条目小节（参考文献等）计算了可信条目数（metadata.entry_count），
-        此处直接以结构化元数据作答，绕过 LLM 生成。问题不含统计意图或
-        检索结果无条目注记时返回 None，走正常生成路径。
-        """
+    @staticmethod
+    def _structured_count_evidence(
+        question: str, hits: List[Hit]
+    ) -> Optional[tuple[Hit, int]]:
+        """Return the best metadata-backed entry-count candidate, if any."""
         if not hits or not is_aggregate_query(question or ""):
             return None
         cand: List[tuple] = []
@@ -1371,7 +1553,21 @@ class RAGPipeline:
                 cand.append((h, int(ec)))
         if not cand:
             return None
-        best, n = max(cand, key=lambda t: t[1])
+        return max(cand, key=lambda t: t[1])
+
+    def _structured_count_answer(self, question: str, hits: List[Hit]) -> Optional[RAGResult]:
+        """聚合统计类问题（"引用了多少文献"）的结构化直接作答。
+
+        分块检索 + 小参数量模型对"数条数"类问题不可靠：上下文只见列表
+        碎片，且正文引用角标 [1][2] 会诱导模型去数角标。入库时已对编号
+        条目小节（参考文献等）计算了可信条目数（metadata.entry_count），
+        此处直接以结构化元数据作答，绕过 LLM 生成。问题不含统计意图或
+        检索结果无条目注记时返回 None，走正常生成路径。
+        """
+        match = self._structured_count_evidence(question, hits)
+        if match is None:
+            return None
+        best, n = match
         md = best.metadata or {}
         prefix = str(md.get("chunk_prefix") or md.get("breadcrumb") or "")
         section = prefix.split("｜")[0].split(" > ")[-1].strip() or "编号条目列表"
@@ -1590,6 +1786,209 @@ class RAGPipeline:
         if getattr(self, "reranker", None) is not None:
             hits = self._rerank(normalize_query(question), hits, top_n=k)
         return hits
+
+    def inspect_retrieval(
+        self,
+        question: str,
+        top_k: Optional[int] = None,
+        where: Optional[Dict[str, Any]] = None,
+        allowed_groups: Optional[List[str]] = None,
+        include_hyde: bool = False,
+    ) -> Dict[str, Any]:
+        """Run the real retrieval path and return an explainable trace.
+
+        This mirrors ``retrieve()`` (normalisation, multi-query expansion, hybrid
+        recall, RRF, score/keyword gates, neighbour expansion and reranking) but
+        records what each stage produced. It never generates an answer and by
+        default skips optional HyDE query expansion, so a retrieval test has no
+        LLM generation cost and cannot create a false citation. ``include_hyde``
+        opts into the configured LLM-assisted expansion when an operator wants
+        to inspect that exact path. When the optional decision provider is
+        enabled, the same sufficiency check used by the answer path is reported.
+        """
+        started = time.perf_counter()
+        retrieval_cfg = self.config.get("retrieval", {}) or {}
+        raw_k = top_k if top_k is not None else retrieval_cfg.get("top_k", DEFAULT_TOP_K)
+        try:
+            k = max(1, min(50, int(raw_k or DEFAULT_TOP_K)))
+        except (TypeError, ValueError):
+            k = int(DEFAULT_TOP_K)
+        if getattr(self, "reranker", None) is not None:
+            initial_k = max(
+                k,
+                int(retrieval_cfg.get("rerank_candidates", k * 3) or k * 3),
+            )
+        else:
+            initial_k = k
+
+        trace: Dict[str, Any] = {}
+        retrieval_started = time.perf_counter()
+        pre_rerank_hits = self._retrieve(
+            question,
+            top_k=initial_k,
+            where=where,
+            allowed_groups=allowed_groups,
+            trace=trace,
+            allow_hyde=include_hyde,
+        )
+        retrieval_ms = round((time.perf_counter() - retrieval_started) * 1000, 2)
+        rerank_ms = 0.0
+        rerank_applied = bool(getattr(self, "reranker", None) is not None and pre_rerank_hits)
+        if rerank_applied:
+            rerank_started = time.perf_counter()
+            final_hits = self._rerank(
+                normalize_query(question), pre_rerank_hits, top_n=k
+            )
+            rerank_ms = round((time.perf_counter() - rerank_started) * 1000, 2)
+        else:
+            final_hits = list(pre_rerank_hits[:k])
+
+        sufficiency: Optional[bool] = None
+        if final_hits:
+            try:
+                sufficiency = self._assess_retrieval_sufficiency(question, final_hits)
+            except Exception as exc:  # noqa: BLE001 - diagnostics must stay read-only/advisory
+                logger.info("检索诊断的充分性检查失败（已忽略）: %s", exc)
+
+        answer_gate: Optional[Dict[str, Any]] = None
+        structured_match = (
+            self._structured_count_evidence(question, final_hits)
+            if final_hits and sufficiency is not False
+            else None
+        )
+        if structured_match is not None:
+            answer_gate = {
+                "mode": "structured",
+                "would_answer": True,
+                "reason": "structured_count",
+                "entry_count": int(structured_match[1]),
+            }
+        elif final_hits and sufficiency is not False and self._is_extractive_mode():
+            try:
+                rag_cfg = self.config.get("rag", {}) or {}
+                max_ctx = max(512, int(rag_cfg.get("max_context_tokens", 2048) or 2048))
+                context_chunks, _context_text = self._build_context(
+                    final_hits, max_chars=max_ctx * 2
+                )
+                gate = self._evaluate_extractive_gate(question, context_chunks)
+                evidence = gate["evidence"]
+                semantic_similarity = gate.get("semantic_similarity")
+                answer_gate = {
+                    "mode": "extractive",
+                    "would_answer": bool(gate["sufficient"]),
+                    "reason": gate["reason"],
+                    "query_terms": int(evidence.query_term_count),
+                    "best_term_hits": int(evidence.best_term_hits),
+                    "best_query_coverage": round(
+                        float(evidence.best_query_coverage), 6
+                    ),
+                    "min_query_coverage": round(
+                        float(gate["min_query_coverage"]), 6
+                    ),
+                    "semantic_similarity": (
+                        round(float(semantic_similarity), 6)
+                        if semantic_similarity is not None
+                        else None
+                    ),
+                    "semantic_threshold": round(
+                        float(gate["semantic_threshold"]), 6
+                    ),
+                }
+            except Exception as exc:  # noqa: BLE001 - advisory preview only
+                logger.info("摘录证据门预览失败（已忽略）: %s", exc)
+                answer_gate = {
+                    "mode": "extractive",
+                    "would_answer": None,
+                    "reason": "check_failed",
+                }
+
+        threshold = trace.get("threshold") or {}
+        reranker_dropped = max(0, len(pre_rerank_hits) - len(final_hits)) if rerank_applied else 0
+        if not final_hits:
+            if pre_rerank_hits and rerank_applied:
+                decision_code = "rerank_filtered"
+                decision_message = "初检有候选，但重排后均低于最低相关度门槛。"
+            elif threshold and threshold.get("passed") is False:
+                decision_code = "threshold_blocked"
+                decision_message = (
+                    f"最高{'语义' if threshold.get('mode') == 'semantic' else '关键词'}相关度 "
+                    f"{float(threshold.get('best_score') or 0):.3f} 低于门槛 "
+                    f"{float(threshold.get('required') or 0):.2f}，系统在生成前按未命中截断。"
+                )
+            else:
+                decision_code = "no_candidates"
+                decision_message = "各查询变体均未召回候选片段；请检查资料是否入库、权限范围或换一种问法。"
+            answerable = False
+        elif sufficiency is False:
+            decision_code = "insufficient_evidence"
+            decision_message = "检索到了片段，但充分性检查判定当前证据不足以回答问题。"
+            answerable = False
+        elif answer_gate is not None and answer_gate.get("would_answer") is False:
+            decision_code = "extractive_gate_blocked"
+            decision_message = (
+                "检索到了片段，但当前摘录模式的证据门槛未通过："
+                f"问题词面覆盖 {float(answer_gate.get('best_query_coverage') or 0):.0%}"
+                f"（要求 {float(answer_gate.get('min_query_coverage') or 0):.0%}），"
+                "实际回答会明确拒答。"
+            )
+            answerable = False
+        else:
+            decision_code = "evidence_ready"
+            decision_message = (
+                "问题命中结构化条目元数据，实际回答会直接按元数据计数并附来源。"
+                if answer_gate is not None and answer_gate.get("mode") == "structured"
+                else (
+                    "已找到可用证据，摘录模式的证据门槛已通过；最终回答仍会经过引用校验。"
+                    if answer_gate is not None and answer_gate.get("would_answer") is True
+                    else "已找到可用证据，可进入生成阶段；最终回答是否成立仍取决于生成与引用校验。"
+                )
+            )
+            answerable = True
+
+        distinct_sources = {
+            str((hit.metadata or {}).get("source") or hit.id)
+            for hit in final_hits
+        }
+        total_ms = round((time.perf_counter() - started) * 1000, 2)
+        return {
+            "query": question,
+            "normalized_query": normalize_query(question),
+            "summary": {
+                "requested_k": k,
+                "initial_k": initial_k,
+                "variant_count": int(trace.get("variant_count") or 0),
+                "pre_rerank_count": len(pre_rerank_hits),
+                "rerank_applied": rerank_applied,
+                "rerank_dropped": reranker_dropped,
+                "final_count": len(final_hits),
+                "distinct_sources": len(distinct_sources),
+                "hybrid_enabled": bool(trace.get("hybrid_enabled")),
+                "hyde_configured": bool(trace.get("hyde_configured")),
+                "hyde_applied": bool(
+                    trace.get("hyde_configured") and trace.get("hyde_allowed")
+                ),
+                "sufficiency": sufficiency,
+                "answer_gate_would_answer": (
+                    answer_gate.get("would_answer") if answer_gate else None
+                ),
+            },
+            "decision": {
+                "answerable": answerable,
+                "code": decision_code,
+                "message": decision_message,
+            },
+            "timings": {
+                "retrieval_ms": retrieval_ms,
+                "rerank_ms": rerank_ms,
+                "total_ms": total_ms,
+            },
+            "trace": trace,
+            "answer_gate": answer_gate,
+            "reranked": [
+                self._diagnostic_hit(hit, rank=index, text_limit=1200)
+                for index, hit in enumerate(final_hits, start=1)
+            ],
+        }
 
     # ------------------------------------------------------------------
     def _fulltext_expand_cfg(self) -> Dict[str, Any]:
@@ -2059,16 +2458,18 @@ class RAGPipeline:
         backend = str((self.config.get("llm") or {}).get("backend", "local"))
         return backend.strip().lower() in {"extractive", "none", "disabled"}
 
-    def _build_extractive_result(
+    def _evaluate_extractive_gate(
         self,
         question: str,
         context_chunks: List[Dict[str, Any]],
-        hits: List[Hit],
-    ) -> RAGResult:
-        """Create a cited answer from the strongest retrieved sentences."""
+    ) -> Dict[str, Any]:
+        """Shared evidence gate for extractive answers and retrieval tests.
+
+        Keeping one implementation means the diagnostics page explains the
+        exact same lexical-coverage / semantic-rescue decision that produces
+        the real cited answer, preventing drift between preview and result.
+        """
         extract_cfg = (self.config.get("rag") or {}).get("extractive") or {}
-        max_chunks = max(1, int(extract_cfg.get("max_chunks", 3)))
-        min_term_hits = max(0, int(extract_cfg.get("min_term_hits", 1)))
         min_query_coverage = min(
             1.0, max(0.0, float(extract_cfg.get("min_query_coverage", 0.22)))
         )
@@ -2076,9 +2477,7 @@ class RAGPipeline:
             1.0,
             max(-1.0, float(extract_cfg.get("semantic_rescue_threshold", 0.66))),
         )
-        semantic_candidates = max(
-            1, int(extract_cfg.get("semantic_candidates", 8))
-        )
+        semantic_candidates = max(1, int(extract_cfg.get("semantic_candidates", 8)))
         evidence = assess_extractive_evidence(
             question,
             context_chunks,
@@ -2101,6 +2500,31 @@ class RAGPipeline:
                 sufficiency_reason = "semantic_rescue"
             else:
                 sufficiency_reason = "insufficient_evidence"
+        return {
+            "extract_cfg": extract_cfg,
+            "evidence": evidence,
+            "sufficient": bool(sufficient),
+            "reason": sufficiency_reason,
+            "semantic_similarity": semantic_similarity,
+            "min_query_coverage": min_query_coverage,
+            "semantic_threshold": semantic_threshold,
+        }
+
+    def _build_extractive_result(
+        self,
+        question: str,
+        context_chunks: List[Dict[str, Any]],
+        hits: List[Hit],
+    ) -> RAGResult:
+        """Create a cited answer from the strongest retrieved sentences."""
+        gate = self._evaluate_extractive_gate(question, context_chunks)
+        extract_cfg = gate["extract_cfg"]
+        evidence = gate["evidence"]
+        sufficient = gate["sufficient"]
+        sufficiency_reason = gate["reason"]
+        semantic_similarity = gate["semantic_similarity"]
+        max_chunks = max(1, int(extract_cfg.get("max_chunks", 3)))
+        min_term_hits = max(0, int(extract_cfg.get("min_term_hits", 1)))
         # 传全部命中块给 build_extractive_answer：它内部按词面重叠重排后再截取
         # max_chunks，这样相关性兜底能看到所有检索结果，且选中的是「最相关」
         # 的块而不是「文档里排最前」的块。

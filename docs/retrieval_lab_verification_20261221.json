@@ -1,0 +1,83 @@
+{
+  "verified_at": "2026-12-21T11:04:31Z",
+  "environment": {
+    "python": "3.12.8",
+    "node": "24.20.0",
+    "llm_backend": "extractive",
+    "embedding_backend": "onnx",
+    "runtime_data_dir": ".e2e-runtime"
+  },
+  "automated": {
+    "pytest": {
+      "passed": 191,
+      "failed": 0
+    },
+    "playwright": {
+      "passed": 8,
+      "failed": 0,
+      "browser": "chromium",
+      "node": "24.20.0"
+    },
+    "ruff": "pass",
+    "compileall": "pass",
+    "javascript_syntax": "pass",
+    "git_diff_check": "pass"
+  },
+  "live_api": {
+    "endpoint": "POST /api/v1/retrieval/inspect",
+    "answerable_case": {
+      "query": "一线城市出差住宿标准是多少元？",
+      "decision_code": "evidence_ready",
+      "answerable": true,
+      "best_vector_score": 0.776541,
+      "matched_channels": ["vector", "keyword"],
+      "vector_rank": 0,
+      "keyword_rank": 0,
+      "answer_gate_mode": "extractive",
+      "answer_gate_would_answer": true,
+      "answer_gate_reason": "lexical_coverage",
+      "best_query_coverage": 0.75,
+      "min_query_coverage": 0.22
+    },
+    "blocked_case": {
+      "query": "火星基地的门票多少钱？",
+      "decision_code": "extractive_gate_blocked",
+      "answerable": false,
+      "retrieval_candidates": 2,
+      "best_vector_score": 0.436613,
+      "answer_gate_mode": "extractive",
+      "answer_gate_would_answer": false,
+      "answer_gate_reason": "insufficient_evidence",
+      "best_query_coverage": 0.0,
+      "semantic_similarity": 0.459947,
+      "semantic_threshold": 0.66
+    }
+  },
+  "ui": {
+    "page_errors": 0,
+    "mobile_viewport": "390x844",
+    "mobile_layout": {
+      "viewport_width": 390,
+      "document_scroll_width": 390,
+      "result_client_width": 340,
+      "result_scroll_width": 340,
+      "modal_left": 10,
+      "modal_right": 380,
+      "hit_count": 2
+    },
+    "desktop_layout": {
+      "viewport_width": 1440,
+      "document_scroll_width": 1440,
+      "result_client_width": 782,
+      "result_scroll_width": 782,
+      "modal_left": 230,
+      "modal_right": 1210,
+      "hit_count": 2
+    },
+    "screenshots": [
+      "docs/assets/retrieval_lab_desktop_20261221.png",
+      "docs/assets/retrieval_lab_blocked_20261221.png",
+      "docs/assets/retrieval_lab_mobile_20261221.png"
+    ]
+  }
+}

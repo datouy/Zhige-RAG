@@ -5022,7 +5022,7 @@ class ChatApp {
     }
 
     async openAdminTab(tab) {
-        const validTabs = new Set(["overview", "quality", "team", "audit", "eval", "backup"]);
+        const validTabs = new Set(["overview", "quality", "retrieval", "team", "audit", "eval", "backup"]);
         this.adminTab = validTabs.has(tab) ? tab : "overview";
         this.el["admin-tabs"]?.querySelectorAll("[data-admin-tab]").forEach((button) => {
             button.setAttribute("aria-selected", String(button.dataset.adminTab === this.adminTab));
@@ -5035,6 +5035,8 @@ class ChatApp {
                 this.renderAdminOverview(await this.api("/admin/overview"));
             } else if (this.adminTab === "quality") {
                 this.renderAdminQuality(await this.api("/admin/quality"));
+            } else if (this.adminTab === "retrieval") {
+                this.renderAdminRetrieval();
             } else if (this.adminTab === "team") {
                 await this.loadAdminTeam();
             } else if (this.adminTab === "audit") {
@@ -5133,6 +5135,234 @@ class ChatApp {
                 </div>
             </div>
         </section>`;
+    }
+
+    renderAdminRetrieval() {
+        const content = this.el["admin-content"];
+        const kbs = Array.isArray(this.knowledgeBases) ? this.knowledgeBases : [];
+        const selectedKbId = this.currentKb?.id || kbs[0]?.id || "";
+        const kbOptions = kbs.length
+            ? kbs.map((kb) => `<option value="${this.esc(kb.id)}" ${kb.id === selectedKbId ? "selected" : ""}>${this.esc(kb.name)}${kb.is_default ? " · 默认" : ""}</option>`).join("")
+            : '<option value="">默认知识库</option>';
+        content.innerHTML = `<section class="admin-section retrieval-lab">
+            ${this.adminHeading("检索调试台", "预演真实问答的检索链路：查询改写、混合召回、RRF 融合、门槛与重排。不生成回答，默认跳过 HyDE 模型扩展，不产生额外模型调用。")}
+            <form id="retrieval-lab-form" class="retrieval-form">
+                <label class="form-label" for="retrieval-lab-query">测试问题</label>
+                <textarea id="retrieval-lab-query" class="form-control" rows="2" maxlength="2000" placeholder="例如：出差住宿标准是多少？" required></textarea>
+                <div class="retrieval-controls">
+                    <label class="retrieval-control"><span>知识库</span><select id="retrieval-lab-kb" class="form-control">${kbOptions}</select></label>
+                    <label class="retrieval-control"><span>证据数</span><select id="retrieval-lab-topk" class="form-control"><option value="4">4 条</option><option value="8" selected>8 条</option><option value="12">12 条</option></select></label>
+                    <button id="retrieval-lab-submit" class="btn btn-primary btn-sm" type="submit">运行诊断</button>
+                </div>
+            </form>
+            <div id="retrieval-lab-result" class="retrieval-result" aria-live="polite">
+                <div class="admin-empty">输入一个真实业务问题，查看每路召回命中了什么、为什么被保留或拦截。</div>
+            </div>
+        </section>`;
+        content.querySelector("#retrieval-lab-form")?.addEventListener("submit", (event) => {
+            event.preventDefault();
+            this.runRetrievalInspection();
+        });
+    }
+
+    async runRetrievalInspection() {
+        const queryInput = this.el["admin-content"]?.querySelector("#retrieval-lab-query");
+        const kbSelect = this.el["admin-content"]?.querySelector("#retrieval-lab-kb");
+        const topKSelect = this.el["admin-content"]?.querySelector("#retrieval-lab-topk");
+        const button = this.el["admin-content"]?.querySelector("#retrieval-lab-submit");
+        const result = this.el["admin-content"]?.querySelector("#retrieval-lab-result");
+        if (!queryInput || !result) return;
+        const query = queryInput.value.trim();
+        if (!query) {
+            this.showAlert("请输入要诊断的检索问题", "error");
+            queryInput.focus();
+            return;
+        }
+        this.retrievalLastQuery = query;
+        if (button) {
+            button.disabled = true;
+            button.textContent = "诊断中";
+        }
+        result.innerHTML = '<div class="admin-empty">正在运行真实检索链路</div>';
+        try {
+            const data = await this.api("/retrieval/inspect", {
+                method: "POST",
+                body: {
+                    query,
+                    kb_id: kbSelect?.value || null,
+                    top_k: Number(topKSelect?.value || 8),
+                },
+            });
+            this.renderRetrievalInspection(data);
+        } catch (error) {
+            result.innerHTML = `<div class="admin-empty">诊断失败：${this.esc(error.message)}</div>`;
+        } finally {
+            if (button) {
+                button.disabled = false;
+                button.textContent = "运行诊断";
+            }
+        }
+    }
+
+    retrievalTraceMarkup(data) {
+        const trace = data.trace || {};
+        const summary = data.summary || {};
+        const strategy = data.strategy || {};
+        const variants = Array.isArray(trace.variants) ? trace.variants : [];
+        const variantResults = Array.isArray(trace.variant_results) ? trace.variant_results : [];
+        const threshold = trace.threshold || {};
+        const neighbor = trace.neighbor_expansion || {};
+        const fusion = trace.fusion || {};
+        const fmt = (value, digits = 3) => Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : "—";
+        const channelText = (hit) => {
+            const channels = Array.isArray(hit.matched_channels) ? hit.matched_channels : [];
+            return channels.map((channel) => channel === "vector" ? "向量" : channel === "keyword" ? "关键词" : channel).join(" + ") || "—";
+        };
+        const miniHit = (hit) => `<div class="retrieval-mini-hit">
+            <span class="retrieval-mini-rank">#${this.esc(hit.rank)}</span>
+            <span class="retrieval-mini-title">${this.esc(hit.title || hit.source || "资料")}</span>
+            <span class="status-pill">${this.esc(channelText(hit))}</span>
+            <span class="retrieval-mini-score">${fmt(hit.score)}</span>
+        </div>`;
+        const variantRows = variantResults.length ? variantResults.map((item, index) => `<details class="retrieval-variant" ${index === 0 ? "open" : ""}>
+            <summary><span class="retrieval-stage-index">变体 ${index + 1}</span><span class="retrieval-variant-query">${this.esc(item.query)}</span><span class="status-pill info">${Number(item.hit_count || 0)} 条</span></summary>
+            ${Array.isArray(item.top_hits) && item.top_hits.length ? item.top_hits.map(miniHit).join("") : '<div class="retrieval-mini-empty">这一路没有召回</div>'}
+        </details>`).join("") : '<div class="retrieval-mini-empty">没有查询变体记录</div>';
+        const fusionRows = Array.isArray(fusion.top_hits) && fusion.top_hits.length
+            ? fusion.top_hits.slice(0, 3).map(miniHit).join("")
+            : '<div class="retrieval-mini-empty">没有融合候选</div>';
+        const thresholdText = threshold.applied
+            ? `${threshold.mode === "keyword" ? "关键词门槛" : "语义门槛"}：最高 ${fmt(threshold.best_score)} / 要求 ${fmt(threshold.required, 2)}，${threshold.passed ? "通过" : "拦截"}`
+            : "未启用最低分门槛";
+        const neighborText = neighbor.enabled === false
+            ? "已关闭邻块扩展"
+            : `${Number(neighbor.before || 0)} 条 → ${Number(neighbor.after || 0)} 条${Number(neighbor.added || 0) > 0 ? `（补入 ${Number(neighbor.added)} 条邻块）` : ""}`;
+        const sufficiencyText = summary.sufficiency === true
+            ? "充分"
+            : summary.sufficiency === false
+                ? "证据不足"
+                : "未启用或无需判定";
+        const gate = data.answer_gate || null;
+        const gateAvailable = Boolean(gate && gate.would_answer !== null && gate.would_answer !== undefined);
+        const gatePassed = gateAvailable && gate.would_answer === true;
+        const gateReason = {
+            lexical_coverage: "问题词面覆盖达到摘录门槛",
+            semantic_rescue: "词面覆盖不足，但语义补判达到门槛",
+            insufficient_evidence: "词面覆盖与语义补判都未达到摘录门槛",
+            semantic_rescue_unavailable: "词面覆盖不足，且语义补判不可用",
+            check_failed: "摘录证据门检查失败，按保守策略不回显通过",
+        }[gate?.reason] || gate?.reason || "";
+        const gateText = gate?.mode === "structured"
+            ? `命中结构化条目计数（${Number(gate.entry_count || 0)} 条），实际回答会直接按元数据作答。`
+            : gateAvailable
+            ? `摘录证据门${gatePassed ? "通过" : "拦截"}：词面覆盖 ${Math.round(Number(gate.best_query_coverage || 0) * 100)}%（要求 ${Math.round(Number(gate.min_query_coverage || 0) * 100)}%）${gate.semantic_similarity !== null && gate.semantic_similarity !== undefined ? `，语义补判 ${fmt(gate.semantic_similarity)}（要求 ${fmt(gate.semantic_threshold, 2)}）` : ""}；${gateReason}。`
+            : gate?.reason === "check_failed"
+                ? "摘录证据门检查失败；这不是“通过”，实际回答会按保守策略处理。"
+                : "当前为生成模式，不作摘录词面拦截；最终答案仍会经过引用与事实校验。";
+        const strategyPills = [
+            ["混合检索", Boolean(summary.hybrid_enabled)],
+            ["多路召回", Boolean(strategy.multiquery_enabled)],
+            ["复杂问拆解", Boolean(strategy.complex_query_expansion)],
+            ["邻块扩展", Boolean(strategy.neighbor_expand)],
+            ["重排", Boolean(summary.rerank_applied)],
+        ].map(([label, enabled]) => `<span class="status-pill ${enabled ? "ok" : ""}">${label} · ${enabled ? "开" : "关"}</span>`).join("");
+        return `<div class="retrieval-strategies">${strategyPills}</div>
+        <div class="retrieval-stages">
+            <details class="retrieval-stage" open>
+                <summary><span class="retrieval-stage-index">1</span><strong>查询改写</strong><span class="status-pill">${variants.length} 路</span></summary>
+                <div class="retrieval-variant-list">${variantRows}</div>
+            </details>
+            <details class="retrieval-stage">
+                <summary><span class="retrieval-stage-index">2</span><strong>RRF 融合</strong><span class="status-pill info">${Number(fusion.fused_count || 0)} 个候选</span></summary>
+                <div class="retrieval-mini-list">${fusionRows}</div>
+            </details>
+            <details class="retrieval-stage" ${threshold.passed === false ? "open" : ""}>
+                <summary><span class="retrieval-stage-index">3</span><strong>相关度门槛</strong><span class="status-pill ${threshold.applied && threshold.passed === false ? "bad" : threshold.applied ? "ok" : ""}">${threshold.applied ? (threshold.passed ? "通过" : "拦截") : "关闭"}</span></summary>
+                <p class="retrieval-stage-note">${this.esc(thresholdText)}</p>
+            </details>
+            <details class="retrieval-stage">
+                <summary><span class="retrieval-stage-index">4</span><strong>邻块扩展</strong><span class="status-pill">${Number(neighbor.after || 0)} 条</span></summary>
+                <p class="retrieval-stage-note">${this.esc(neighborText)}</p>
+            </details>
+            <details class="retrieval-stage">
+                <summary><span class="retrieval-stage-index">5</span><strong>重排与检索充分性</strong><span class="status-pill ${summary.rerank_applied ? "ok" : ""}">${summary.rerank_applied ? "已重排" : "未重排"}</span></summary>
+                <p class="retrieval-stage-note">初检 ${Number(summary.pre_rerank_count || 0)} 条 → 最终 ${Number(summary.final_count || 0)} 条${Number(summary.rerank_dropped || 0) > 0 ? `，重排过滤 ${Number(summary.rerank_dropped)} 条` : ""}；充分性检查：${this.esc(sufficiencyText)}。</p>
+            </details>
+            <details class="retrieval-stage" ${gateAvailable && !gatePassed ? "open" : ""}>
+                <summary><span class="retrieval-stage-index">6</span><strong>回答前证据门</strong><span class="status-pill ${gateAvailable ? (gatePassed ? "ok" : "bad") : ""}">${gateAvailable ? (gatePassed ? "通过" : "拦截") : "不适用"}</span></summary>
+                <p class="retrieval-stage-note">${this.esc(gateText)}</p>
+            </details>
+        </div>`;
+    }
+
+    renderRetrievalInspection(data) {
+        const box = this.el["admin-content"]?.querySelector("#retrieval-lab-result");
+        if (!box) return;
+        const summary = data.summary || {};
+        const decision = data.decision || {};
+        const timings = data.timings || {};
+        const hits = Array.isArray(data.reranked) ? data.reranked : [];
+        const fmt = (value, digits = 3) => Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : "—";
+        const hitMarkup = hits.map((hit) => {
+            const channelBadges = [];
+            if (hit.vector_rank !== null && hit.vector_rank !== undefined) {
+                channelBadges.push(`<span class="status-pill info">向量 #${Number(hit.vector_rank) + 1} · ${fmt(hit.vector_score)}</span>`);
+            }
+            if (hit.keyword_rank !== null && hit.keyword_rank !== undefined) {
+                channelBadges.push(`<span class="status-pill warn">关键词 #${Number(hit.keyword_rank) + 1} · ${fmt(hit.keyword_score)}</span>`);
+            }
+            if (hit.rerank_score !== null && hit.rerank_score !== undefined) {
+                channelBadges.push(`<span class="status-pill ok">重排 · ${fmt(hit.rerank_score)}</span>`);
+            }
+            if (hit.source_diversity_guard) {
+                channelBadges.push('<span class="status-pill">来源多样性保底</span>');
+            }
+            const location = [
+                hit.source,
+                hit.page !== null && hit.page !== undefined && hit.page !== "" ? `第 ${hit.page} 页/节` : "",
+                hit.section || "",
+            ].filter(Boolean).join(" · ");
+            return `<article class="retrieval-hit">
+                <div class="retrieval-hit-head">
+                    <div class="retrieval-hit-title"><span class="retrieval-hit-rank">${Number(hit.rank || 0)}</span><strong>${this.esc(hit.title || hit.source || "资料")}</strong></div>
+                    <span class="retrieval-hit-score">${fmt(hit.rerank_score ?? hit.score)}</span>
+                </div>
+                <div class="retrieval-hit-meta">${this.esc(location || "来源未标注")}${hit.fusion_rank !== null && hit.fusion_rank !== undefined ? ` · RRF #${Number(hit.fusion_rank) + 1}` : ""}</div>
+                <div class="retrieval-hit-channels">${channelBadges.join("") || '<span class="status-pill">直接召回</span>'}</div>
+                <p class="retrieval-excerpt">${this.esc(hit.text || "")}${hit.text_truncated ? "…" : ""}</p>
+            </article>`;
+        }).join("");
+        const decisionClass = decision.answerable ? "ok" : "warn";
+        const decisionLabel = decision.answerable ? "进入回答阶段" : "已提前拦截";
+        box.innerHTML = `<div class="retrieval-summary-card">
+            <div class="retrieval-decision">
+                <div>
+                    <span class="status-pill ${decisionClass}">${decisionLabel}</span>
+                    <h4>${this.esc(decision.message || "未返回诊断结论")}</h4>
+                    <p>问题：${this.esc(data.query || this.retrievalLastQuery || "")} · 知识库：${this.esc(data.kb?.name || "默认")}</p>
+                </div>
+                <span class="retrieval-total-time">${this.esc(this.durationLabel(timings.total_ms))}</span>
+            </div>
+            <div class="metric-grid retrieval-metrics">
+                ${this.adminMetric("查询变体", Number(summary.variant_count || 0))}
+                ${this.adminMetric("初检候选", Number(summary.pre_rerank_count || 0))}
+                ${this.adminMetric("最终证据", Number(summary.final_count || 0))}
+                ${this.adminMetric("命中来源", Number(summary.distinct_sources || 0))}
+            </div>
+        </div>
+        ${this.retrievalTraceMarkup(data)}
+        ${this.conflictMarkup(data.conflicts || [])}
+        <div class="retrieval-final-head">
+            <div><h4>最终证据</h4><p>按最终上下文顺序展示；每条标明来自向量路、关键词路还是重排结果。</p></div>
+            <button class="btn btn-secondary btn-sm" type="button" data-retrieval-ask>用这个问题去问答</button>
+        </div>
+        <div class="retrieval-hit-list">${hitMarkup || `<div class="admin-empty">${this.esc(decision.message || "没有可展示的证据片段")}</div>`}</div>`;
+        box.querySelector("[data-retrieval-ask]")?.addEventListener("click", () => {
+            this.closeAllModals();
+            this.el["chat-input"].value = data.query || this.retrievalLastQuery || "";
+            this.el["chat-input"].focus();
+            this.el["chat-input"].dispatchEvent(new Event("input"));
+        });
     }
 
     renderAdminQuality(data) {

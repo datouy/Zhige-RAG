@@ -1195,6 +1195,11 @@ class ChromaStore(BaseVectorStore):
         0.90 压过了真正相关片段的 0.55。让它只做召回补充，才不至于颠倒是非。
         """
         vec_by_id = {h.id: h for h in vector_hits}
+        # 诊断信息：保留两路召回各自的原始名次与分数，便于检索调试台解释
+        # “为什么这条排在这里”。这些字段只用于观测，不改变融合与排序逻辑。
+        vector_info: Dict[str, Tuple[int, float]] = {
+            h.id: (rank, float(h.score)) for rank, h in enumerate(vector_hits)
+        }
         rrf: Dict[str, float] = {}
         RRF_K = 60
 
@@ -1203,10 +1208,12 @@ class ChromaStore(BaseVectorStore):
 
         bm = self._ensure_bm25()
         bm_score: Dict[str, float] = {}
+        keyword_info: Dict[str, Tuple[int, float]] = {}
         for rank, (cid, s) in enumerate(
             bm.search(query_text, top_k=self.hybrid_fetch_k, where=where)
         ):
             bm_score[cid] = s
+            keyword_info[cid] = (rank, float(s))
             rrf[cid] = rrf.get(cid, 0.0) + self.hybrid_bm25_weight / (RRF_K + rank + 1)
 
         if not rrf:
@@ -1216,12 +1223,32 @@ class ChromaStore(BaseVectorStore):
 
         hits: List[Hit] = []
         for rank, cid in enumerate(fused_ids):
+            vector_rank = vector_info.get(cid)
+            keyword_rank = keyword_info.get(cid)
+            matched_channels = [
+                name
+                for name, entry in (("vector", vector_rank), ("keyword", keyword_rank))
+                if entry is not None
+            ]
+            provenance = {
+                "_vector_rank": vector_rank[0] if vector_rank else None,
+                "_vector_score": round(vector_rank[1], 6) if vector_rank else None,
+                "_keyword_rank": keyword_rank[0] if keyword_rank else None,
+                "_keyword_raw_score": round(keyword_rank[1], 6) if keyword_rank else None,
+                "_keyword_score": (
+                    round(keyword_rank[1] / (1.0 + keyword_rank[1]), 6)
+                    if keyword_rank and keyword_rank[1] > 0
+                    else None
+                ),
+                "_matched_channels": matched_channels,
+            }
             if cid in vec_by_id:
                 h = vec_by_id[cid]
                 md = dict(h.metadata or {})
                 md["_fusion_rank"] = rank
                 md["_fusion_score"] = float(rrf[cid])
                 md.setdefault("_score_kind", "vector")
+                md.update(provenance)
                 hits.append(Hit(id=h.id, text=h.text, score=h.score, metadata=md))
                 continue
             rec = bm.get_by_id(cid)
@@ -1233,6 +1260,7 @@ class ChromaStore(BaseVectorStore):
             md["_score_kind"] = "keyword"
             md["_fusion_rank"] = rank
             md["_fusion_score"] = float(rrf[cid])
+            md.update(provenance)
             hits.append(
                 Hit(
                     id=cid,

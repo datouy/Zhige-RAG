@@ -1093,8 +1093,135 @@ async def search_documents(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("检索失败: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.exception("检索失败: %s", exc)
+        raise HTTPException(status_code=500, detail="检索失败，请稍后重试") from exc
+
+
+# =========================== Retrieval diagnostics ===========================
+class RetrievalInspectBody(BaseModel):
+    """POST /api/v1/retrieval/inspect 请求体。"""
+
+    query: str = Field(..., min_length=1, max_length=2000, description="要诊断的检索问题")
+    kb_id: Optional[str] = Field(None, description="目标知识库；缺省为当前用户默认知识库")
+    top_k: Optional[int] = Field(
+        None, ge=1, le=20, description="期望返回的证据数；缺省使用服务端检索配置"
+    )
+    include_hyde: bool = Field(
+        False,
+        description="是否执行可选的 HyDE 假设段落查询扩展；默认关闭以避免额外模型调用",
+    )
+
+
+@router.post("/api/v1/retrieval/inspect", tags=["检索诊断"])
+@limiter.limit("60/minute")
+async def inspect_retrieval_endpoint(
+    request: Request,
+    body: RetrievalInspectBody,
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Run the real retrieval path and explain each ranking stage.
+
+    This endpoint never calls answer generation. It is intended for knowledge
+    managers tuning chunking, hybrid weights, thresholds and rerankers, and for
+    support staff answering "why did the assistant not find this document?".
+    Authentication, knowledge-base role checks, ACL and status filters are the
+    same as ``/api/v1/chat``; the tenant search quota is charged as well.
+    """
+    started = time.perf_counter()
+    user = current_user
+    query = (body.query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="检索问题不能为空")
+    try:
+        cfg = get_runtime_config()
+        kb = _resolve_kb(user, cfg, body.kb_id, quota_scope="search")
+        pipeline = get_runtime_pipeline(user.id, kb)
+        retrieval_cfg = cfg.get("retrieval", {}) or {}
+        allowed_groups = (
+            _allowed_groups(user)
+            if retrieval_cfg.get("acl_filter", True)
+            else None
+        )
+
+        def _run_inspection() -> Dict[str, Any]:
+            from src.conflict_detection import detect_conflicts
+
+            payload = pipeline.inspect_retrieval(
+                query,
+                top_k=body.top_k,
+                allowed_groups=allowed_groups,
+                include_hyde=body.include_hyde,
+            )
+            evidence = [
+                {
+                    "id": item["id"],
+                    "text": item.get("text") or "",
+                    "metadata": {
+                        "title": item.get("title"),
+                        "source": item.get("source"),
+                        "page": item.get("page"),
+                        "section": item.get("section"),
+                        "kb_id": kb["id"],
+                        "kb_name": kb["name"],
+                    },
+                }
+                for item in payload.get("reranked", [])
+            ]
+            payload["conflicts"] = detect_conflicts(evidence)
+            payload["kb"] = {
+                "id": kb["id"],
+                "name": kb["name"],
+                "access_role": kb.get("access_role"),
+            }
+            payload["strategy"] = {
+                "hybrid_enabled": bool(
+                    retrieval_cfg.get("hybrid_enabled", True)
+                )
+                and bool(
+                    (cfg.get("vector_store", {}).get("hybrid", {}) or {}).get(
+                        "enabled", False
+                    )
+                ),
+                "multiquery_enabled": bool(
+                    retrieval_cfg.get("multiquery_enabled", True)
+                ),
+                "complex_query_expansion": bool(
+                    retrieval_cfg.get("complex_query_expansion", True)
+                ),
+                "neighbor_expand": bool(
+                    retrieval_cfg.get("neighbor_expand", True)
+                ),
+                "reranker_configured": bool(
+                    (cfg.get("reranker", {}) or {}).get("enabled", False)
+                ),
+                "min_score": float(retrieval_cfg.get("min_score", 0.15) or 0.0),
+                "keyword_min_score": float(
+                    retrieval_cfg.get("keyword_min_score", 0.60) or 0.0
+                ),
+            }
+            return payload
+
+        payload = await run_in_threadpool(_run_inspection)
+        metrics_collector.record_request(
+            "POST",
+            "/api/v1/retrieval/inspect",
+            200,
+            time.perf_counter() - started,
+        )
+        return payload
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - do not leak internal storage details
+        logger.exception("检索诊断失败: %s", exc)
+        metrics_collector.record_request(
+            "POST",
+            "/api/v1/retrieval/inspect",
+            500,
+            time.perf_counter() - started,
+        )
+        raise HTTPException(
+            status_code=500, detail="检索诊断失败，请检查知识库配置后重试"
+        ) from exc
 
 
 # =========================== Sync Chat ===========================
