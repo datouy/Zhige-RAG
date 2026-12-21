@@ -24,6 +24,7 @@ from sqlalchemy import (
     Float,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -572,3 +573,80 @@ class IngestWorkerHeartbeat(Base):
 
     worker_id = Column(String(160), primary_key=True)
     updated_at = Column(Float, nullable=False, index=True)
+
+
+# ======================== 统一 PostgreSQL 存储 ========================
+
+class StoredDocumentBlob(Base):
+    """原始文档字节及其生命周期状态。
+
+    ``pending`` 行由上传请求创建，只有与向量、台账、版本和知识库统计在同一个
+    数据库事务里激活后才成为 ``active``。这避免了旧索引仍可检索时，原文已经被
+    新上传覆盖的错配。历史版本保留为 ``superseded``，由显式清理任务回收。
+    """
+
+    __tablename__ = "stored_document_blobs"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String(36), nullable=False, index=True)
+    kb_id = Column(String(36), nullable=False, index=True)
+    source = Column(String(1024), nullable=False, index=True)
+    original_name = Column(String(1024), default="", nullable=False)
+    content_type = Column(String(255), nullable=True)
+    sha256 = Column(String(64), nullable=False, index=True)
+    size_bytes = Column(Integer, nullable=False, default=0)
+    content = Column(LargeBinary, nullable=False)
+    # pending / active / superseded / orphaned
+    status = Column(String(20), default="pending", nullable=False, index=True)
+    document_id = Column(String(36), nullable=True, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_document_blob_lookup", "user_id", "kb_id", "source", "status"),
+    )
+
+
+class KGEntityRecord(Base):
+    """共享关系数据库中的知识图谱实体。"""
+
+    __tablename__ = "kg_entities"
+
+    tenant_id = Column(String(64), primary_key=True)
+    name = Column(String(512), primary_key=True)
+    entity_type = Column(String(64), default="Other", nullable=False)
+    description = Column(Text, default="", nullable=False)
+    aliases_json = Column(Text, default="[]", nullable=False)
+    attributes_json = Column(Text, default="{}", nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class KGRelationRecord(Base):
+    """共享关系数据库中的知识图谱关系。"""
+
+    __tablename__ = "kg_relations"
+
+    tenant_id = Column(String(64), primary_key=True)
+    source_name = Column(String(512), primary_key=True)
+    target_name = Column(String(512), primary_key=True)
+    relation_type = Column(String(128), primary_key=True)
+    description = Column(Text, default="", nullable=False)
+    weight = Column(Float, default=1.0, nullable=False)
+    attributes_json = Column(Text, default="{}", nullable=False)
+    source_doc = Column(String(1024), default="", nullable=False)
+    confidence = Column(Float, default=1.0, nullable=False)
+    chunk_id = Column(String(128), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_kg_relations_tenant_source", "tenant_id", "source_name"),
+        Index("ix_kg_relations_tenant_target", "tenant_id", "target_name"),
+    )

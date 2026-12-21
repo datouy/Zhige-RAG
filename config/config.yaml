@@ -230,8 +230,8 @@ embedding:
 
 # ------------------ 向量数据库 ------------------
 vector_store:
-  backend: "chroma"  # chroma | pgvector（pgvector需配pgvector_dsn并安装psycopg+pgvector扩展）
-  pgvector_dsn: ""   # 如 postgresql://user:pass@localhost:5432/zhige
+  backend: "chroma"  # chroma（本地兼容）| pgvector（与主库共用 DATABASE_URL，需安装 pgvector 扩展）
+  pgvector_dsn: ""   # 可选：仅用于校验与主 DATABASE_URL 是同一库，留空即使用主库
   collection_name: "chinese_rag_kb"
   persist_directory: "data/chroma_db"
   distance_fn: "cosine"
@@ -250,6 +250,12 @@ vector_store:
     # 压过真正相关片段的 0.55，并把无关文档顶进引用列表）。
     # 0.5 = 关键词只做召回补充，不压过语义相似度；设为 1.0 恢复旧的等权融合。
     bm25_weight: 0.5
+
+# ------------------ 原始文件存储 ------------------
+raw_storage:
+  # local：沿用 paths.raw_docs 本地目录；postgres：原文进入主数据库
+  # stored_document_blobs，与向量/台账/版本在同一事务中激活。
+  backend: "local"
 
 # ------------------ 数据层质量管线 ------------------
 data_quality:

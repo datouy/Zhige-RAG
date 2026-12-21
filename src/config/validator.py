@@ -116,6 +116,22 @@ class VectorStoreConfig(_StrictModel):
         return v
 
 
+class RawStorageConfig(_StrictModel):
+    """原始文件存储配置：本地目录或主 PostgreSQL 数据库。"""
+
+    backend: str = Field("local", description="原始文件存储后端: local | postgres")
+
+    @field_validator("backend")
+    @classmethod
+    def validate_backend(cls, value: str) -> str:
+        normalized = str(value or "local").strip().lower()
+        if normalized in {"postgres", "postgresql", "database", "db", "sql"}:
+            return "postgres"
+        if normalized in {"local", "file", "filesystem", ""}:
+            return "local"
+        raise ValueError("raw_storage.backend 必须是 local 或 postgres")
+
+
 # ======================== RAG 配置 ========================
 
 class RAGConfig(_StrictModel):
@@ -401,6 +417,7 @@ class ConfigSchema(_StrictModel):
     text_splitter: TextSplitterConfig = Field(default_factory=TextSplitterConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     vector_store: VectorStoreConfig = Field(default_factory=VectorStoreConfig)
+    raw_storage: RawStorageConfig = Field(default_factory=RawStorageConfig)
     data_quality: Dict[str, Any] = Field(default_factory=dict)
     governance: Dict[str, Any] = Field(default_factory=dict)
     versions: Dict[str, Any] = Field(default_factory=dict)

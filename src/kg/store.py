@@ -6,9 +6,10 @@ import json
 import sqlite3
 import threading
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from src.kg.schema import Entity, Relation
 
@@ -35,6 +36,23 @@ class KGStore(ABC):
     @abstractmethod
     def get_relations(self, entity_name: str, direction: str = "both") -> List[Relation]:
         """Get relations for an entity."""
+
+    def list_entities(
+        self, *, entity_type: Optional[str] = None, limit: int = 50
+    ) -> List[Entity]:
+        """List entities for API pagination/filtering."""
+        raise NotImplementedError
+
+    def list_relations(
+        self,
+        *,
+        source: Optional[str] = None,
+        target: Optional[str] = None,
+        relation_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Relation]:
+        """List relations with optional endpoint/type filters."""
+        raise NotImplementedError
 
     @abstractmethod
     def query_cypher(self, cypher: str, params: Optional[Dict] = None) -> List[Dict]:
@@ -263,6 +281,34 @@ class SQLiteGraphStore(KGStore):
                 for r in rows
             ]
 
+    def list_entities(
+        self, *, entity_type: Optional[str] = None, limit: int = 50
+    ) -> List[Entity]:
+        with self._lock:
+            cur = self._conn.cursor()
+            if entity_type:
+                cur.execute(
+                    "SELECT name, type, description, aliases, attributes "
+                    "FROM entities WHERE type = ? ORDER BY name ASC LIMIT ?",
+                    (entity_type, max(1, int(limit))),
+                )
+            else:
+                cur.execute(
+                    "SELECT name, type, description, aliases, attributes "
+                    "FROM entities ORDER BY name ASC LIMIT ?",
+                    (max(1, int(limit)),),
+                )
+            return [
+                Entity(
+                    name=row[0],
+                    type=row[1] or "Other",
+                    description=row[2] or "",
+                    aliases=json.loads(row[3] or "[]"),
+                    attributes=json.loads(row[4] or "{}"),
+                )
+                for row in cur.fetchall()
+            ]
+
     def get_relations(self, entity_name: str, direction: str = "both") -> List[Relation]:
         with self._lock:
             cur = self._conn.cursor()
@@ -290,6 +336,57 @@ class SQLiteGraphStore(KGStore):
                         type=r[2] or "",
                         description=r[3] or "",
                         weight=float(r[4] or 1.0),
+                        attributes=attrs,
+                    )
+                )
+            return out
+
+    def list_relations(
+        self,
+        *,
+        source: Optional[str] = None,
+        target: Optional[str] = None,
+        relation_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Relation]:
+        clauses = ["1=1"]
+        params: List[Any] = []
+        if source:
+            clauses.append("source = ?")
+            params.append(source)
+        if target:
+            clauses.append("target = ?")
+            params.append(target)
+        if relation_type:
+            clauses.append("type = ?")
+            params.append(relation_type)
+        params.append(max(1, int(limit)))
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute(
+                "SELECT source, target, type, description, weight, attributes, "
+                "source_doc, confidence, chunk_id FROM relations WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY source, target, type LIMIT ?",
+                params,
+            )
+            out: List[Relation] = []
+            for row in cur.fetchall():
+                attrs = json.loads(row[5] or "{}")
+                attrs.update(
+                    {
+                        "source_doc": row[6] or "",
+                        "confidence": float(row[7] or 1.0),
+                        "chunk_id": row[8],
+                    }
+                )
+                out.append(
+                    Relation(
+                        source=row[0],
+                        target=row[1],
+                        type=row[2] or "",
+                        description=row[3] or "",
+                        weight=float(row[4] or 1.0),
                         attributes=attrs,
                     )
                 )
@@ -532,6 +629,73 @@ class Neo4jStore(KGStore):
 
             return [_to_rel(rec) for rec in out_records] + [_to_rel(rec) for rec in in_records]
 
+    def list_entities(
+        self, *, entity_type: Optional[str] = None, limit: int = 50
+    ) -> List[Entity]:
+        with self._session() as session:
+            records = session.run(
+                "MATCH (n:Entity) WHERE $entity_type IS NULL OR n.type = $entity_type "
+                "RETURN n.name AS name, n.type AS type, n.description AS description, "
+                "n.aliases AS aliases, n.attributes AS attributes "
+                "ORDER BY n.name LIMIT $limit",
+                {
+                    "entity_type": entity_type,
+                    "limit": max(1, int(limit)),
+                },
+            ).data()
+            return [
+                Entity(
+                    name=row["name"],
+                    type=row["type"] or "Other",
+                    description=row["description"] or "",
+                    aliases=[item for item in (row["aliases"] or [])],
+                    attributes=dict(row["attributes"] or {}),
+                )
+                for row in records
+            ]
+
+    def list_relations(
+        self,
+        *,
+        source: Optional[str] = None,
+        target: Optional[str] = None,
+        relation_type: Optional[str] = None,
+        limit: int = 100,
+    ) -> List[Relation]:
+        with self._session() as session:
+            records = session.run(
+                "MATCH (a:Entity)-[r:RELATION]->(b:Entity) "
+                "WHERE ($source IS NULL OR a.name = $source) "
+                "AND ($target IS NULL OR b.name = $target) "
+                "AND ($relation_type IS NULL OR r.type = $relation_type) "
+                "RETURN a.name AS source, b.name AS target, r.type AS type, "
+                "r.description AS description, r.weight AS weight, "
+                "r.attributes AS attributes, r.source_doc AS source_doc, "
+                "r.confidence AS confidence "
+                "ORDER BY a.name, b.name, r.type LIMIT $limit",
+                {
+                    "source": source,
+                    "target": target,
+                    "relation_type": relation_type,
+                    "limit": max(1, int(limit)),
+                },
+            ).data()
+            return [
+                Relation(
+                    source=row["source"],
+                    target=row["target"],
+                    type=row["type"] or "",
+                    description=row["description"] or "",
+                    weight=float(row["weight"] or 1.0),
+                    attributes={
+                        **(row.get("attributes") or {}),
+                        "source_doc": row.get("source_doc") or "",
+                        "confidence": float(row.get("confidence") or 1.0),
+                    },
+                )
+                for row in records
+            ]
+
     def query_cypher(self, cypher: str, params: Optional[Dict] = None) -> List[Dict]:
         with self._session() as session:
             try:
@@ -551,21 +715,550 @@ class Neo4jStore(KGStore):
             session.run("MATCH (n:Entity) DETACH DELETE n")
 
 
-def create_kg_store(config: Dict) -> KGStore:
-    """Create KGStore based on config, fallback to SQLite if neo4j is unavailable."""
-    backend = (config.get("backend") or "sqlite").lower()
+class PostgresGraphStore(KGStore):
+    """Tenant-scoped graph store in the main relational database.
+
+    Entities and relations live in ``kg_entities`` / ``kg_relations`` so every
+    API or worker replica sees the same graph and no local file is required.
+    Write methods accept an optional SQLAlchemy ``session`` so a caller can
+    commit graph changes atomically with the rest of an ingestion transaction.
+    """
+
+    backend_name = "postgres"
+
+    def __init__(
+        self,
+        tenant_id: str = "default",
+        *,
+        session_factory: Any = None,
+        engine: Any = None,
+        allow_sqlite_compat: bool = False,
+    ) -> None:
+        from sqlalchemy.orm import sessionmaker
+
+        if session_factory is None:
+            if engine is None:
+                from src.db.database import SessionLocal, engine as default_engine
+
+                session_factory = SessionLocal
+                engine = default_engine
+            else:
+                session_factory = sessionmaker(
+                    bind=engine, autocommit=False, autoflush=False
+                )
+        if engine is None:
+            engine = getattr(session_factory, "kw", {}).get("bind")
+        self.engine = engine
+        self._session_factory = session_factory
+        self.tenant_id = str(tenant_id or "default")
+        dialect = str(getattr(getattr(engine, "dialect", None), "name", "") or "").lower()
+        if dialect != "postgresql" and not allow_sqlite_compat:
+            raise RuntimeError(
+                "PostgreSQL 图谱后端必须连接 PostgreSQL；SQLite 兼容模式仅供测试显式启用"
+            )
+        self.dialect_name = dialect
+        self.transaction_mode = "postgres_acid" if dialect == "postgresql" else "sql_acid"
+        self.acid_capable = True
+        self.shared_storage = dialect == "postgresql"
+        # Importing the models also guarantees metadata registration in tests
+        # that build an isolated engine before importing the API package.
+        from src.db.models import KGEntityRecord, KGRelationRecord  # noqa: F401
+
+    @contextmanager
+    def _session(self, session: Any = None):
+        if session is not None:
+            yield session
+            session.flush()
+            return
+        db = self._session_factory()
+        try:
+            with db.begin():
+                yield db
+        finally:
+            db.close()
+
+    @property
+    def session_factory(self) -> Any:
+        """Expose the shared Session factory for multi-step ACID writes."""
+        return self._session_factory
+
+    def _lock_tenant(self, db: Any) -> None:
+        """Serialize read-modify-write graph updates for one tenant.
+
+        Concurrent ingest workers can extract the same entity at the same
+        time; without this lock both transactions see no row and race on the
+        composite primary key. PostgreSQL advisory locks are transaction
+        scoped, so they release automatically on commit or rollback.
+        """
+        if self.dialect_name != "postgresql":
+            return
+        from sqlalchemy import text
+
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+            {"key": f"kg:{self.tenant_id}"},
+        )
+
+    def _entity_from_row(self, row: Any) -> Entity:
+        return Entity(
+            name=row.name,
+            type=row.entity_type or "Other",
+            description=row.description or "",
+            aliases=json.loads(row.aliases_json or "[]"),
+            attributes=json.loads(row.attributes_json or "{}"),
+        )
+
+    def _relation_from_row(self, row: Any) -> Relation:
+        try:
+            attributes = json.loads(row.attributes_json or "{}")
+        except (TypeError, ValueError):
+            attributes = {}
+        attributes.update(
+            {
+                "source_doc": row.source_doc or "",
+                "confidence": float(row.confidence or 1.0),
+                "chunk_id": row.chunk_id,
+            }
+        )
+        return Relation(
+            source=row.source_name,
+            target=row.target_name,
+            type=row.relation_type or "",
+            description=row.description or "",
+            weight=float(row.weight or 1.0),
+            attributes=attributes,
+        )
+
+    def upsert_entities(self, entities: List[Entity], *, session: Any = None) -> int:
+        if not entities:
+            return 0
+        from src.db.models import KGEntityRecord
+
+        with self._session(session) as db:
+            self._lock_tenant(db)
+            seen: Dict[str, Entity] = {}
+            for entity in entities:
+                if not entity.name:
+                    continue
+                old = seen.get(entity.name)
+                if old is None:
+                    seen[entity.name] = entity
+                    continue
+                seen[entity.name] = Entity(
+                    name=old.name,
+                    type=old.type or entity.type,
+                    description=old.description or entity.description,
+                    aliases=list(dict.fromkeys([*old.aliases, *entity.aliases])),
+                    attributes={**(old.attributes or {}), **(entity.attributes or {})},
+                )
+            for entity in seen.values():
+                row = (
+                    db.query(KGEntityRecord)
+                    .filter(
+                        KGEntityRecord.tenant_id == self.tenant_id,
+                        KGEntityRecord.name == entity.name,
+                    )
+                    .first()
+                )
+                if row is None:
+                    db.add(
+                        KGEntityRecord(
+                            tenant_id=self.tenant_id,
+                            name=entity.name,
+                            entity_type=entity.type or "Other",
+                            description=entity.description or "",
+                            aliases_json=json.dumps(entity.aliases or [], ensure_ascii=False),
+                            attributes_json=json.dumps(
+                                entity.attributes or {}, ensure_ascii=False, default=str
+                            ),
+                        )
+                    )
+                else:
+                    row.entity_type = entity.type or row.entity_type or "Other"
+                    row.description = entity.description or row.description or ""
+                    row.aliases_json = json.dumps(entity.aliases or [], ensure_ascii=False)
+                    row.attributes_json = json.dumps(
+                        entity.attributes or {}, ensure_ascii=False, default=str
+                    )
+            db.flush()
+            return len(seen)
+
+    def upsert_relations(self, relations: List[Relation], *, session: Any = None) -> int:
+        if not relations:
+            return 0
+        from src.db.models import KGEntityRecord, KGRelationRecord
+
+        with self._session(session) as db:
+            self._lock_tenant(db)
+            existing_names = {
+                row[0]
+                for row in db.query(KGEntityRecord.name)
+                .filter(KGEntityRecord.tenant_id == self.tenant_id)
+                .all()
+            }
+            for relation in relations:
+                for endpoint in (relation.source, relation.target):
+                    if endpoint and endpoint not in existing_names:
+                        db.add(
+                            KGEntityRecord(
+                                tenant_id=self.tenant_id,
+                                name=endpoint,
+                                entity_type="Other",
+                                description="",
+                                aliases_json="[]",
+                                attributes_json="{}",
+                            )
+                        )
+                        existing_names.add(endpoint)
+            db.flush()
+            count = 0
+            for relation in relations:
+                if not relation.source or not relation.target:
+                    continue
+                attrs = dict(relation.attributes or {})
+                row = (
+                    db.query(KGRelationRecord)
+                    .filter(
+                        KGRelationRecord.tenant_id == self.tenant_id,
+                        KGRelationRecord.source_name == relation.source,
+                        KGRelationRecord.target_name == relation.target,
+                        KGRelationRecord.relation_type == relation.type,
+                    )
+                    .first()
+                )
+                values = {
+                    "description": relation.description or "",
+                    "weight": float(relation.weight),
+                    "attributes_json": json.dumps(
+                        {
+                            k: v
+                            for k, v in attrs.items()
+                            if k not in {"source_doc", "confidence", "chunk_id"}
+                        },
+                        ensure_ascii=False,
+                        default=str,
+                    ),
+                    "source_doc": str(attrs.get("source_doc") or ""),
+                    "confidence": float(attrs.get("confidence", relation.weight)),
+                    "chunk_id": attrs.get("chunk_id"),
+                }
+                if row is None:
+                    db.add(
+                        KGRelationRecord(
+                            tenant_id=self.tenant_id,
+                            source_name=relation.source,
+                            target_name=relation.target,
+                            relation_type=relation.type,
+                            **values,
+                        )
+                    )
+                else:
+                    for key, value in values.items():
+                        setattr(row, key, value)
+                count += 1
+            db.flush()
+            return count
+
+    def get_entity(self, name: str, *, session: Any = None) -> Optional[Entity]:
+        from src.db.models import KGEntityRecord
+
+        with self._session(session) as db:
+            row = (
+                db.query(KGEntityRecord)
+                .filter(
+                    KGEntityRecord.tenant_id == self.tenant_id,
+                    KGEntityRecord.name == name,
+                )
+                .first()
+            )
+            return self._entity_from_row(row) if row is not None else None
+
+    def find_entities_by_name(
+        self, name: str, fuzzy: bool = True, limit: int = 10, *, session: Any = None
+    ) -> List[Entity]:
+        from sqlalchemy import func, or_
+
+        from src.db.models import KGEntityRecord
+
+        with self._session(session) as db:
+            query = db.query(KGEntityRecord).filter(
+                KGEntityRecord.tenant_id == self.tenant_id
+            )
+            rows: List[Any] = []
+            if fuzzy:
+                pattern = f"%{name}%"
+                rows = (
+                    query.filter(
+                        or_(
+                            KGEntityRecord.name.ilike(pattern),
+                            KGEntityRecord.description.ilike(pattern),
+                        )
+                    )
+                    .order_by(func.length(KGEntityRecord.name).asc())
+                    .limit(max(1, int(limit)))
+                    .all()
+                )
+            if not rows:
+                rows = query.filter(KGEntityRecord.name == name).limit(max(1, int(limit))).all()
+            return [self._entity_from_row(row) for row in rows]
+
+    def get_relations(
+        self, entity_name: str, direction: str = "both", *, session: Any = None
+    ) -> List[Relation]:
+        from src.db.models import KGRelationRecord
+
+        with self._session(session) as db:
+            query = db.query(KGRelationRecord).filter(
+                KGRelationRecord.tenant_id == self.tenant_id
+            )
+            rows: List[Any] = []
+            if direction in ("both", "out"):
+                rows.extend(
+                    query.filter(KGRelationRecord.source_name == entity_name).all()
+                )
+            if direction in ("both", "in"):
+                rows.extend(
+                    query.filter(KGRelationRecord.target_name == entity_name).all()
+                )
+            return [self._relation_from_row(row) for row in rows]
+
+    def list_entities(
+        self,
+        *,
+        entity_type: Optional[str] = None,
+        limit: int = 50,
+        session: Any = None,
+    ) -> List[Entity]:
+        from src.db.models import KGEntityRecord
+
+        with self._session(session) as db:
+            query = db.query(KGEntityRecord).filter(
+                KGEntityRecord.tenant_id == self.tenant_id
+            )
+            if entity_type:
+                query = query.filter(KGEntityRecord.entity_type == entity_type)
+            rows = (
+                query.order_by(KGEntityRecord.name.asc())
+                .limit(max(1, int(limit)))
+                .all()
+            )
+            return [self._entity_from_row(row) for row in rows]
+
+    def list_relations(
+        self,
+        *,
+        source: Optional[str] = None,
+        target: Optional[str] = None,
+        relation_type: Optional[str] = None,
+        limit: int = 100,
+        session: Any = None,
+    ) -> List[Relation]:
+        from src.db.models import KGRelationRecord
+
+        with self._session(session) as db:
+            query = db.query(KGRelationRecord).filter(
+                KGRelationRecord.tenant_id == self.tenant_id
+            )
+            if source:
+                query = query.filter(KGRelationRecord.source_name == source)
+            if target:
+                query = query.filter(KGRelationRecord.target_name == target)
+            if relation_type:
+                query = query.filter(KGRelationRecord.relation_type == relation_type)
+            rows = (
+                query.order_by(
+                    KGRelationRecord.source_name.asc(),
+                    KGRelationRecord.target_name.asc(),
+                    KGRelationRecord.relation_type.asc(),
+                )
+                .limit(max(1, int(limit)))
+                .all()
+            )
+            return [self._relation_from_row(row) for row in rows]
+
+    def query_cypher(
+        self, cypher: str, params: Optional[Dict] = None, *, session: Any = None
+    ) -> List[Dict]:
+        """Minimal Cypher-like subset compatible with the SQLite fallback."""
+        from src.db.models import KGRelationRecord
+
+        text_value = (cypher or "").strip()
+        if not (text_value.upper().startswith("MATCH") and "RETURN" in text_value.upper()):
+            return []
+        try:
+            return_part = text_value.split("RETURN", 1)[1]
+            ret_cols = [col.strip() for col in return_part.split(",")]
+            match_part = text_value.split("RETURN", 1)[0]
+            rel_type = None
+            target_label = None
+            where_name = None
+            if "-[" in match_part:
+                _left, right = match_part.split("-[", 1)
+                rel_part = right.split("]->", 1)[0].strip("[] ")
+                if ":" in rel_part:
+                    rel_type = rel_part.split(":", 1)[1].strip()
+            if ")->(" in match_part:
+                right_node = match_part.split(")->(", 1)[1].split(")", 1)[0]
+                if ":" in right_node:
+                    target_label = right_node.split(":", 1)[1].strip()
+            if "WHERE" in text_value.upper():
+                where_clause = text_value.split("WHERE", 1)[1].split("RETURN", 1)[0]
+                if "name" in where_clause and "=" in where_clause:
+                    where_name = where_clause.split("=", 1)[1].strip().strip("'\"")
+            with self._session(session) as db:
+                query = db.query(KGRelationRecord).filter(
+                    KGRelationRecord.tenant_id == self.tenant_id
+                )
+                if rel_type:
+                    query = query.filter(KGRelationRecord.relation_type == rel_type)
+                rows = query.all()
+                results: List[Dict[str, Any]] = []
+                for row in rows:
+                    if where_name and where_name not in (row.source_name, row.target_name):
+                        continue
+                    if target_label:
+                        target_entity = self.get_entity(row.target_name)
+                        if target_entity is None or target_entity.type != target_label:
+                            continue
+                    item: Dict[str, Any] = {}
+                    for col in ret_cols:
+                        key = col.lower()
+                        if key in ("a", "source"):
+                            entity = self.get_entity(row.source_name)
+                            item["a"] = entity.__dict__ if entity else None
+                        elif key in ("b", "target"):
+                            entity = self.get_entity(row.target_name)
+                            item["b"] = entity.__dict__ if entity else None
+                        elif key in ("r", "rel"):
+                            item["r"] = {
+                                "source": row.source_name,
+                                "target": row.target_name,
+                                "type": row.relation_type,
+                                "description": row.description,
+                                "weight": float(row.weight or 1.0),
+                            }
+                        else:
+                            item[key] = None
+                    results.append(item)
+                return results
+        except Exception:
+            return []
+
+    def count(self, *, session: Any = None) -> Dict[str, int]:
+        from src.db.models import KGEntityRecord, KGRelationRecord
+
+        with self._session(session) as db:
+            entities = (
+                db.query(KGEntityRecord)
+                .filter(KGEntityRecord.tenant_id == self.tenant_id)
+                .count()
+            )
+            relations = (
+                db.query(KGRelationRecord)
+                .filter(KGRelationRecord.tenant_id == self.tenant_id)
+                .count()
+            )
+            return {"entities": int(entities), "relations": int(relations)}
+
+    def clear(self, *, session: Any = None) -> None:
+        from src.db.models import KGEntityRecord, KGRelationRecord
+
+        with self._session(session) as db:
+            self._lock_tenant(db)
+            db.query(KGRelationRecord).filter(
+                KGRelationRecord.tenant_id == self.tenant_id
+            ).delete(synchronize_session=False)
+            db.query(KGEntityRecord).filter(
+                KGEntityRecord.tenant_id == self.tenant_id
+            ).delete(synchronize_session=False)
+
+    def close(self) -> None:
+        return None
+
+
+def persist_graph(
+    store: Any,
+    entities: List[Entity],
+    relations: List[Relation],
+) -> Tuple[int, int]:
+    """Persist extracted entities and relations as one graph write.
+
+    PostgreSQL graph stores advertise a shared ``session_factory``. Using one
+    transaction for both calls prevents an API request or ingestion job from
+    committing entities when relation persistence fails halfway through. The
+    local SQLite and external Neo4j adapters keep their historical behavior
+    until they can participate in the same relational transaction.
+    """
+    entity_rows = list(entities or [])
+    relation_rows = list(relations or [])
+    if not entity_rows and not relation_rows:
+        return 0, 0
+
+    factory = (
+        getattr(store, "session_factory", None)
+        if getattr(store, "acid_capable", False)
+        else None
+    )
+    if callable(factory):
+        db = factory()
+        try:
+            with db.begin():
+                entity_count = (
+                    store.upsert_entities(entity_rows, session=db)
+                    if entity_rows
+                    else 0
+                )
+                relation_count = (
+                    store.upsert_relations(relation_rows, session=db)
+                    if relation_rows
+                    else 0
+                )
+            return int(entity_count), int(relation_count)
+        finally:
+            db.close()
+
+    entity_count = store.upsert_entities(entity_rows) if entity_rows else 0
+    relation_count = store.upsert_relations(relation_rows) if relation_rows else 0
+    return int(entity_count), int(relation_count)
+
+
+def create_kg_store(
+    config: Dict,
+    *,
+    session_factory: Any = None,
+    engine: Any = None,
+    allow_sqlite_compat: bool = False,
+) -> KGStore:
+    """Create a KGStore from config. Backend failures never silently downgrade."""
+    backend = str(config.get("backend") or "sqlite").strip().lower()
+    if backend in {"postgres", "postgresql", "database", "sql"}:
+        tenant_id = str(
+            config.get("tenant_id") or config.get("user_id") or "default"
+        )
+        return PostgresGraphStore(
+            tenant_id=tenant_id,
+            session_factory=session_factory,
+            engine=engine,
+            allow_sqlite_compat=allow_sqlite_compat,
+        )
     if backend == "neo4j":
         try:
             neo4j_cfg = config.get("neo4j", {})
-            store = Neo4jStore(
+            return Neo4jStore(
                 uri=str(neo4j_cfg.get("uri", "bolt://localhost:7687")),
                 user=str(neo4j_cfg.get("user", "neo4j")),
                 password=str(neo4j_cfg.get("password", "")),
                 database=str(neo4j_cfg.get("database", "neo4j")),
             )
-            return store
         except Exception as exc:
+            if config.get("fallback_on_error") is not True:
+                raise RuntimeError(
+                    f"Neo4j 图谱后端初始化失败（已禁止静默回退 SQLite）: {exc}"
+                ) from exc
             from src.utils import get_logger
-            get_logger("kg.store").warning("Neo4j 不可用，回退到 SQLite: %s", exc)
+
+            get_logger("kg.store").warning(
+                "Neo4j 不可用，按 fallback_on_error=true 回退到 SQLite: %s", exc
+            )
     sqlite_path = config.get("sqlite_path", "data/kg.db")
     return SQLiteGraphStore(db_path=sqlite_path)

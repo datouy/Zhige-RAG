@@ -148,6 +148,20 @@ class BaseVectorStore:
     def update_metadata_for_source(self, source: str, patch: Dict[str, Any]) -> int:  # pragma: no cover
         raise NotImplementedError
 
+    def get_by_ids(self, ids, where=None, *, limit=None):  # pragma: no cover
+        raise NotImplementedError
+
+    def get_by_source(self, source: str, where=None, *, limit=None):  # pragma: no cover
+        raise NotImplementedError
+
+    def upsert_chunk(
+        self, chunk_id: str, *, text_value: str, metadata: Dict[str, Any], embedding=None
+    ) -> int:  # pragma: no cover
+        raise NotImplementedError
+
+    def delete_by_sources(self, sources) -> int:  # pragma: no cover
+        raise NotImplementedError
+
     def count(self) -> int:  # pragma: no cover
         raise NotImplementedError
 
@@ -939,6 +953,8 @@ def _metadata_matches(metadata: Dict[str, Any], where: Optional[Dict[str, Any]])
 class ChromaStore(BaseVectorStore):
     """Chroma 向量库封装。"""
 
+    backend_name = "chroma"
+
     def __init__(
         self,
         persist_directory: str = "data/chroma_db",
@@ -1473,7 +1489,13 @@ class ChromaStore(BaseVectorStore):
                 ]
         return grouped
 
-    def get_by_source(self, source: str, where: Optional[Dict[str, Any]] = None) -> List[Hit]:
+    def get_by_source(
+        self,
+        source: str,
+        where: Optional[Dict[str, Any]] = None,
+        *,
+        limit: Optional[int] = None,
+    ) -> List[Hit]:
         """读取指定来源文档的全部分块，可叠加安全过滤条件。
 
         返回**按 chunk_index 升序**（即原文顺序）的分块：``collection.get``
@@ -1503,7 +1525,7 @@ class ChromaStore(BaseVectorStore):
                 indices.append(None)
         if all(index is not None for index in indices):
             hits = [h for _, h in sorted(zip(indices, hits), key=lambda pair: pair[0])]
-        return hits
+        return hits[: int(limit)] if limit else hits
 
     def query(
         self,
@@ -1680,6 +1702,78 @@ class ChromaStore(BaseVectorStore):
             self._invalidate_count_cache(invalidate_bm25=False)
             self._bump_mutation()
             return before - after
+
+    def delete_by_sources(self, sources: Sequence[str]) -> int:
+        """Delete every chunk belonging to the given sources."""
+        values = [str(source) for source in (sources or []) if source]
+        if not values:
+            return 0
+        return self.delete_by_metadata({"source": {"$in": values}})
+
+    def get_by_ids(
+        self,
+        ids: Sequence[str],
+        where: Optional[Dict[str, Any]] = None,
+        *,
+        limit: Optional[int] = None,
+    ) -> List[Hit]:
+        """Read specific chunk ids, optionally constrained by a security filter."""
+        values = [str(item) for item in (ids or []) if item]
+        if not values:
+            return []
+        kwargs: Dict[str, Any] = {
+            "ids": values,
+            "include": ["documents", "metadatas"],
+        }
+        if where:
+            kwargs["where"] = where
+        data = self.collection.get(**kwargs)
+        got_ids = data.get("ids") or []
+        docs = data.get("documents") or []
+        metas = data.get("metadatas") or []
+        hits = [
+            Hit(
+                id=got_ids[i],
+                text=docs[i] if i < len(docs) and docs[i] is not None else "",
+                score=1.0,
+                metadata=metas[i] if i < len(metas) and metas[i] else {},
+            )
+            for i in range(len(got_ids))
+        ]
+        return hits[: int(limit)] if limit else hits
+
+    def upsert_chunk(
+        self,
+        chunk_id: str,
+        *,
+        text_value: str,
+        metadata: Dict[str, Any],
+        embedding: Optional[Sequence[float]] = None,
+    ) -> int:
+        """Update one chunk's text, embedding and metadata in place."""
+        vector = embedding
+        if vector is None:
+            if self.embedding_model is None:
+                raise RuntimeError("当前未配置 embedding 模型，无法重嵌分块")
+            encoded = self.embedding_model.encode([str(text_value)], batch_size=1)
+            vector = (encoded.tolist() if hasattr(encoded, "tolist") else encoded)[0]
+        with self._write_lock.locked():
+            self.collection.upsert(
+                ids=[str(chunk_id)],
+                documents=[str(text_value)],
+                embeddings=[list(map(float, vector))],
+                metadatas=[dict(metadata or {})],
+            )
+            if self._bm25 is not None:
+                self._bm25.upsert_documents(
+                    [str(chunk_id)], [str(text_value)], [dict(metadata or {})]
+                )
+                self._bm25.save(self._bm25_path)
+            else:
+                self._invalidate_bm25(discard_disk=True)
+            self._invalidate_count_cache(invalidate_bm25=False)
+            self._bump_mutation()
+        return 1
 
     def list_sources(
         self, where: Optional[Dict[str, Any]] = None
