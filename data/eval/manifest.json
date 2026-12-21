@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-01",
+  "updated_at": "2026-12-21",
   "suites": [
     {
       "name": "local_readiness",
@@ -13,10 +13,10 @@
     {
       "name": "local_holdout",
       "path": "enterprise_holding_out_v1.jsonl",
-      "minimum_samples": 16,
+      "minimum_samples": 32,
       "class": "fixed-local-holdout",
       "ci_role": "independent holdout gate",
-      "representativeness": "与训练式调参隔离的中文示例，但仍不代表企业全量语料"
+      "representativeness": "与训练式调参隔离、覆盖口语条件与拒答边界的中文示例，但仍不代表企业全量语料"
     },
     {
       "name": "public_enterprise_development",

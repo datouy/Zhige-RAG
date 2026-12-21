@@ -46,7 +46,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          # 只装核心 + 开发依赖。CI 跑的是单元测试，不需要 torch（2~3 GB）；
+          # 安装服务端与 OCR 锁定依赖及测试工具；CI 不需要 torch（2~3 GB）；
           # 项目对重依赖是惰性导入，装了只会显著拖慢流水线。
           pip install -r requirements-dev.lock.txt
 
@@ -67,7 +67,7 @@ jobs:
           set -o pipefail
           mkdir -p test-results
           python -m pytest tests -q --disable-warnings --maxfail=1 \
-            --cov=src --cov=api --cov-report=term --cov-fail-under=36 \
+            --cov=src --cov=api --cov-report=term --cov-fail-under=37 \
             --junitxml=test-results/pytest.xml 2>&1 | tee pytest.log
 
       - name: Annotate Python test failure
@@ -123,10 +123,10 @@ jobs:
             --dataset data/eval/enterprise_holding_out_v1.jsonl \
             --retrieval-only \
             --kb-name "可信问答示例（评测）" \
-            --min-samples 16 \
-            --min-answerable-samples 11 \
-            --min-hard-samples 4 \
-            --min-refusal-samples 5 \
+            --min-samples 32 \
+            --min-answerable-samples 24 \
+            --min-hard-samples 6 \
+            --min-refusal-samples 8 \
             --min-hit-rate 0.8 \
             --min-ndcg 0.7 \
             --min-recall 0.9 \
