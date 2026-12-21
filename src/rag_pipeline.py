@@ -53,7 +53,7 @@ from .retrieval_utils import (
 )
 from .reranker import BgeReranker
 from .utils import Timer, get_logger, load_config, merge_dict
-from .vector_store import ChromaStore, Hit, hybrid_kwargs
+from .vector_store import BaseVectorStore, Hit
 from .verifier import has_hard_verification_defect
 from .cache import (
     build_shared_cache,
@@ -257,7 +257,7 @@ class RAGPipeline:
     Args:
         config: 已合并的配置 dict。
         embedding: EmbeddingModel 实例。
-        vector_store: ChromaStore 实例。
+        vector_store: 向量库实例（Chroma 或 pgvector）。
         llm: LocalLLM 实例。
         reranker: 可选 BgeReranker 实例。
         prompts: PromptTemplate 实例。
@@ -270,7 +270,7 @@ class RAGPipeline:
         self,
         config: Dict[str, Any],
         embedding: EmbeddingModel,
-        vector_store: ChromaStore,
+        vector_store: BaseVectorStore,
         llm: LocalLLM,
         reranker: Optional[BgeReranker] = None,
         prompts: Optional[PromptTemplate] = None,
@@ -1280,11 +1280,14 @@ class RAGPipeline:
             # 优先使用调用方注入的租户专属 store；否则按配置就地创建
             # （全局/单租户路径）。此前无论如何都 create_kg_store(kg_cfg)，
             # 导致多租户下每个租户都在读全局 data/kg.db。
-            store = (
-                self.kg_store
-                if self.kg_store is not None
-                else create_kg_store(kg_cfg)
-            )
+            if self.kg_store is not None:
+                store = self.kg_store
+            else:
+                from src.factories import _kg_backend
+
+                store = create_kg_store(
+                    {**kg_cfg, "backend": _kg_backend(self.config)}
+                )
             counts = store.count() or {}
             if int(counts.get("entities", 0) or 0) <= 0:
                 logger.info(
@@ -1427,17 +1430,17 @@ class RAGPipeline:
 
         embedding = create_embedding(cfg.get("embedding", {}))
 
-        # 2. Vector Store
-        vs = ChromaStore(
-            persist_directory=cfg["vector_store"]["persist_directory"],
+        # 2. Vector Store（与 API 共用同一后端选择逻辑，支持 pgvector）
+        from src.factories import TenantAwareFactory
+
+        vs = TenantAwareFactory._build_vector_store(
             # 非 local 后端追加"后端+模型"指纹，避免换模型后与旧向量混库
-            collection_name=embedding_collection_name(
+            embedding_collection_name(
                 cfg["vector_store"].get("collection_name", "chinese_rag_kb"),
                 cfg.get("embedding", {}),
             ),
-            embedding_model=embedding,
-            distance_fn=cfg["vector_store"].get("distance_fn", "cosine"),
-            **hybrid_kwargs(cfg.get("vector_store", {})),
+            cfg,
+            embedding=embedding,
         )
 
         # 3. LLM（P1.4：共用 _build_llm_from_cfg）

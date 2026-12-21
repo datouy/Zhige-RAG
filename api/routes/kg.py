@@ -26,8 +26,6 @@ P2.1 安全要点
 """
 from __future__ import annotations
 
-import json
-import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -39,7 +37,7 @@ from api.deps import get_kg_extractor, get_runtime_config, get_runtime_pipeline
 from src.db.models import User
 from src.factories import TenantAwareFactory
 from src.middleware.identity import get_current_user
-from src.kg import GraphRAG, GraphRetriever
+from src.kg import GraphRAG, GraphRetriever, persist_graph
 from src.kg.cypher_guard import CypherValidationError, validate_readonly_cypher
 from src.utils import get_logger, resolve_path
 
@@ -120,29 +118,7 @@ async def kg_list_entities(
         if search:
             entities = store.find_entities_by_name(search, fuzzy=True, limit=limit)
         else:
-            conn = sqlite3.connect(store.db_path)
-            cur = conn.cursor()
-            query = "SELECT name, type, description, aliases, attributes FROM entities"
-            params: List[Any] = []
-            if type:
-                query += " WHERE type = ?"
-                params.append(type)
-            query += " LIMIT ?"
-            params.append(limit)
-            cur.execute(query, params)
-            from src.kg.schema import Entity
-
-            for row in cur.fetchall():
-                entities.append(
-                    Entity(
-                        name=row[0],
-                        type=row[1] or "Other",
-                        description=row[2] or "",
-                        aliases=json.loads(row[3] or "[]"),
-                        attributes=json.loads(row[4] or "{}"),
-                    )
-                )
-            conn.close()
+            entities = store.list_entities(entity_type=type, limit=limit)
         return {
             "entities": [
                 {"name": e.name, "type": e.type, "description": e.description, "aliases": e.aliases}
@@ -166,38 +142,23 @@ async def kg_list_relations(
     user: User = current_user
     try:
         store = _get_user_kg_store(user.id)
-        conn = sqlite3.connect(store.db_path)
-        cur = conn.cursor()
-        query = (
-            "SELECT source, target, type, description, weight, attributes "
-            "FROM relations WHERE 1=1"
+        rows = store.list_relations(
+            source=source,
+            target=target,
+            relation_type=type,
+            limit=limit,
         )
-        params: List[Any] = []
-        if source:
-            query += " AND source = ?"
-            params.append(source)
-        if target:
-            query += " AND target = ?"
-            params.append(target)
-        if type:
-            query += " AND type = ?"
-            params.append(type)
-        query += " LIMIT ?"
-        params.append(limit)
-        cur.execute(query, params)
-        relations: List[Dict[str, Any]] = []
-        for row in cur.fetchall():
-            relations.append(
-                {
-                    "source": row[0],
-                    "target": row[1],
-                    "type": row[2],
-                    "description": row[3],
-                    "weight": float(row[4] or 1.0),
-                    "attributes": json.loads(row[5] or "{}"),
-                }
-            )
-        conn.close()
+        relations = [
+            {
+                "source": relation.source,
+                "target": relation.target,
+                "type": relation.type,
+                "description": relation.description,
+                "weight": float(relation.weight or 1.0),
+                "attributes": relation.attributes,
+            }
+            for relation in rows
+        ]
         return {"relations": relations, "total": len(relations)}
     except Exception as exc:
         logger.error("kg_list_relations 失败: %s", exc)
@@ -302,10 +263,9 @@ async def kg_extract(
         n_e = n_r = 0
         if body.persist:
             store = _get_user_kg_store(user.id)
-            if entities:
-                n_e = store.upsert_entities(entities)
-            if relations:
-                n_r = store.upsert_relations(relations)
+            n_e, n_r = await run_in_threadpool(
+                persist_graph, store, entities, relations
+            )
         return {
             "entities": [
                 {"name": e.name, "type": e.type, "description": e.description}
@@ -325,7 +285,8 @@ async def kg_extract(
 
 
 class KGBuildBody(BaseModel):
-    dir_path: str
+    dir_path: str = ""
+    kb_id: Optional[str] = None
     limit: Optional[int] = None
 
 
@@ -336,15 +297,9 @@ async def kg_build(
 ) -> Dict[str, Any]:
     user: User = current_user
     try:
-        from scripts.build_kg import build as build_fn
+        from scripts.build_kg import build as build_fn, build_from_collection
 
-        target = resolve_path(body.dir_path)
-        # 此前只调用 resolve_path，未做边界校验：任何登录用户都能让服务端
-        # 去索引任意目录（/etc、共享盘、其他租户的 data/raw 等）。
-        # 限定在项目 data 目录内。
-        _ensure_within(resolve_path("data"), target)
-        if not target.exists():
-            raise HTTPException(status_code=404, detail=f"目录不存在: {body.dir_path}")
+        cfg = get_runtime_config()
         try:
             # P5 审计修复：复用全局单例 pipeline（严禁 from_config 重建——
             # 每请求重新加载 GB 级模型，并发几次即 OOM），LLM 供所有租户共享。
@@ -358,6 +313,35 @@ async def kg_build(
         # 关键：显式传入用户专属 KG store。之前 build() 内部按配置创建
         # 全局 data/kg.db，租户抽取结果全部写进了全局库。
         kg = _get_user_kg_store(user.id)
+        if body.kb_id:
+            from src.factories import _vector_backend
+
+            if _vector_backend(cfg) != "pgvector":
+                raise HTTPException(
+                    status_code=400,
+                    detail="知识库图谱构建需要 pgvector 统一存储；本地模式请使用 dir_path",
+                )
+            from api.routes.chat import _resolve_kb
+
+            kb = _resolve_kb(user, cfg, body.kb_id, required_role="editor")
+            summary = await run_in_threadpool(
+                build_from_collection,
+                kb["collection_name"],
+                llm=llm,
+                store=kg,
+                kb_id=kb["id"],
+                limit=body.limit,
+            )
+            return summary
+        if not body.dir_path:
+            raise HTTPException(status_code=400, detail="请提供 kb_id 或 dir_path")
+        target = resolve_path(body.dir_path)
+        # 此前只调用 resolve_path，未做边界校验：任何登录用户都能让服务端
+        # 去索引任意目录（/etc、共享盘、其他租户的 data/raw 等）。
+        # 限定在项目 data 目录内。
+        _ensure_within(resolve_path("data"), target)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail=f"目录不存在: {body.dir_path}")
         summary = await run_in_threadpool(
             build_fn, input_dir=str(target), limit=body.limit, llm=llm, store=kg
         )

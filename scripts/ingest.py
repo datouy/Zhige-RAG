@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import mimetypes
 import sys
 from pathlib import Path
 
@@ -30,6 +31,28 @@ logger = get_logger("ingest")
 def _compute_doc_hash(text: str) -> str:
     """计算文档内容的 SHA256。"""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read_shared_raw_payloads(docs: list, sources: list[str]) -> dict[str, tuple[bytes, str, str]]:
+    """Read each searchable source once for the transactional blob stage."""
+    wanted = set(sources)
+    payloads: dict[str, tuple[bytes, str, str]] = {}
+    for doc in docs:
+        metadata = getattr(doc, "metadata", None) or {}
+        source = str(metadata.get("source") or "")
+        if source not in wanted or source in payloads:
+            continue
+        raw_path = Path(str(metadata.get("filepath") or ""))
+        if not raw_path.is_file():
+            continue
+        content_type = mimetypes.guess_type(raw_path.name)[0] or ""
+        payloads[source] = (raw_path.read_bytes(), raw_path.name, content_type)
+    missing = sorted(wanted - set(payloads))
+    if missing:
+        raise FileNotFoundError(
+            "共享原文模式下无法读取原始文件：" + "、".join(missing[:5])
+        )
+    return payloads
 
 
 def build_splitter(cfg: dict):
@@ -165,12 +188,43 @@ def ingest_path(
         str(c.metadata.get("source") or c.metadata.get("filepath") or "unknown")
         for c in all_chunks
     }
+    ordered_sources = sorted(sources)
+    from src.raw_storage import raw_storage_backend, store_pending_blob
+
+    shared_raw = raw_storage_backend(cfg) == "postgres"
+    raw_payloads = _read_shared_raw_payloads(docs, ordered_sources) if shared_raw else {}
     from api.routes.chat_ingest import _commit_ingestion_metadata
 
-    n = store.replace_chunks_for_sources(
+    from src.ingest_transaction import replace_chunks_with_callback
+
+    def _metadata_writer(tx_db) -> None:
+        if shared_raw and tx_db is not None:
+            report["raw_blob_ids"] = {
+                source: store_pending_blob(
+                    tx_db,
+                    user_id=user_id,
+                    kb_id=kb_id,
+                    source=source,
+                    original_name=payload[1],
+                    content=payload[0],
+                    content_type=payload[2] or None,
+                )
+                for source, payload in raw_payloads.items()
+            }
+        _commit_ingestion_metadata(
+            user_id,
+            all_chunks,
+            report,
+            kb_id,
+            db=tx_db,
+            strict_versions=True,
+        )
+
+    n = replace_chunks_with_callback(
+        store,
         all_chunks,
-        sorted(sources),
-        on_commit=lambda: _commit_ingestion_metadata(user_id, all_chunks, report, kb_id),
+        ordered_sources,
+        metadata_writer=_metadata_writer,
     )
     logger.info("✅ 入库完成，新增/覆盖 %d 条", n)
     

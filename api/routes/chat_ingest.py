@@ -237,13 +237,23 @@ def _commit_ingestion_metadata(
     chunks: List[Any],
     report: Dict[str, Any],
     kb_id: str,
+    *,
+    db: Optional[Session] = None,
+    strict_versions: bool = False,
 ) -> None:
-    """在向量事务回调中一次性提交台账与知识库统计。"""
+    """登记台账/版本/资产/知识库统计，并在统一事务中激活原始文件 blob。
+
+    ``db`` 由调用方传入时只 flush，不 commit/close，从而与向量写入共享
+    同一次提交；未传入时保持本地 Chroma 兼容路径的独立事务语义。
+    """
     from src.kb_service import refresh_kb_stats
 
-    db = SessionLocal()
+    owns_session = db is None
+    if db is None:
+        db = SessionLocal()
     try:
         records = _register_documents(db, user_id, chunks, report)
+        blob_ids_by_source = _activate_report_blobs(db, report, records)
         if report.get("snapshot_version", True):
             from src.version_service import create_version_snapshot, version_summary
 
@@ -275,6 +285,21 @@ def _commit_ingestion_metadata(
                             if str((chunk.metadata or {}).get("content_type") or "") == "image"
                             and (chunk.metadata or {}).get("asset_id")
                         ]
+                        sidecar: Dict[str, Any] = {
+                            "tables": source_tables,
+                            "images": source_images,
+                        }
+                        version_blob_id = blob_ids_by_source.get(source)
+                        if not version_blob_id:
+                            from src.raw_storage import find_active_blob
+
+                            active_blob = find_active_blob(
+                                db, user_id=user_id, kb_id=kb_id, source=source
+                            )
+                            if active_blob is not None:
+                                version_blob_id = active_blob.id
+                        if version_blob_id:
+                            sidecar["raw_blob_id"] = version_blob_id
                         version, _created = create_version_snapshot(
                             db,
                             record=record,
@@ -282,19 +307,118 @@ def _commit_ingestion_metadata(
                             actor_id=actor_id,
                             change_note=change_note,
                             status="published",
-                            sidecar={"tables": source_tables, "images": source_images},
+                            sidecar=sidecar,
                         )
                         version_rows.append(version_summary(version))
                 except Exception as version_exc:  # noqa: BLE001 - indexing remains usable
+                    if strict_versions:
+                        raise
                     logger.warning("文档版本快照写入失败（不影响索引）: %s", version_exc)
             report["versions"] = version_rows
         refresh_kb_stats(db, user_id, kb_id, commit=False)
-        db.commit()
+        if owns_session:
+            db.commit()
+        else:
+            db.flush()
     except Exception:
-        db.rollback()
+        if owns_session:
+            db.rollback()
         raise
     finally:
-        db.close()
+        if owns_session:
+            db.close()
+
+
+def _report_blob_entries(report: Dict[str, Any]) -> List[tuple[str, str]]:
+    """Return ``(blob_id, source_hint)`` pairs carried by a report."""
+    entries: List[tuple[str, str]] = []
+    seen: set[str] = set()
+    raw_blob_id = str(report.get("raw_blob_id") or "").strip()
+    if raw_blob_id and raw_blob_id not in seen:
+        seen.add(raw_blob_id)
+        entries.append((raw_blob_id, str(report.get("source") or "")))
+    raw_blob_ids = report.get("raw_blob_ids")
+    if isinstance(raw_blob_ids, dict):
+        for source, blob_id in raw_blob_ids.items():
+            value = str(blob_id or "").strip()
+            if value and value not in seen:
+                seen.add(value)
+                entries.append((value, str(source or "")))
+    return entries
+
+
+def _raw_blob_ids_by_source(
+    db: Session, report: Optional[Dict[str, Any]]
+) -> Dict[str, str]:
+    """Resolve source -> blob id without trusting client-supplied source hints."""
+    mapping: Dict[str, str] = {}
+    if not isinstance(report, dict):
+        return mapping
+    raw_blob_ids = report.get("raw_blob_ids")
+    if isinstance(raw_blob_ids, dict):
+        for source, blob_id in raw_blob_ids.items():
+            value = str(blob_id or "").strip()
+            if value:
+                mapping[str(source)] = value
+    single = str(report.get("raw_blob_id") or "").strip()
+    if single:
+        from src.raw_storage import get_blob
+
+        blob = get_blob(db, single)
+        if blob is not None:
+            mapping.setdefault(blob.source, single)
+    return mapping
+
+
+def _activate_report_blobs(
+    db: Session,
+    report: Dict[str, Any],
+    records: Optional[Dict[str, Any]] = None,
+    *,
+    user_id: Optional[str] = None,
+    kb_id: Optional[str] = None,
+) -> Dict[str, str]:
+    """Activate every pending original uploaded for this ingestion report."""
+    entries = _report_blob_entries(report or {})
+    if not entries:
+        return {}
+    from src.raw_storage import activate_blob, get_blob
+
+    activated: Dict[str, str] = {}
+    for blob_id, _source_hint in entries:
+        blob = get_blob(db, blob_id)
+        if blob is None:
+            raise RuntimeError(f"待激活的原始文件不存在: {blob_id}")
+        if user_id is not None and str(blob.user_id) != str(user_id):
+            raise RuntimeError("待激活的原始文件不属于当前用户")
+        if kb_id is not None and str(blob.kb_id) != str(kb_id):
+            raise RuntimeError("待激活的原始文件不属于当前知识库")
+        record = records.get(blob.source) if records is not None else None
+        if record is None and records is None:
+            from src.db.models import DocumentRecord
+
+            record = (
+                db.query(DocumentRecord)
+                .filter(
+                    DocumentRecord.user_id == (user_id or blob.user_id),
+                    DocumentRecord.kb_id == (kb_id or blob.kb_id),
+                    DocumentRecord.source == blob.source,
+                )
+                .first()
+            )
+        if record is None:
+            raise RuntimeError(
+                f"入库结果未包含原始文件对应来源: {blob.source}"
+            )
+        if (
+            str(record.user_id) != str(blob.user_id)
+            or str(record.kb_id or "") != str(blob.kb_id)
+            or str(record.source) != str(blob.source)
+        ):
+            raise RuntimeError("待激活的原始文件与文档记录归属不一致")
+        activate_blob(db, blob_id, document_id=record.id)
+        activated[blob.source] = blob_id
+    return activated
 
 
 def _stage_document_versions(
@@ -313,6 +437,7 @@ def _stage_document_versions(
     db = SessionLocal()
     staged: List[Dict[str, Any]] = []
     try:
+        blob_ids_by_source = _raw_blob_ids_by_source(db, report)
         for source, source_chunks in grouped.items():
             metadata = dict(source_chunks[0].metadata or {}) if source_chunks else {}
             record = (
@@ -353,6 +478,7 @@ def _stage_document_versions(
                 change_note=change_note,
                 status="pending_review",
                 sidecar={
+                    "raw_blob_id": blob_ids_by_source.get(source),
                     "tables": [
                         asset
                         for asset in ((report or {}).get("table_assets") or [])
@@ -401,6 +527,8 @@ def _partition_changed_sources(
     user_id: str,
     kb_id: str,
     chunks: List[Any],
+    *,
+    db: Optional[Session] = None,
 ) -> tuple[List[Any], List[str], Dict[str, int]]:
     """按来源比较现有 content_hash；读取失败时保守地全量重建。"""
     grouped = _group_chunks_by_source(chunks)
@@ -408,7 +536,9 @@ def _partition_changed_sources(
         return [], [], {"scanned": 0, "changed": 0, "unchanged": 0}
 
     sources = sorted(grouped)
-    db = SessionLocal()
+    owns_session = db is None
+    if db is None:
+        db = SessionLocal()
     try:
         records = (
             db.query(DocumentRecord.source, DocumentRecord.content_hash)
@@ -423,10 +553,15 @@ def _partition_changed_sources(
             str(row.source): str(row.content_hash or "") for row in records
         }
     except Exception as exc:  # noqa: BLE001 - 读台账失败时全量重建更安全
+        if not owns_session:
+            # 统一事务里吞掉数据库错误会让 PostgreSQL 事务进入 aborted 状态，
+            # 后续语句全部失败，因此必须把错误交给外层回滚。
+            raise
         logger.warning("增量同步读取台账失败，改为全量写入: %s", exc)
         existing_hashes = {}
     finally:
-        db.close()
+        if owns_session:
+            db.close()
 
     changed_sources: List[str] = []
     changed_chunks: List[Any] = []
@@ -449,11 +584,15 @@ def _preserve_existing_governance(
     kb_id: str,
     chunks: List[Any],
     sources: List[str],
+    *,
+    db: Optional[Session] = None,
 ) -> None:
     """Carry UI-managed governance fields onto newly embedded source chunks."""
     if not chunks or not sources:
         return
-    db = SessionLocal()
+    owns_session = db is None
+    if db is None:
+        db = SessionLocal()
     try:
         records = {
             row.source: row
@@ -466,7 +605,8 @@ def _preserve_existing_governance(
             .all()
         }
     finally:
-        db.close()
+        if owns_session:
+            db.close()
     for chunk in chunks:
         metadata = dict(chunk.metadata or {})
         source = str(metadata.get("source") or metadata.get("filepath") or "unknown")
@@ -512,7 +652,50 @@ def _replace_changed_sources(
     chunks: List[Any],
     report: Dict[str, Any],
 ) -> tuple[int, Dict[str, int]]:
-    """只重嵌内容确实变化的来源，并把结果摘要写进入库报告。"""
+    """只重嵌内容确实变化的来源，并在统一存储中一次事务提交。"""
+    from src.ingest_transaction import is_unified_store
+
+    if is_unified_store(store):
+        db = store.session_factory()
+        try:
+            with db.begin():
+                all_sources = sorted(_group_chunks_by_source(chunks))
+                lock_sources = getattr(store, "lock_sources", None)
+                if callable(lock_sources):
+                    lock_sources(db, all_sources)
+                changed_chunks, changed_sources, summary = _partition_changed_sources(
+                    user_id, kb_id, chunks, db=db
+                )
+                report["incremental"] = summary
+                if not changed_sources:
+                    # 内容未变化时，新上传的原文仍应在同一事务中成为 active，
+                    # 让旧 blob 变为 superseded。
+                    _activate_report_blobs(
+                        db, report, user_id=user_id, kb_id=kb_id
+                    )
+                    return 0, summary
+                _preserve_existing_governance(
+                    user_id,
+                    kb_id,
+                    changed_chunks,
+                    changed_sources,
+                    db=db,
+                )
+                inserted = store.replace_chunks_for_sources(
+                    changed_chunks, changed_sources, session=db
+                )
+                _commit_ingestion_metadata(
+                    user_id,
+                    changed_chunks,
+                    report,
+                    kb_id,
+                    db=db,
+                    strict_versions=True,
+                )
+            return int(inserted), summary
+        finally:
+            db.close()
+
     changed_chunks, changed_sources, summary = _partition_changed_sources(
         user_id, kb_id, chunks
     )

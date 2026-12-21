@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -184,30 +184,19 @@ async def get_document_chunks(
             from src.vector_store import build_security_where
 
             security_where = build_security_where(
-                extra_where={"source": {"$eq": doc_id}},
                 status_filter=not has_role(user, "editor"),
                 acl_groups=_allowed_groups(user),
             )
-            return store.collection.get(
-                where=security_where,
-                include=["documents", "metadatas"],
-                limit=limit,
-            )
+            hits = store.get_by_source(doc_id, where=security_where, limit=limit)
+            return {
+                "chunks": [
+                    {"id": hit.id, "text": hit.text, "metadata": hit.metadata}
+                    for hit in hits
+                ]
+            }
 
         result = await run_in_threadpool(_fetch)
-        chunks: List[Dict[str, Any]] = []
-        for i, (doc, meta) in enumerate(
-            zip(result.get("documents", []), result.get("metadatas", []))
-        ):
-            chunks.append(
-                {
-                    "id": result["ids"][i]
-                    if "ids" in result and i < len(result["ids"])
-                    else f"chunk_{i}",
-                    "text": doc,
-                    "metadata": meta,
-                }
-            )
+        chunks = result["chunks"]
         return {"doc_id": doc_id, "chunks": chunks, "total": len(chunks)}
     except HTTPException:
         raise
@@ -222,7 +211,7 @@ async def get_document_file(
     kb_id: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Serve the original uploaded file for authenticated citation preview."""
     user: User = current_user
     try:
@@ -239,6 +228,32 @@ async def get_document_file(
         )
         if record is None:
             raise HTTPException(status_code=404, detail="文档不存在")
+        headers = {
+            "Content-Disposition": f"inline; filename*=UTF-8''{quote(doc_id, safe='')}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        try:
+            from src.raw_storage import find_active_blob
+
+            blob = find_active_blob(
+                db, user_id=kb["owner_id"], kb_id=kb["id"], source=doc_id
+            )
+        except Exception:  # noqa: BLE001 - 老库尚未迁移时继续使用本地文件
+            blob = None
+        if blob is not None and blob.content is not None:
+            media_type = blob.content_type or {
+                ".pdf": "application/pdf",
+                ".txt": "text/plain; charset=utf-8",
+                ".md": "text/markdown; charset=utf-8",
+                ".markdown": "text/markdown; charset=utf-8",
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".bmp": "image/bmp",
+            }.get(Path(blob.original_name or doc_id).suffix.lower(), "application/octet-stream")
+            return Response(content=bytes(blob.content), media_type=media_type, headers=headers)
         raw_root = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
         path = find_original_document(raw_root, kb["owner_id"], doc_id)
         if path is None:
@@ -257,15 +272,7 @@ async def get_document_file(
             ".tif": "image/tiff",
             ".tiff": "image/tiff",
         }.get(path.suffix.lower(), "application/octet-stream")
-        return FileResponse(
-            path,
-            media_type=media_type,
-            headers={
-                "Content-Disposition": f"inline; filename*=UTF-8''{quote(doc_id, safe='')}",
-                "Cache-Control": "private, no-store",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        return FileResponse(path, media_type=media_type, headers=headers)
     except HTTPException:
         raise
     except DocumentFileError as exc:
@@ -300,6 +307,36 @@ async def get_document_page_image(
         )
         if record is None:
             raise HTTPException(status_code=404, detail="文档不存在")
+        try:
+            from src.raw_storage import find_active_blob
+
+            blob = find_active_blob(
+                db, user_id=kb["owner_id"], kb_id=kb["id"], source=doc_id
+            )
+        except Exception:  # noqa: BLE001
+            blob = None
+        if blob is not None and blob.content is not None:
+            if Path(blob.original_name or doc_id).suffix.lower() != ".pdf":
+                raise HTTPException(status_code=409, detail="该引用不是可预览的 PDF")
+            content = bytes(blob.content)
+
+            def _render_blob() -> bytes:
+                from src.raw_storage import materialize_blob
+
+                with materialize_blob(
+                    content, blob.original_name or doc_id, suffix=".pdf"
+                ) as temp_path:
+                    return render_pdf_page_png(temp_path, page, parse_bbox(bbox))
+
+            image = await run_in_threadpool(_render_blob)
+            return Response(
+                content=image,
+                media_type="image/png",
+                headers={
+                    "Cache-Control": "private, max-age=300",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         raw_root = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
         path = find_original_document(raw_root, kb["owner_id"], doc_id)
         if path is None or path.suffix.lower() != ".pdf":
@@ -357,20 +394,14 @@ async def update_document_chunk(
                 status_filter=False,
                 acl_groups=_allowed_groups(user),
             )
-            got = store.collection.get(
-                ids=[chunk_id],
-                where=security_where,
-                include=["documents", "metadatas", "embeddings"],
-            )
-            ids = got.get("ids") or []
-            if not ids:
+            got = store.get_by_ids([chunk_id], where=security_where, limit=1)
+            if not got:
                 raise HTTPException(status_code=404, detail=f"分块不存在: {chunk_id}")
-            meta = (got.get("metadatas") or [{}])[0] or {}
+            meta = dict(got[0].metadata or {})
             new_text = body.text.strip()
-            vec = store.embedding_model.encode([new_text], batch_size=1).tolist()[0]
-            store.collection.upsert(ids=[chunk_id], documents=[new_text], embeddings=[vec], metadatas=[meta])
-            if store._bm25 is not None:
-                store._bm25.upsert_documents([chunk_id], [new_text], [meta])
+            store.upsert_chunk(
+                chunk_id, text_value=new_text, metadata=meta, embedding=None
+            )
             return {"id": chunk_id, "text": new_text, "metadata": meta}
 
         return await run_in_threadpool(_patch)
@@ -432,13 +463,26 @@ async def set_document_status(
     record, kb = _editable_document(db, current_user, record_id)
     cfg = get_runtime_config()
     store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
-    updated = await run_in_threadpool(
-        store.update_metadata_for_source,
-        record.source,
-        {"doc_status": body.status},
-    )
-    record.doc_status = body.status
-    db.commit()
+    from src.ingest_transaction import is_unified_store
+
+    if is_unified_store(store):
+        try:
+            updated = store.update_metadata_for_source(
+                record.source, {"doc_status": body.status}, session=db
+            )
+            record.doc_status = body.status
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    else:
+        updated = await run_in_threadpool(
+            store.update_metadata_for_source,
+            record.source,
+            {"doc_status": body.status},
+        )
+        record.doc_status = body.status
+        db.commit()
     _invalidate_document_runtime(kb)
     try:
         get_audit_logger().log(
@@ -471,12 +515,40 @@ async def delete_document(
     record, kb = _editable_document(db, current_user, record_id)
     cfg = get_runtime_config()
     store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
-    deleted_chunks = await run_in_threadpool(
-        store.delete_by_metadata, {"source": record.source}
-    )
+    from src.ingest_transaction import is_unified_store
+
     source_name = record.source
     owner_id = record.user_id
     removed_raw = False
+    if is_unified_store(store):
+        try:
+            deleted_chunks = int(
+                store.delete_by_metadata({"source": source_name}, session=db) or 0
+            )
+            from src.raw_storage import mark_source_blobs_orphaned
+
+            mark_source_blobs_orphaned(
+                db,
+                user_id=owner_id,
+                kb_id=kb["id"],
+                source=source_name,
+                purge=bool(purge_raw),
+            )
+            db.delete(record)
+            db.flush()
+            refresh_kb_stats(db, owner_id, kb["id"], commit=False)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+    else:
+        deleted_chunks = await run_in_threadpool(
+            store.delete_by_metadata, {"source": source_name}
+        )
+        db.delete(record)
+        db.commit()
+        refresh_kb_stats(db, owner_id, kb["id"])
+    # 本地文件只在数据库提交成功后删除，避免回滚后原文丢失。
     if purge_raw and not source_name.startswith(("http://", "https://")):
         raw_base = (
             resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
@@ -490,9 +562,6 @@ async def delete_document(
         if candidate.is_file():
             candidate.unlink()
             removed_raw = True
-    db.delete(record)
-    db.commit()
-    refresh_kb_stats(db, owner_id, kb["id"])
     _invalidate_document_runtime(kb)
     try:
         get_audit_logger().log(
@@ -539,31 +608,62 @@ async def reindex_document(
         raw_path.relative_to(raw_base)
     except ValueError:
         raise HTTPException(status_code=400, detail="原始文件路径不合法") from None
+    blob = None
     if not raw_path.is_file():
-        raise HTTPException(status_code=409, detail="原始文件已不存在，请重新上传后再索引")
+        try:
+            from src.raw_storage import find_active_blob
+
+            blob = find_active_blob(
+                db,
+                user_id=record.user_id,
+                kb_id=kb["id"],
+                source=record.source,
+            )
+        except Exception:  # noqa: BLE001
+            blob = None
+        if blob is None or blob.content is None:
+            raise HTTPException(status_code=409, detail="原始文件已不存在，请重新上传后再索引")
 
     record.index_status = "reindexing"
     record.last_index_error = None
     db.commit()
     try:
-        docs = await run_in_threadpool(
-            enrich_file,
-            raw_path,
-            default_acl=cfg.get("data_quality", {}).get("default_acl", "*"),
-            ocr_cfg=cfg.get("document_loader", {}).get("ocr") or {},
-            xiaomi_cfg=cfg.get("document_loader", {}).get("xiaomi") or {},
-            vision_cfg=cfg.get("document_loader", {}).get("vision") or {},
-        )
-        if not docs:
-            docs = await run_in_threadpool(
-                load_document,
-                raw_path,
-                pdf_engine=cfg.get("document_loader", {}).get("pdf_engine", "pdfplumber"),
-                encoding=cfg.get("document_loader", {}).get("encoding", "utf-8"),
-                ocr_cfg=cfg.get("document_loader", {}).get("ocr") or {},
-                xiaomi_cfg=cfg.get("document_loader", {}).get("xiaomi") or {},
-                vision_cfg=cfg.get("document_loader", {}).get("vision") or {},
+        def _load_for_reindex():
+            from contextlib import nullcontext
+
+            from src.raw_storage import materialize_blob
+
+            context = (
+                materialize_blob(
+                    bytes(blob.content or b""),
+                    blob.original_name or record.source,
+                    suffix=record.file_ext or None,
+                )
+                if blob is not None and blob.content is not None
+                else nullcontext(raw_path)
             )
+            with context as parse_path:
+                loaded = enrich_file(
+                    parse_path,
+                    default_acl=cfg.get("data_quality", {}).get("default_acl", "*"),
+                    ocr_cfg=cfg.get("document_loader", {}).get("ocr") or {},
+                    xiaomi_cfg=cfg.get("document_loader", {}).get("xiaomi") or {},
+                    vision_cfg=cfg.get("document_loader", {}).get("vision") or {},
+                )
+                if not loaded:
+                    loaded = load_document(
+                        parse_path,
+                        pdf_engine=cfg.get("document_loader", {}).get(
+                            "pdf_engine", "pdfplumber"
+                        ),
+                        encoding=cfg.get("document_loader", {}).get("encoding", "utf-8"),
+                        ocr_cfg=cfg.get("document_loader", {}).get("ocr") or {},
+                        xiaomi_cfg=cfg.get("document_loader", {}).get("xiaomi") or {},
+                        vision_cfg=cfg.get("document_loader", {}).get("vision") or {},
+                    )
+                return loaded
+
+        docs = await run_in_threadpool(_load_for_reindex)
         for doc in docs:
             doc.metadata["source"] = record.source
             doc.metadata["title"] = record.title or doc.metadata.get("title") or record.source
@@ -586,14 +686,25 @@ async def reindex_document(
             chunk.metadata["kb_id"] = kb["id"]
             chunk.metadata["doc_status"] = record.doc_status
         store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
-        inserted = await run_in_threadpool(
-            store.replace_chunks_for_sources,
-            chunks,
-            [record.source],
-            lambda: _commit_ingestion_metadata(
-                record.user_id, chunks, report, kb["id"]
-            ),
-        )
+        from src.ingest_transaction import replace_chunks_with_callback
+
+        def _write_reindex() -> int:
+            return replace_chunks_with_callback(
+                store,
+                chunks,
+                [record.source],
+                metadata_writer=lambda tx_db: _commit_ingestion_metadata(
+                    record.user_id,
+                    chunks,
+                    report,
+                    kb["id"],
+                    db=tx_db,
+                    strict_versions=True,
+                ),
+                session=db,
+            )
+
+        inserted = await run_in_threadpool(_write_reindex)
         current = db.query(DocumentRecord).filter(DocumentRecord.id == record_id).first()
         if current is None:
             raise RuntimeError("索引提交后台账记录丢失")
@@ -622,6 +733,12 @@ async def reindex_document(
     except HTTPException:
         raise
     except Exception as exc:
+        # A failed unified-store write leaves the Session in an aborted
+        # PostgreSQL transaction; roll back before recording index_status.
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
         current = db.query(DocumentRecord).filter(DocumentRecord.id == record_id).first()
         if current is not None:
             current.index_status = "failed"

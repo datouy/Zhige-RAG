@@ -77,12 +77,17 @@ def seed_eval_corpus(config_path: str = "config/config.yaml") -> Dict[str, Any]:
         sources = [str(item["filename"]) for item in EVAL_CORPUS]
         store = TenantAwareFactory.get_chroma_store_by_name(kb.collection_name, cfg)
 
-        def _commit() -> None:
-            from api.routes.chat_ingest import _commit_ingestion_metadata
+        from api.routes.chat_ingest import _commit_ingestion_metadata
+        from src.ingest_transaction import replace_chunks_with_callback
 
-            _commit_ingestion_metadata(user.id, chunks, report, kb.id)
-
-        inserted = store.replace_chunks_for_sources(chunks, sources, _commit)
+        inserted = replace_chunks_with_callback(
+            store,
+            chunks,
+            sources,
+            metadata_writer=lambda tx_db: _commit_ingestion_metadata(
+                user.id, chunks, report, kb.id, db=tx_db, strict_versions=True
+            ),
+        )
         return {
             "kb_id": kb.id,
             "kb_name": kb.name,

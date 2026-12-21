@@ -20,12 +20,143 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from src.document_loader import load_directory  # noqa: E402
-from src.kg import KGExtractor, create_kg_store  # noqa: E402
+from src.kg import KGExtractor, create_kg_store, persist_graph  # noqa: E402
 from src.llm import LocalLLM  # noqa: E402
 from src.text_splitter import ChineseTextSplitter, RecursiveTextSplitter  # noqa: E402
 from src.utils import get_logger, load_config, resolve_path  # noqa: E402
 
 logger = get_logger("build_kg")
+
+
+def _extract_and_store(
+    chunks: list[dict],
+    *,
+    llm,
+    store,
+    kg_cfg: dict,
+    documents: int,
+) -> Dict:
+    """Run optional LLM extraction over prepared chunks and persist the graph."""
+    extractor = None
+    if llm is not None:
+        extractor_cfg = kg_cfg.get("extractor", {}) or {}
+        extractor = KGExtractor(
+            llm=llm,
+            max_entities_per_chunk=int(extractor_cfg.get("max_entities_per_chunk", 20)),
+            max_relations_per_chunk=int(extractor_cfg.get("max_relations_per_chunk", 30)),
+        )
+
+    entities, relations, triples = [], [], []
+    if extractor is not None and chunks:
+        entities, relations, triples = extractor.extract_from_chunks(chunks)
+    if entities or relations:
+        persist_graph(store, entities, relations)
+
+    counts = store.count()
+    return {
+        "entities": counts["entities"],
+        "relations": counts["relations"],
+        "triples": len(triples),
+        "documents": int(documents),
+        "chunks": len(chunks),
+    }
+
+
+def _normalize_metadata(raw) -> dict:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", errors="ignore")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            value = json.loads(raw)
+        except (TypeError, ValueError):
+            return {}
+        return value if isinstance(value, dict) else {}
+    return {}
+
+
+def build_from_collection(
+    collection_name: str,
+    *,
+    llm=None,
+    store=None,
+    config_path: str = "config/config.yaml",
+    kb_id: str = "",
+    limit: Optional[int] = None,
+) -> Dict:
+    """Build the graph from chunks already stored in shared PostgreSQL/SQLite.
+
+    Shared raw-document mode has no per-user directory on API/worker pods.
+    Reading ``rag_chunks`` keeps graph extraction usable with multiple
+    replicas and without a PVC. Draft/expired documents are skipped by the
+    same ``doc_status`` rule used by retrieval.
+    """
+    from sqlalchemy import text
+
+    from src.db.database import SessionLocal
+
+    cfg = load_config(config_path)
+    kg_cfg = cfg.get("knowledge_graph", {}) or {}
+    collection = str(collection_name or "").strip()
+    if not collection:
+        raise ValueError("collection_name 不能为空")
+    if store is None:
+        raise ValueError("build_from_collection 需要显式传入隔离的图谱 store")
+
+    db = SessionLocal()
+    try:
+        rows = db.execute(
+            text(
+                "SELECT id, text, source, metadata FROM rag_chunks "
+                "WHERE collection_name = :c ORDER BY source ASC, chunk_index ASC"
+            ),
+            {"c": collection},
+        ).fetchall()
+    finally:
+        db.close()
+
+    chunks: list[dict] = []
+    sources: set[str] = set()
+    for row in rows:
+        metadata = _normalize_metadata(row[3])
+        status = str(metadata.get("doc_status") or "active").strip().lower()
+        if status != "active":
+            continue
+        row_kb = str(metadata.get("kb_id") or "")
+        if kb_id and row_kb and row_kb != str(kb_id):
+            continue
+        source = str(row[2] or metadata.get("source") or "")
+        if not source:
+            continue
+        chunks.append(
+            {
+                "text": str(row[1] or ""),
+                "source_doc": source,
+                "chunk_id": str(row[0]),
+                "metadata": metadata,
+            }
+        )
+        sources.add(source)
+        if limit is not None and int(limit) > 0 and len(chunks) >= int(limit):
+            break
+    if not chunks:
+        logger.info("共享向量表中没有可构建图谱的 active 分块: %s", collection)
+        counts = store.count()
+        return {
+            "entities": counts["entities"],
+            "relations": counts["relations"],
+            "triples": 0,
+            "documents": 0,
+            "chunks": 0,
+        }
+    return _extract_and_store(
+        chunks,
+        llm=llm,
+        store=store,
+        kg_cfg=kg_cfg,
+        documents=len(sources),
+    )
 
 
 def get_splitter(cfg: dict):
@@ -109,31 +240,13 @@ def build(
             store_kg_cfg = {**store_kg_cfg, "backend": backend}
         store = create_kg_store(store_kg_cfg)
 
-    extractor = None
-    if llm is not None:
-        extractor_cfg = kg_cfg.get("extractor", {}) or {}
-        extractor = KGExtractor(
-            llm=llm,
-            max_entities_per_chunk=int(extractor_cfg.get("max_entities_per_chunk", 20)),
-            max_relations_per_chunk=int(extractor_cfg.get("max_relations_per_chunk", 30)),
-        )
-
-    entities, relations, triples = [], [], []
-    if extractor is not None and chunks:
-        entities, relations, triples = extractor.extract_from_chunks(chunks)
-    if entities:
-        store.upsert_entities(entities)
-    if relations:
-        store.upsert_relations(relations)
-
-    counts = store.count()
-    return {
-        "entities": counts["entities"],
-        "relations": counts["relations"],
-        "triples": len(triples),
-        "documents": len(docs),
-        "chunks": len(chunks),
-    }
+    return _extract_and_store(
+        chunks,
+        llm=llm,
+        store=store,
+        kg_cfg=kg_cfg,
+        documents=len(docs),
+    )
 
 
 def main() -> int:

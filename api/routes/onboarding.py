@@ -127,19 +127,24 @@ async def create_demo(
         except KBError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    from src.raw_storage import raw_storage_backend, store_pending_blob
+
+    shared_raw = raw_storage_backend(cfg) == "postgres"
     raw_dir = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw")) / current_user.id[:8]
-    ensure_dir(raw_dir)
+    if not shared_raw:
+        ensure_dir(raw_dir)
     docs = []
     for item in DEMO_DOCS:
         path = raw_dir / item["filename"]
-        path.write_text(item["content"], encoding="utf-8")
+        if not shared_raw:
+            path.write_text(item["content"], encoding="utf-8")
         docs.append(
             Document(
                 page=1,
                 content=item["content"],
                 metadata={
                     "source": item["filename"],
-                    "filepath": str(path),
+                    "filepath": str(path) if not shared_raw else item["filename"],
                     "title": item["title"],
                     "ext": ".md",
                     "doc_status": "active",
@@ -168,17 +173,47 @@ async def create_demo(
 
     store = TenantAwareFactory.get_chroma_store_by_name(kb.collection_name, cfg)
 
-    def _commit() -> None:
-        from api.routes.chat_ingest import _commit_ingestion_metadata
+    from api.routes.chat_ingest import _commit_ingestion_metadata
+    from src.ingest_transaction import replace_chunks_with_callback
 
-        _commit_ingestion_metadata(current_user.id, chunks, report, kb.id)
+    demo_sources = [str(item["filename"]) for item in DEMO_DOCS]
 
-    inserted = await run_in_threadpool(
-        store.replace_chunks_for_sources,
-        chunks,
-        [str(item["filename"]) for item in DEMO_DOCS],
-        _commit,
-    )
+    def _write() -> int:
+        def _metadata_writer(tx_db) -> None:
+            if shared_raw and tx_db is not None:
+                chunk_sources = {
+                    str(chunk.metadata.get("source") or "") for chunk in chunks
+                }
+                report["raw_blob_ids"] = {
+                    str(item["filename"]): store_pending_blob(
+                        tx_db,
+                        user_id=current_user.id,
+                        kb_id=kb.id,
+                        source=str(item["filename"]),
+                        original_name=str(item["filename"]),
+                        content=str(item["content"]).encode("utf-8"),
+                        content_type="text/markdown; charset=utf-8",
+                    )
+                    for item in DEMO_DOCS
+                    if str(item["filename"]) in chunk_sources
+                }
+            _commit_ingestion_metadata(
+                current_user.id,
+                chunks,
+                report,
+                kb.id,
+                db=tx_db,
+                strict_versions=True,
+            )
+
+        return replace_chunks_with_callback(
+            store,
+            chunks,
+            demo_sources,
+            metadata_writer=_metadata_writer,
+        )
+
+    inserted = await run_in_threadpool(_write)
     try:
         from api.deps import invalidate_runtime_cache_without_loading
 

@@ -18,9 +18,9 @@ from collections import OrderedDict
 from threading import Lock
 
 from src.utils import get_logger
-from src.vector_store import ChromaStore, hybrid_kwargs
+from src.vector_store import ChromaStore, VectorStoreHealthError, hybrid_kwargs
 from src.embeddings import EmbeddingModel
-from src.kg.store import SQLiteGraphStore
+from src.kg.store import PostgresGraphStore, SQLiteGraphStore, create_kg_store
 
 logger = get_logger("factories")
 
@@ -46,14 +46,61 @@ def _sanitize_user_id(user_id: str) -> str:
     return f"u{clean}"
 
 
+def _vector_backend(config: dict) -> str:
+    raw = os.getenv("VECTOR_STORE_BACKEND", "").strip()
+    if not raw:
+        raw = str((config.get("vector_store") or {}).get("backend") or "chroma")
+    backend = raw.strip().lower()
+    if backend in {"pgvector", "pg", "postgres", "postgresql", "database"}:
+        return "pgvector"
+    if backend in {"chroma", "local", ""}:
+        return "chroma"
+    raise VectorStoreHealthError(f"不支持的向量库后端: {raw}")
+
+
+def _kg_backend(config: dict) -> str:
+    raw = os.getenv("KG_BACKEND", "").strip()
+    if not raw:
+        raw = str((config.get("knowledge_graph") or {}).get("backend") or "sqlite")
+    backend = raw.strip().lower()
+    if backend in {"postgres", "postgresql", "database", "sql"}:
+        return "postgres"
+    return backend or "sqlite"
+
+
+def _configured_dsn_matches_main(configured_dsn: str) -> bool:
+    """Unified transactions require pgvector to use the main database."""
+    from sqlalchemy.engine import make_url
+
+    from src.db.database import engine as main_engine
+
+    raw = str(configured_dsn or "").strip()
+    if raw.startswith("postgres://"):
+        raw = "postgresql://" + raw[len("postgres://") :]
+    try:
+        configured = make_url(raw)
+        main = main_engine.url
+    except Exception:  # noqa: BLE001
+        return False
+
+    def _endpoint(url: Any) -> tuple[str, int, str]:
+        return (
+            str(url.host or "").lower(),
+            int(url.port or 5432),
+            str(url.database or ""),
+        )
+
+    return _endpoint(configured) == _endpoint(main)
+
+
 class TenantAwareFactory:
     """多租户组件工厂，按 user_id 隔离资源。"""
     _lock = Lock()
-    _chroma_stores: OrderedDict[str, ChromaStore] = OrderedDict()
+    _chroma_stores: OrderedDict[str, Any] = OrderedDict()
     # user_id -> 其名下的 collection 全名集合（用于 cleanup 反查，
     # 因为 chroma_stores 的 key 是脱敏后的名字，无法从 user_id 直接匹配）
     _user_collections: Dict[str, Set[str]] = {}
-    _kg_stores: Dict[str, SQLiteGraphStore] = {}
+    _kg_stores: Dict[str, Any] = {}
     _embedding: Optional[EmbeddingModel] = None
     _CHROMA_CACHE_MAX = int(os.getenv("RAG_CHROMA_CACHE_MAX", "32") or 32)
 
@@ -77,8 +124,50 @@ class TenantAwareFactory:
         return cls._embedding
 
     @classmethod
-    def get_chroma_store(cls, user_id: str, config: dict) -> ChromaStore:
-        """获取用户专属的 ChromaStore。
+    def _build_vector_store(
+        cls, collection_name: str, config: dict, embedding: Any = None
+    ) -> Any:
+        backend = _vector_backend(config)
+        embed = embedding if embedding is not None else cls.get_embedding(config)
+        distance_fn = (config.get("vector_store") or {}).get("distance_fn", "cosine")
+        hybrid = hybrid_kwargs(config.get("vector_store", {}))
+        if backend == "pgvector":
+            from src.db.database import SessionLocal, engine as main_engine
+            from src.vector_store_pgvector import PgVectorStore
+
+            if main_engine.dialect.name != "postgresql":
+                raise VectorStoreHealthError(
+                    "VECTOR_STORE_BACKEND=pgvector 需要主数据库 DATABASE_URL 指向 PostgreSQL；"
+                    "当前主库为 SQLite，无法启用统一事务存储"
+                )
+            pg_dsn = str((config.get("vector_store") or {}).get("pgvector_dsn") or "").strip()
+            if pg_dsn and not _configured_dsn_matches_main(pg_dsn):
+                raise VectorStoreHealthError(
+                    "vector_store.pgvector_dsn 与主 DATABASE_URL 不是同一个数据库；"
+                    "统一事务模式要求向量与业务表共享同一 PostgreSQL 实例和库"
+                )
+            return PgVectorStore(
+                collection_name=collection_name,
+                embedding_model=embed,
+                distance_fn=distance_fn,
+                engine=main_engine,
+                session_factory=SessionLocal,
+                **hybrid,
+            )
+        persist_dir = (config.get("vector_store") or {}).get(
+            "persist_directory", "data/chroma_db"
+        )
+        return ChromaStore(
+            persist_directory=persist_dir,
+            collection_name=collection_name,
+            embedding_model=embed,
+            distance_fn=distance_fn,
+            **hybrid,
+        )
+
+    @classmethod
+    def get_chroma_store(cls, user_id: str, config: dict) -> Any:
+        """获取用户专属的向量库（按配置返回 Chroma 或统一 PgVectorStore）。
 
         collection_name 格式：{sanitized_user_id}_{base_collection_name}
         例如：u1a2b3c4d5e6f7g8h_chinese_rag_kb
@@ -96,19 +185,10 @@ class TenantAwareFactory:
                 cls._chroma_stores.move_to_end(collection_name)
                 return cls._chroma_stores[collection_name]
 
-        # 注意：get_embedding 内部会再次获取 _lock，而 threading.Lock 不可重入，
-        # 必须在锁外调用，否则同线程二次加锁直接死锁。
-        embed = cls.get_embedding(config)
+        built = cls._build_vector_store(collection_name, config)
         with cls._lock:
             if collection_name not in cls._chroma_stores:
-                persist_dir = config["vector_store"]["persist_directory"]
-                cls._chroma_stores[collection_name] = ChromaStore(
-                    persist_directory=persist_dir,
-                    collection_name=collection_name,
-                    embedding_model=embed,
-                    distance_fn=config["vector_store"].get("distance_fn", "cosine"),
-                    **hybrid_kwargs(config.get("vector_store", {})),
-                )
+                cls._chroma_stores[collection_name] = built
                 cls._user_collections.setdefault(user_id, set()).add(collection_name)
             cls._chroma_stores.move_to_end(collection_name)
             while len(cls._chroma_stores) > cls._CHROMA_CACHE_MAX:
@@ -116,43 +196,65 @@ class TenantAwareFactory:
             return cls._chroma_stores[collection_name]
 
     @classmethod
-    def get_chroma_store_by_name(cls, collection_name: str, config: dict) -> ChromaStore:
+    def get_chroma_store_by_name(cls, collection_name: str, config: dict) -> Any:
         """通过完整 collection_name 获取 ChromaStore（不隔离用户）。"""
         with cls._lock:
             if collection_name in cls._chroma_stores:
                 cls._chroma_stores.move_to_end(collection_name)
                 return cls._chroma_stores[collection_name]
 
-        embed = cls.get_embedding(config)
+        built = cls._build_vector_store(collection_name, config)
         with cls._lock:
             if collection_name not in cls._chroma_stores:
-                persist_dir = config["vector_store"]["persist_directory"]
-                cls._chroma_stores[collection_name] = ChromaStore(
-                    persist_directory=persist_dir,
-                    collection_name=collection_name,
-                    embedding_model=embed,
-                    distance_fn=config["vector_store"].get("distance_fn", "cosine"),
-                    **hybrid_kwargs(config.get("vector_store", {})),
-                )
+                cls._chroma_stores[collection_name] = built
             cls._chroma_stores.move_to_end(collection_name)
             while len(cls._chroma_stores) > cls._CHROMA_CACHE_MAX:
                 cls._chroma_stores.popitem(last=False)
             return cls._chroma_stores[collection_name]
 
     @classmethod
-    def get_kg_store(cls, user_id: str, config: dict) -> SQLiteGraphStore:
-        """获取用户专属的 KG SQLite Store。
+    def evict_collection(cls, collection_name: str) -> None:
+        """Drop one cached collection store after its rows were deleted."""
+        with cls._lock:
+            cls._chroma_stores.pop(collection_name, None)
+            for collections in cls._user_collections.values():
+                collections.discard(collection_name)
+
+    @classmethod
+    def get_kg_store(cls, user_id: str, config: dict) -> Any:
+        """获取用户专属的图谱存储（共享 PostgreSQL 或本地 SQLite）。
 
         db_path 格式：{项目根}/data/kg_{user_id}.db
         """
-        if user_id not in cls._kg_stores:
+        backend = _kg_backend(config)
+        cache_key = f"{backend}:{user_id}"
+        if cache_key not in cls._kg_stores:
             with cls._lock:
-                if user_id not in cls._kg_stores:
-                    # 锚定项目根目录，避免受进程工作目录影响
-                    db_path = _runtime_data_dir() / f"kg_{user_id}.db"
-                    db_path.parent.mkdir(parents=True, exist_ok=True)
-                    cls._kg_stores[user_id] = SQLiteGraphStore(db_path=str(db_path))
-        return cls._kg_stores[user_id]
+                if cache_key not in cls._kg_stores:
+                    if backend == "postgres":
+                        from src.db.database import SessionLocal, engine as main_engine
+
+                        if main_engine.dialect.name != "postgresql":
+                            raise RuntimeError(
+                                "KG_BACKEND=postgres 需要主数据库指向 PostgreSQL"
+                            )
+                        cls._kg_stores[cache_key] = PostgresGraphStore(
+                            tenant_id=user_id,
+                            session_factory=SessionLocal,
+                            engine=main_engine,
+                        )
+                    elif backend in {"sqlite", "local"}:
+                        # 锚定项目根目录，避免受进程工作目录影响
+                        db_path = _runtime_data_dir() / f"kg_{user_id}.db"
+                        db_path.parent.mkdir(parents=True, exist_ok=True)
+                        cls._kg_stores[cache_key] = SQLiteGraphStore(
+                            db_path=str(db_path)
+                        )
+                    else:
+                        kg_cfg = dict(config.get("knowledge_graph") or {})
+                        kg_cfg["backend"] = backend
+                        cls._kg_stores[cache_key] = create_kg_store(kg_cfg)
+        return cls._kg_stores[cache_key]
 
     @classmethod
     def cleanup_user(cls, user_id: str, config: dict) -> None:
@@ -172,26 +274,50 @@ class TenantAwareFactory:
                 cls._chroma_stores.pop(name) for name in names if name in cls._chroma_stores
             ]
             cls._user_collections.pop(user_id, None)
-            kg_store = cls._kg_stores.pop(user_id, None)
+            kg_stores = [
+                cls._kg_stores.pop(key)
+                for key in list(cls._kg_stores)
+                if key.endswith(f":{user_id}")
+            ]
 
         # 慢操作放在锁外：删除 collection 与关闭 KG 连接都是 IO
         for store in stores:
             try:
-                store.client.delete_collection(store.collection_name)
+                if hasattr(store, "client") and hasattr(store, "collection"):
+                    store.client.delete_collection(store.collection_name)
+                elif hasattr(store, "reset"):
+                    store.reset()
+                    if getattr(store, "backend_name", "") == "pgvector":
+                        from sqlalchemy import text
+
+                        from src.db.database import engine as _main_engine
+
+                        with _main_engine.begin() as conn:
+                            conn.execute(
+                                text(
+                                    "DELETE FROM rag_collection_revisions "
+                                    "WHERE collection_name = :c"
+                                ),
+                                {"c": store.collection_name},
+                            )
                 logger.info("已删除用户 %s 的 collection %s", user_id, store.collection_name)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("删除 collection %s 失败: %s", store.collection_name, exc)
 
-        if kg_store is not None:
+        for kg_store in kg_stores:
             try:
-                kg_store.close()
+                if isinstance(kg_store, PostgresGraphStore):
+                    kg_store.clear()
+                elif hasattr(kg_store, "close"):
+                    kg_store.close()
             except Exception:  # noqa: BLE001
                 pass
 
-        # 删除 KG SQLite 文件（路径与 get_kg_store 一致）
-        kg_db = _runtime_data_dir() / f"kg_{user_id}.db"
-        if kg_db.exists():
-            kg_db.unlink()
+        # 仅本地 SQLite 图谱需要清理磁盘文件；PostgreSQL 数据已按租户删除。
+        if any(isinstance(item, SQLiteGraphStore) for item in kg_stores):
+            kg_db = _runtime_data_dir() / f"kg_{user_id}.db"
+            if kg_db.exists():
+                kg_db.unlink()
 
     @classmethod
     def reset(cls) -> None:

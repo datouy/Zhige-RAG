@@ -161,28 +161,46 @@ class GetDocumentChunksTool(Tool):
             from src.vector_store import build_security_where
 
             security_where = build_security_where(
-                extra_where={"source": {"$eq": source}},
                 acl_groups=self.allowed_groups,
             )
-            res = self.vector_store.collection.get(
-                where=security_where,
-                include=["documents", "metadatas"],
-                limit=limit,
-            )
+            getter = getattr(self.vector_store, "get_by_source", None)
+            if callable(getter):
+                hits = getter(source, where=security_where, limit=limit)
+                legacy_res = None
+            else:  # 兼容自定义存储/旧测试替身的 collection 接口
+                legacy_res = self.vector_store.collection.get(
+                    where=build_security_where(
+                        extra_where={"source": {"$eq": source}},
+                        acl_groups=self.allowed_groups,
+                    ),
+                    include=["documents", "metadatas"],
+                    limit=limit,
+                )
+                hits = []
         except Exception as exc:  # noqa: BLE001
             return ToolResult(success=False, content=None, error=str(exc))
         chunks: List[Dict[str, Any]] = []
-        ids = res.get("ids") or []
-        docs = res.get("documents") or []
-        metas = res.get("metadatas") or []
-        for i, doc in enumerate(docs):
-            chunks.append(
-                {
-                    "id": ids[i] if i < len(ids) else f"chunk_{i}",
-                    "text": doc[:500],
-                    "metadata": metas[i] if i < len(metas) else {},
-                }
-            )
+        if legacy_res is not None:
+            ids = legacy_res.get("ids") or []
+            docs = legacy_res.get("documents") or []
+            metas = legacy_res.get("metadatas") or []
+            for i, doc in enumerate(docs):
+                chunks.append(
+                    {
+                        "id": ids[i] if i < len(ids) else f"chunk_{i}",
+                        "text": str(doc or "")[:500],
+                        "metadata": metas[i] if i < len(metas) else {},
+                    }
+                )
+        else:
+            for i, hit in enumerate(hits):
+                chunks.append(
+                    {
+                        "id": hit.id or f"chunk_{i}",
+                        "text": str(hit.text or "")[:500],
+                        "metadata": hit.metadata or {},
+                    }
+                )
         return ToolResult(
             success=True,
             content={"source": source, "chunks": chunks, "total": len(chunks)},

@@ -21,15 +21,23 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy.orm import Session
 
 from src.db.models import (
+    ACLTemplate,
     ChatMessage,
     ChatSession,
+    DocumentAsset,
     DocumentRecord,
+    DocumentTable,
+    DocumentVersion,
+    GovernanceReminder,
     KnowledgeBase,
     KnowledgeBaseMember,
+    KnowledgeGap,
     SavedAgent,
+    SourceConnector,
+    StoredDocumentBlob,
     User,
 )
-from src.factories import _sanitize_user_id
+from src.factories import TenantAwareFactory, _sanitize_user_id
 from src.utils import get_logger, resolve_path
 
 logger = get_logger("kb_service")
@@ -297,10 +305,73 @@ def delete_kb(db: Session, user_id: str, kb_id: str, cfg: Dict[str, Any]) -> Dic
     if kb.is_default:
         raise KBError("默认知识库不能删除（可在其中清空文档）")
 
+    collection_removed = False
+    unified_removed = False
+    try:
+        store = TenantAwareFactory.get_chroma_store_by_name(kb.collection_name, cfg)
+    except Exception:
+        # In a configured shared-storage deployment, a broken vector backend
+        # must abort deletion instead of leaving orphaned rows behind.
+        from src.factories import _vector_backend
+
+        if _vector_backend(cfg) == "pgvector":
+            raise
+        store = None
+    if store is not None:
+        from src.ingest_transaction import is_unified_store
+
+        unified_removed = is_unified_store(store)
+    if unified_removed:
+        try:
+            store.reset(session=db)
+            from sqlalchemy import text as _sa_text
+
+            db.execute(
+                _sa_text(
+                    "DELETE FROM rag_collection_revisions "
+                    "WHERE collection_name = :c"
+                ),
+                {"c": kb.collection_name},
+            )
+            db.query(StoredDocumentBlob).filter(
+                StoredDocumentBlob.user_id == user_id,
+                StoredDocumentBlob.kb_id == kb_id,
+            ).delete(synchronize_session=False)
+        except Exception:
+            db.rollback()
+            raise
+
     removed_docs = (
         db.query(DocumentRecord)
         .filter(DocumentRecord.user_id == user_id, DocumentRecord.kb_id == kb_id)
         .delete(synchronize_session=False)
+    )
+    # Related governance, version and connector rows are scoped to the KB too;
+    # deleting only DocumentRecord would leave history/ACL/connector orphans
+    # (and, with shared storage, rows that still reference deleted vectors).
+    db.query(DocumentVersion).filter(DocumentVersion.kb_id == kb_id).delete(
+        synchronize_session=False
+    )
+    db.query(DocumentTable).filter(DocumentTable.kb_id == kb_id).delete(
+        synchronize_session=False
+    )
+    db.query(DocumentAsset).filter(DocumentAsset.kb_id == kb_id).delete(
+        synchronize_session=False
+    )
+    db.query(GovernanceReminder).filter(GovernanceReminder.kb_id == kb_id).delete(
+        synchronize_session=False
+    )
+    db.query(KnowledgeBaseMember).filter(KnowledgeBaseMember.kb_id == kb_id).delete(
+        synchronize_session=False
+    )
+    db.query(KnowledgeGap).filter(KnowledgeGap.kb_id == kb_id).delete(
+        synchronize_session=False
+    )
+    db.query(SourceConnector).filter(SourceConnector.kb_id == kb_id).delete(
+        synchronize_session=False
+    )
+    db.query(ACLTemplate).filter(ACLTemplate.kb_id == kb_id).delete(
+        synchronize_session=False
     )
     session_ids = [
         row[0]
@@ -322,8 +393,11 @@ def delete_kb(db: Session, user_id: str, kb_id: str, cfg: Dict[str, Any]) -> Dic
     )
     db.delete(kb)
     db.commit()
-
-    collection_removed = _drop_collection(kb.collection_name, cfg)
+    if unified_removed:
+        TenantAwareFactory.evict_collection(kb.collection_name)
+        collection_removed = True
+    else:
+        collection_removed = _drop_collection(kb.collection_name, cfg)
     logger.info(
         "删除知识库 %s：文档 %d 条、会话 %d 个、Agent %d 个、collection=%s(%s)",
         kb.name,

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import shutil
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -853,12 +855,21 @@ def _resolve_ingest_acl_template(
         db.close()
 
 
-def _maybe_trigger_kg_build(user_id: str, cfg: Dict[str, Any]) -> None:
+def _maybe_trigger_kg_build(
+    user_id: str,
+    cfg: Dict[str, Any],
+    *,
+    collection_name: str = "",
+    kb_id: str = "",
+) -> None:
     """入库后按需异步构建知识图谱（P1-6）。
 
     仅在 knowledge_graph.enabled 且 auto_build_on_ingest 同时开启，
     并且存在可用的生成式 LLM 时提交后台任务。extractive（无 LLM）模式、
     LLM 未就绪、raw 目录不存在时静默跳过，绝不影响入库主链路。
+
+    共享原文模式（``RAW_STORAGE_BACKEND=postgres``）没有本地 raw 目录，
+    图谱任务改为从共享 ``rag_chunks`` 表中读取该知识库的 active 分块。
     """
     kg_cfg = cfg.get("knowledge_graph") or {}
     if not kg_cfg.get("enabled") or not kg_cfg.get("auto_build_on_ingest"):
@@ -875,28 +886,56 @@ def _maybe_trigger_kg_build(user_id: str, cfg: Dict[str, Any]) -> None:
         return
     if llm is None:
         return
-    raw_dir = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw")) / user_id[:8]
-    if not raw_dir.exists():
-        return
+    from src.raw_storage import raw_storage_backend
+
+    shared_raw = raw_storage_backend(cfg) == "postgres"
+    raw_dir = None
+    if shared_raw:
+        if not collection_name:
+            return
+        job_meta = {
+            "collection_name": collection_name,
+            "kb_id": kb_id,
+            "user_id": user_id,
+            "owner_id": user_id,
+        }
+        job_label = "知识图谱自动构建"
+    else:
+        raw_dir = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw")) / user_id[:8]
+        if not raw_dir.exists():
+            return
+        job_meta = {"dir": str(raw_dir), "user_id": user_id, "owner_id": user_id}
+        job_label = "知识图谱自动构建"
     try:
         from src.ingest_jobs import create_job, dispatch as _dispatch_job
-        from scripts.build_kg import build as _build_kg
 
-        job_id = create_job(
-            "kg_build",
-            "知识图谱自动构建",
-            {"dir": str(raw_dir), "user_id": user_id, "owner_id": user_id},
-        )
+        job_id = create_job("kg_build", job_label, job_meta)
 
         def _bg(reporter) -> Dict[str, Any]:
             reporter(0.05, "extract")
             kg = TenantAwareFactory.get_kg_store(user_id, cfg)
-            summary = _build_kg(input_dir=str(raw_dir), llm=llm, store=kg)
+            if shared_raw:
+                from scripts.build_kg import build_from_collection
+
+                summary = build_from_collection(
+                    collection_name,
+                    llm=llm,
+                    store=kg,
+                    kb_id=kb_id,
+                )
+            else:
+                from scripts.build_kg import build as _build_kg
+
+                summary = _build_kg(input_dir=str(raw_dir), llm=llm, store=kg)
             reporter(1.0, "done")
             return summary
 
         _dispatch_job(_bg, job_id)
-        logger.info("已提交知识图谱后台构建任务 %s（%s）", job_id, raw_dir)
+        logger.info(
+            "已提交知识图谱后台构建任务 %s（%s）",
+            job_id,
+            collection_name if shared_raw else raw_dir,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning("提交 KG 后台构建任务失败: %s", exc)
 
@@ -928,23 +967,37 @@ async def ingest_file(
     通过 ``GET /api/v1/ingest/jobs/{job_id}`` 轮询进度（50MB文件不再超时）。
     """
     user: User = current_user
+    pending_blob_id = ""
+    staging_dir: Optional[Path] = None
     try:
         cfg = get_runtime_config()
+        from src.raw_storage import raw_storage_backend
 
-        # 保存上传文件到用户隔离目录（文件名清洗，防路径遍历）
-        raw_dir = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
-        user_raw_dir = raw_dir / user.id[:8]
-        ensure_dir(user_raw_dir)
         safe_name = _safe_filename(file.filename)
         _check_extension(safe_name)
-        temp_path = user_raw_dir / safe_name
+        _use_blob = raw_storage_backend(cfg) == "postgres"
+        if _use_blob:
+            # 共享原文模式下原文只落 PostgreSQL；上传暂存使用每请求独立目录，
+            # 避免并发上传同名文件互相覆盖，也不依赖 Pod 本地持久盘。
+            staging_dir = Path(tempfile.mkdtemp(prefix="zhige-upload-"))
+            temp_path = staging_dir / safe_name
+        else:
+            # 保存上传文件到用户隔离目录（文件名清洗，防路径遍历）
+            raw_dir = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
+            user_raw_dir = raw_dir / user.id[:8]
+            ensure_dir(user_raw_dir)
+            temp_path = user_raw_dir / safe_name
 
         max_bytes = _get_upload_limit_mb(cfg) * 1024 * 1024
         await run_in_threadpool(_save_upload_stream, file, temp_path, max_bytes)
 
         # P1 异步入库：background=true 时落盘后即返，后台线程做重活
         if background:
-            from src.ingest_jobs import create_job, dispatch as _dispatch_job
+            from src.ingest_jobs import (
+                create_job,
+                dispatch as _dispatch_job,
+            )
+            from src.raw_storage import store_pending_blob
 
             _kb_early = _resolve_kb(
                 user,
@@ -959,61 +1012,108 @@ async def ingest_file(
             _uid, _kbid, _cfg_snapshot = _kb_early["owner_id"], _kb_early["id"], dict(cfg)
             _orig_name = file.filename
             _tmp = str(temp_path)
-            job_id = create_job(
-                "file",
-                _orig_name or safe_name,
-                {
-                    "kb_id": _kbid,
-                    "kb_name": _kb_early.get("name", ""),
-                    "collection_name": _kb_early["collection_name"],
-                    "owner_id": _uid,
-                    "path": _tmp,
-                    "user_id": user.id,
-                    "actor_id": user.id,
-                    "change_note": change_note,
-                    "require_review": bool(require_review),
-                    "original_name": _orig_name or safe_name,
-                    "acl_template": _acl_policy,
-                },
-            )
+            _blob_id = ""
+            _job_meta = {
+                "kb_id": _kbid,
+                "kb_name": _kb_early.get("name", ""),
+                "collection_name": _kb_early["collection_name"],
+                "owner_id": _uid,
+                "user_id": user.id,
+                "actor_id": user.id,
+                "change_note": change_note,
+                "require_review": bool(require_review),
+                "original_name": _orig_name or safe_name,
+                "acl_template": _acl_policy,
+            }
+            if _use_blob:
+                _content = await run_in_threadpool(temp_path.read_bytes)
+                _job_db = SessionLocal()
+                try:
+                    with _job_db.begin():
+                        _blob_id = store_pending_blob(
+                            _job_db,
+                            user_id=_uid,
+                            kb_id=_kbid,
+                            source=safe_name,
+                            original_name=_orig_name or safe_name,
+                            content=_content,
+                            content_type=getattr(file, "content_type", None),
+                        )
+                        _job_meta["blob_id"] = _blob_id
+                        job_id = create_job(
+                            "file",
+                            _orig_name or safe_name,
+                            _job_meta,
+                            session=_job_db,
+                        )
+                finally:
+                    _job_db.close()
+                temp_path.unlink(missing_ok=True)
+            else:
+                _job_meta["path"] = _tmp
+                try:
+                    job_id = create_job("file", _orig_name or safe_name, _job_meta)
+                except Exception:
+                    temp_path.unlink(missing_ok=True)
+                    raise
 
-            def _bg_file(reporter) -> Dict[str, Any]:
+            def _run_bg_file(reporter) -> Dict[str, Any]:
+                from contextlib import nullcontext
                 from pathlib import Path as _P
+
                 reporter(0.1, "parse")
                 _split = get_splitter(_cfg_snapshot)
                 ocr_c = (_cfg_snapshot.get("document_loader", {}).get("ocr")) or {}
                 xiaomi_c = (_cfg_snapshot.get("document_loader", {}).get("xiaomi")) or {}
                 vision_c = (_cfg_snapshot.get("document_loader", {}).get("vision")) or {}
-                docs = enrich_file(
-                    _P(_tmp),
-                    default_acl=(
-                        _acl_policy["acl"]
-                        if _acl_policy
-                        else _cfg_snapshot.get("data_quality", {}).get("default_acl", "*")
-                    ),
-                    ocr_cfg=ocr_c,
-                    xiaomi_cfg=xiaomi_c,
-                    vision_cfg=vision_c,
-                )
-                if not docs:
-                    docs = load_document(
-                        _P(_tmp),
-                        pdf_engine=_cfg_snapshot["document_loader"].get("pdf_engine", "pdfplumber"),
-                        encoding=_cfg_snapshot["document_loader"].get("encoding", "utf-8"),
+                if _blob_id:
+                    from src.raw_storage import get_blob, materialize_blob
+
+                    _blob_db = SessionLocal()
+                    try:
+                        _blob_row = get_blob(_blob_db, _blob_id)
+                        if _blob_row is None:
+                            raise RuntimeError(f"待入库原始文件不存在: {_blob_id}")
+                        _blob_bytes = bytes(_blob_row.content or b"")
+                        _blob_name = _blob_row.source or safe_name
+                    finally:
+                        _blob_db.close()
+                    _parse_ctx = materialize_blob(_blob_bytes, _blob_name)
+                else:
+                    _parse_ctx = nullcontext(_P(_tmp))
+                with _parse_ctx as _parse_path:
+                    docs = enrich_file(
+                        _parse_path,
+                        default_acl=(
+                            _acl_policy["acl"]
+                            if _acl_policy
+                            else _cfg_snapshot.get("data_quality", {}).get("default_acl", "*")
+                        ),
                         ocr_cfg=ocr_c,
                         xiaomi_cfg=xiaomi_c,
                         vision_cfg=vision_c,
                     )
-                if _acl_policy:
-                    apply_acl_template(docs, _acl_policy)
-                chunks, rep = run_data_pipeline(
-                    docs, _cfg_snapshot, _split,
-                    decision_provider=_ingest_guard_provider(_cfg_snapshot))
-                if _acl_policy:
-                    apply_acl_template(chunks, _acl_policy)
+                    if not docs:
+                        docs = load_document(
+                            _parse_path,
+                            pdf_engine=_cfg_snapshot["document_loader"].get("pdf_engine", "pdfplumber"),
+                            encoding=_cfg_snapshot["document_loader"].get("encoding", "utf-8"),
+                            ocr_cfg=ocr_c,
+                            xiaomi_cfg=xiaomi_c,
+                            vision_cfg=vision_c,
+                        )
+                    if _acl_policy:
+                        apply_acl_template(docs, _acl_policy)
+                    chunks, rep = run_data_pipeline(
+                        docs, _cfg_snapshot, _split,
+                        decision_provider=_ingest_guard_provider(_cfg_snapshot))
+                    if _acl_policy:
+                        apply_acl_template(chunks, _acl_policy)
                 rep["docs"] = len(docs)
                 rep["actor_id"] = user.id
                 rep["change_note"] = change_note
+                if _blob_id:
+                    rep["raw_blob_id"] = _blob_id
                 if not chunks:
                     raise RuntimeError(f"文件解析后没有可用内容: {rep.get('gate', {})}")
                 for c in chunks:
@@ -1046,7 +1146,6 @@ async def ingest_file(
                             "collection_name": _kb_early["collection_name"]}
                 _store = TenantAwareFactory.get_chroma_store_by_name(
                     _kb_info["collection_name"], _cfg_snapshot)
-                # 分批128由 add_chunks 内部处理；大文件不一次性爆内存
                 n, incremental = _replace_changed_sources(
                     store=_store,
                     user_id=_uid,
@@ -1060,14 +1159,43 @@ async def ingest_file(
                     _grp(user_id=_uid, kb=_kb_early).invalidate_answer_cache()
                 except Exception:
                     pass
-                _maybe_trigger_kg_build(_uid, _cfg_snapshot)
+                _maybe_trigger_kg_build(
+                    _uid,
+                    _cfg_snapshot,
+                    collection_name=_kb_early["collection_name"],
+                    kb_id=_kbid,
+                )
                 return {"filename": _orig_name, "docs": len(docs),
                         "chunks": len(chunks), "ingested": n,
                         "changed": incremental["changed"],
                         "unchanged": incremental["unchanged"],
                         "kb_id": _kbid, "data_quality": rep}
 
-            _dispatch_job(_bg_file, job_id)
+            def _bg_file(reporter) -> Dict[str, Any]:
+                try:
+                    return _run_bg_file(reporter)
+                except Exception:
+                    if _blob_id:
+                        try:
+                            from src.raw_storage import discard_pending_blob
+                            discard_pending_blob(_blob_id)
+                        except Exception:
+                            pass
+                    raise
+
+            try:
+                _dispatch_job(_bg_file, job_id)
+            except Exception:
+                # dispatch 失败（线程池关闭/队列拒绝）时不能在共享库留下
+                # 永远不会被消费的 pending 原文。
+                if _blob_id:
+                    try:
+                        from src.raw_storage import discard_pending_blob
+
+                        discard_pending_blob(_blob_id)
+                    except Exception:
+                        pass
+                raise
             return {"job_id": job_id, "status": "queued",
                     "filename": file.filename, "kb_id": _kb_early["id"],
                     "poll": f"/api/v1/ingest/jobs/{job_id}"}
@@ -1137,6 +1265,27 @@ async def ingest_file(
             c.metadata["kb_id"] = kb["id"]
         report["actor_id"] = user.id
         report["change_note"] = change_note
+        from src.raw_storage import store_pending_blob
+
+        if _use_blob:
+            content = await run_in_threadpool(temp_path.read_bytes)
+            blob_source = str((all_chunks[0].metadata or {}).get("source") or safe_name)
+            blob_db = SessionLocal()
+            try:
+                with blob_db.begin():
+                    pending_blob_id = store_pending_blob(
+                        blob_db,
+                        user_id=kb["owner_id"],
+                        kb_id=kb["id"],
+                        source=blob_source,
+                        original_name=file.filename or safe_name,
+                        content=content,
+                        content_type=getattr(file, "content_type", None),
+                    )
+            finally:
+                blob_db.close()
+            report["raw_blob_id"] = pending_blob_id
+            temp_path.unlink(missing_ok=True)
         if require_review:
             versions = await run_in_threadpool(
                 _stage_document_versions,
@@ -1179,7 +1328,12 @@ async def ingest_file(
         except Exception:
             pass
 
-        _maybe_trigger_kg_build(kb["owner_id"], cfg)
+        _maybe_trigger_kg_build(
+            kb["owner_id"],
+            cfg,
+            collection_name=kb["collection_name"],
+            kb_id=kb["id"],
+        )
 
         return {
             "filename": file.filename,
@@ -1194,10 +1348,27 @@ async def ingest_file(
             "data_quality": report,
         }
     except HTTPException:
+        if pending_blob_id:
+            try:
+                from src.raw_storage import discard_pending_blob
+
+                discard_pending_blob(pending_blob_id)
+            except Exception:
+                pass
         raise
     except Exception as exc:
+        if pending_blob_id:
+            try:
+                from src.raw_storage import discard_pending_blob
+
+                discard_pending_blob(pending_blob_id)
+            except Exception:
+                pass
         logger.error("文件入库失败: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 @router.get("/api/v1/ingest/jobs", tags=["文档"])
@@ -1368,7 +1539,12 @@ async def ingest_url(
                     _grp(user_id=_uid, kb=_kb_early).invalidate_answer_cache()
                 except Exception:
                     pass
-                _maybe_trigger_kg_build(_uid, _cfg_snapshot)
+                _maybe_trigger_kg_build(
+                    _uid,
+                    _cfg_snapshot,
+                    collection_name=_kb_early["collection_name"],
+                    kb_id=_kbid,
+                )
                 return {"url": page["url"], "final_url": source, "title": title,
                         "chars": int(page["chars"]), "docs": len(docs),
                         "extractor": page.get("extractor", "builtin"),
@@ -1473,7 +1649,12 @@ async def ingest_url(
         except Exception:
             pass
 
-        _maybe_trigger_kg_build(kb["owner_id"], cfg)
+        _maybe_trigger_kg_build(
+            kb["owner_id"],
+            cfg,
+            collection_name=kb["collection_name"],
+            kb_id=kb["id"],
+        )
 
         return {
             "url": page["url"],
@@ -1661,7 +1842,12 @@ async def ingest_directory(
                     _grp2(user_id=_uid, kb=_kb_e).invalidate_answer_cache()
                 except Exception:
                     pass
-                _maybe_trigger_kg_build(_uid, _cfg_s)
+                _maybe_trigger_kg_build(
+                    _uid,
+                    _cfg_s,
+                    collection_name=_kb_e["collection_name"],
+                    kb_id=_kb_e["id"],
+                )
                 return {"dir": _tgt, "docs": len(docs), "chunks": len(chunks),
                         "ingested": n, "changed": incremental["changed"],
                         "unchanged": incremental["unchanged"], "kb_id": _kb_e["id"]}
@@ -1730,7 +1916,12 @@ async def ingest_directory(
         except Exception:
             pass
 
-        _maybe_trigger_kg_build(kb["owner_id"], cfg)
+        _maybe_trigger_kg_build(
+            kb["owner_id"],
+            cfg,
+            collection_name=kb["collection_name"],
+            kb_id=kb["id"],
+        )
 
         return {
             "dir": str(target),

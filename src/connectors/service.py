@@ -250,36 +250,56 @@ def _sync_connector(
     )
     kb = connector.kb_id
 
-    raw_root = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
-    workspace = (raw_root / connector.user_id[:8] / "connectors" / connector.id).resolve()
-    root_resolved = raw_root.resolve()
-    if not workspace.is_relative_to(root_resolved):
-        raise ValueError("连接器工作目录不合法")
-    ensure_dir(workspace)
+    from contextlib import nullcontext
+
+    from src.raw_storage import (
+        materialize_blob,
+        raw_storage_backend,
+        store_pending_blob,
+    )
+
+    shared_raw = raw_storage_backend(cfg) == "postgres"
+    workspace = None
+    if not shared_raw:
+        raw_root = resolve_path(cfg.get("paths", {}).get("raw_docs", "data/raw"))
+        workspace = (
+            raw_root / connector.user_id[:8] / "connectors" / connector.id
+        ).resolve()
+        root_resolved = raw_root.resolve()
+        if not workspace.is_relative_to(root_resolved):
+            raise ValueError("连接器工作目录不合法")
+        ensure_dir(workspace)
 
     docs = []
     parsed_sources = set()
+    raw_blob_payloads: Dict[str, tuple[bytes, str]] = {}
     for remote in batch.changed:
-        target = (workspace / remote.source).resolve()
-        if not target.is_relative_to(workspace):
-            raise ValueError(f"连接器来源文件不合法：{remote.source}")
-        target.write_bytes(remote.content)
+        if shared_raw:
+            parse_ctx = materialize_blob(remote.content, remote.source)
+        else:
+            assert workspace is not None
+            target = (workspace / remote.source).resolve()
+            if not target.is_relative_to(workspace):
+                raise ValueError(f"连接器来源文件不合法：{remote.source}")
+            target.write_bytes(remote.content)
+            parse_ctx = nullcontext(target)
         loader_cfg = cfg.get("document_loader", {}) or {}
-        parsed = enrich_file(
-            target,
-            default_acl=(
-                acl_policy["acl"]
-                if acl_policy
-                else (cfg.get("data_quality", {}) or {}).get("default_acl", "*")
-            ),
-            ocr_cfg=loader_cfg.get("ocr") or {},
-            xiaomi_cfg=loader_cfg.get("xiaomi") or {},
-            vision_cfg=loader_cfg.get("vision") or {},
-        )
-        if acl_policy:
-            from src.acl import apply_acl_template
+        with parse_ctx as parse_path:
+            parsed = enrich_file(
+                parse_path,
+                default_acl=(
+                    acl_policy["acl"]
+                    if acl_policy
+                    else (cfg.get("data_quality", {}) or {}).get("default_acl", "*")
+                ),
+                ocr_cfg=loader_cfg.get("ocr") or {},
+                xiaomi_cfg=loader_cfg.get("xiaomi") or {},
+                vision_cfg=loader_cfg.get("vision") or {},
+            )
+            if acl_policy:
+                from src.acl import apply_acl_template
 
-            apply_acl_template(parsed, acl_policy)
+                apply_acl_template(parsed, acl_policy)
         for doc in parsed:
             doc.metadata["source"] = remote.source
             doc.metadata["title"] = remote.title or doc.metadata.get("title") or remote.source
@@ -292,6 +312,11 @@ def _sync_connector(
         docs.extend(parsed)
         if parsed:
             parsed_sources.add(remote.source)
+            if shared_raw:
+                raw_blob_payloads[remote.source] = (
+                    remote.content,
+                    remote.title or remote.source,
+                )
 
     missing_sources = {
         remote.source for remote in batch.changed if remote.source not in parsed_sources
@@ -313,6 +338,25 @@ def _sync_connector(
             chunk.metadata["kb_id"] = kb
             chunk.metadata["connector_id"] = connector.id
             chunk.metadata["connector_kind"] = connector.kind
+        if shared_raw and raw_blob_payloads and chunks:
+            # Bytes live in PostgreSQL and are promoted in the same
+            # transaction as the chunks/ledger/connector state below. Only
+            # sources that produced searchable chunks need an active blob.
+            chunk_sources = {
+                str(chunk.metadata.get("source") or "") for chunk in chunks
+            }
+            report["raw_blob_ids"] = {
+                source: store_pending_blob(
+                    db,
+                    user_id=connector.user_id,
+                    kb_id=kb,
+                    source=source,
+                    original_name=raw_blob_payloads[source][1],
+                    content=raw_blob_payloads[source][0],
+                )
+                for source in sorted(chunk_sources)
+                if source in raw_blob_payloads
+            }
     elif batch.changed:
         raise RuntimeError("连接器发现变更，但解析后没有可索引内容")
 
@@ -328,24 +372,52 @@ def _sync_connector(
     if chunks:
         sources = sorted({str(chunk.metadata.get("source") or "") for chunk in chunks})
 
-        def _commit() -> None:
-            from api.routes.chat_ingest import _commit_ingestion_metadata
+        from api.routes.chat_ingest import _commit_ingestion_metadata
+        from src.ingest_transaction import replace_chunks_with_callback
 
-            _commit_ingestion_metadata(connector.user_id, chunks, report, kb)
-
-        inserted = store.replace_chunks_for_sources(chunks, sources, _commit)
+        inserted = replace_chunks_with_callback(
+            store,
+            chunks,
+            sources,
+            metadata_writer=lambda tx_db: _commit_ingestion_metadata(
+                connector.user_id,
+                chunks,
+                report,
+                kb,
+                db=tx_db,
+                strict_versions=True,
+            ),
+            session=db,
+        )
 
     deleted = 0
+    from src.ingest_transaction import is_unified_store
+    from src.raw_storage import mark_source_blobs_orphaned
+
+    unified = is_unified_store(store)
     for source in batch.deleted_sources:
-        deleted += int(store.delete_by_metadata({"source": source}) or 0)
+        if unified:
+            deleted += int(
+                store.delete_by_metadata({"source": source}, session=db) or 0
+            )
+        else:
+            deleted += int(store.delete_by_metadata({"source": source}) or 0)
         db.query(DocumentRecord).filter(
             DocumentRecord.user_id == connector.user_id,
             DocumentRecord.kb_id == kb,
             DocumentRecord.source == source,
         ).delete(synchronize_session=False)
-        raw_path = (workspace / Path(source).name).resolve()
-        if raw_path.is_relative_to(workspace) and raw_path.is_file():
-            raw_path.unlink()
+        mark_source_blobs_orphaned(
+            db,
+            user_id=connector.user_id,
+            kb_id=kb,
+            source=source,
+            purge=True,
+        )
+        if workspace is not None:
+            raw_path = (workspace / Path(source).name).resolve()
+            if raw_path.is_relative_to(workspace) and raw_path.is_file():
+                raw_path.unlink()
     refresh_kb_stats(db, connector.user_id, kb, commit=False)
     connector.state_json = json.dumps(batch.state, ensure_ascii=False, separators=(",", ":"))
     db.commit()

@@ -149,6 +149,8 @@ def _publish_chunks(
     kb: Dict[str, Any],
     chunks: List[Any],
     actor_id: str,
+    raw_blob_id: Optional[str] = None,
+    db: Optional[Session] = None,
 ) -> int:
     cfg = get_runtime_config()
     store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
@@ -171,14 +173,24 @@ def _publish_chunks(
         "snapshot_version": False,
         "actor_id": actor_id,
         "source": record.source,
+        "raw_blob_id": raw_blob_id or "",
     }
+    from src.ingest_transaction import replace_chunks_with_callback
+
     return int(
-        store.replace_chunks_for_sources(
+        replace_chunks_with_callback(
+            store,
             chunks,
             [record.source],
-            lambda: _commit_ingestion_metadata(
-                record.user_id, chunks, report, kb["id"]
+            metadata_writer=lambda tx_db: _commit_ingestion_metadata(
+                record.user_id,
+                chunks,
+                report,
+                kb["id"],
+                db=tx_db,
+                strict_versions=True,
             ),
+            session=db,
         )
     )
 
@@ -240,12 +252,15 @@ async def api_publish_document_version(
         return {"published": version.id, "ingested": 0, "version": _version_row(version, record)}
 
     chunks = deserialize_chunks(version.chunks_json)
+    sidecar = _version_sidecar(version)
     inserted = await run_in_threadpool(
         _publish_chunks,
         record=record,
         kb=kb,
         chunks=chunks,
         actor_id=current_user.id,
+        raw_blob_id=str(sidecar.get("raw_blob_id") or "") or None,
+        db=db,
     )
     now = datetime.utcnow()
     version.status = "published"
@@ -297,6 +312,11 @@ def api_reject_document_version(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     if version.id == record.current_version_id:
         raise HTTPException(status_code=409, detail="当前线上版本不能直接拒绝")
+    pending_blob_id = str(_version_sidecar(version).get("raw_blob_id") or "")
+    if pending_blob_id:
+        from src.raw_storage import discard_pending_blob
+
+        discard_pending_blob(pending_blob_id, db=db)
     version.status = "rejected"
     version.reviewer_id = current_user.id
     version.reviewed_at = datetime.utcnow()
@@ -357,6 +377,8 @@ async def api_restore_document_version(
         kb=kb,
         chunks=chunks,
         actor_id=current_user.id,
+        raw_blob_id=str(_version_sidecar(source_version).get("raw_blob_id") or "") or None,
+        db=db,
     )
     db.refresh(record)
     _apply_version_sidecar(db, record, source_version, chunks)
@@ -435,14 +457,22 @@ def api_update_document_governance(
         "valid_until": record.valid_until.strftime("%Y-%m-%d") if record.valid_until else "",
         "doc_status": record.doc_status,
     }
-    store.update_metadata_for_source(record.source, patch)
-    db.commit()
-    _invalidate_document_runtime(kb)
+    from src.ingest_transaction import is_unified_store
 
-    records = [record]
-    warning_days = int((cfg.get("governance") or {}).get("expiry_warning_days", 30) or 30)
-    reminders = sync_reminders(db, records, warning_days=warning_days)
-    db.commit()
+    warning_days = int(
+        (cfg.get("governance") or {}).get("expiry_warning_days", 30) or 30
+    )
+
+    if is_unified_store(store):
+        store.update_metadata_for_source(record.source, patch, session=db)
+        reminders = sync_reminders(db, [record], warning_days=warning_days)
+        db.commit()
+    else:
+        store.update_metadata_for_source(record.source, patch)
+        db.commit()
+        reminders = sync_reminders(db, [record], warning_days=warning_days)
+        db.commit()
+    _invalidate_document_runtime(kb)
     try:
         get_audit_logger().log(
             "document_governance_update",
@@ -485,18 +515,21 @@ def api_review_document(
         record.doc_status = "expired"
     elif record.valid_until and record.valid_until >= datetime.utcnow() and record.doc_status == "expired":
         record.doc_status = "active"
-    db.commit()
     cfg = get_runtime_config()
     store = TenantAwareFactory.get_chroma_store_by_name(kb["collection_name"], cfg)
-    store.update_metadata_for_source(
-        record.source,
-        {
-            "last_reviewed_at": record.last_reviewed_at.strftime("%Y-%m-%d"),
-            "effective_at": record.effective_at.strftime("%Y-%m-%d") if record.effective_at else "",
-            "valid_until": record.valid_until.strftime("%Y-%m-%d") if record.valid_until else "",
-            "doc_status": record.doc_status,
-        },
-    )
+    review_patch = {
+        "last_reviewed_at": record.last_reviewed_at.strftime("%Y-%m-%d"),
+        "effective_at": record.effective_at.strftime("%Y-%m-%d") if record.effective_at else "",
+        "valid_until": record.valid_until.strftime("%Y-%m-%d") if record.valid_until else "",
+        "doc_status": record.doc_status,
+    }
+    from src.ingest_transaction import is_unified_store
+
+    if is_unified_store(store):
+        store.update_metadata_for_source(record.source, review_patch, session=db)
+    else:
+        db.commit()
+        store.update_metadata_for_source(record.source, review_patch)
     _invalidate_document_runtime(kb)
     sync_reminders(
         db,
