@@ -61,7 +61,7 @@
 | **增量数据源** | GitHub / S3 兼容存储 / 飞书 Wiki / Confluence，加密保存凭据、按游标增量同步，并支持 Webhook 触发 |
 | **多知识库** | 按主题分库（人事制度 / 产品手册 / 客户合同），各自独立向量库，互不串数据 |
 | **会话管理** | 会话列表 / 自动标题 / 历史回看 / 重命名 / 删除，问答持久化 |
-| **知识图谱** | 可选 GraphRAG，支持 SQLite / Neo4j 双后端，含 Cypher 注入防护 |
+| **知识图谱** | 可选 GraphRAG，支持共享 PostgreSQL / 本地 SQLite / Neo4j，含 Cypher 注入防护 |
 | **引文可验证** | 答案标注来源片段，并校验引用覆盖率；PDF 引用展示页码、版面坐标和高亮页面预览 |
 | **证据卡** | 每次回答展示可信状态、句子引用率、来源数、检索 / 首字 / 总耗时；拒答可直接补资料 |
 | **团队协作** | 可选团队模式，内置 viewer / editor / admin 角色、知识库只读或可编辑共享、HttpOnly 会话；提供 SCIM 2.0 用户同步 |
@@ -73,7 +73,7 @@
 | **Agent** | 内置 ReAct 多步推理与工具调用 |
 | **多模型后端** | `local` / `ollama` / `openai`，LLM 与 Embedding 各自独立配置 |
 | **双界面** | Web 前端（`ui/web`）+ Streamlit 控制台（`ui/`），共用同一套 REST API |
-| **单节点生产配套** | 限流、审计日志、Prometheus 指标、健康/就绪探针与 k8s 清单 |
+| **共享存储高可用部署** | 限流、审计日志、Prometheus 指标、健康/就绪探针；Compose/K8s 默认 pgvector + PostgreSQL 图谱/原文/FTS/任务 + 共享 Redis，k8s 多副本滚动发布 |
 
 ---
 
@@ -93,16 +93,16 @@
         ┌───────────────────────────────▼───────────────────────────────┐
         │  RAG Pipeline（src/rag_pipeline.py）                          │
         │                                                               │
-        │   查询 → 检索 ─┬─ 向量召回（ChromaDB）                        │
-        │               └─ 关键词召回（BM25）                            │
+        │   查询 → 检索 ─┬─ 向量召回（ChromaDB / pgvector）              │
+        │               └─ 关键词召回（BM25 / PostgreSQL FTS）           │
         │                  ↓ RRF 融合 → 可选 Rerank                     │
         │               → 上下文组装（含图谱增强）→ 生成 → 引文校验      │
         └───────┬─────────────────────┬─────────────────────┬──────────┘
                 │                     │                     │
         ┌───────▼────────┐   ┌────────▼────────┐   ┌────────▼─────────┐
         │ LLM 后端        │   │ Embedding 后端   │   │ 存储             │
-        │ local/ollama/   │   │ local/ollama/    │   │ Chroma · SQLite  │
-        │ openai          │   │ openai           │   │ Neo4j · Redis    │
+        │ local/ollama/   │   │ local/ollama/    │   │ PostgreSQL ·     │
+        │ openai          │   │ openai           │   │ Chroma · Redis   │
         └─────────────────┘   └──────────────────┘   └──────────────────┘
                     ↑                     ↑
               src/llm_provider.py   src/embeddings_provider.py
@@ -344,6 +344,11 @@ ZHIGE_AUTH_MODE=team
 界面的改动写在 `config/local_overrides.yaml`，**不会动 `config/config.yaml`**，
 所以那份带注释的配置始终干净；删掉 overrides 文件即可恢复。
 
+单进程本地模式可以按上面方式在线切换模型。多进程/多副本部署（Compose、K8s
+和示例环境默认）会设置 `ZHIGE_MODEL_SETTINGS_READONLY=1`，保存与恢复操作返回
+409，避免不同副本各自持有不同模型配置；应修改环境变量或 ConfigMap 后统一滚动
+发布。确实只跑一个进程、又需要界面热切换时，可显式设回 `0`。
+
 > 优先级：**环境变量 > 界面设置 > config.yaml**。
 > 若某项已被环境变量指定，保存时界面会明确提醒你（避免"点了保存却没生效"的困惑）。
 
@@ -488,7 +493,7 @@ EMBEDDING_BACKEND=onnx             # 本地 CPU 向量
 ### 稳定性 / 性能相关环境变量
 
 除上面的功能开关外，以下开关用于在高并发或资源受限时稳住服务。它们都有保守默认值，
-本地单机一般无需修改；单节点容器化部署可结合 worker 数按需调整。
+本地单机一般无需修改；多副本部署需同时配置共享 Redis 与 PostgreSQL/pgvector 存储组合。
 
 | 变量 | 默认 | 作用 |
 |------|------|------|
@@ -501,13 +506,13 @@ EMBEDDING_BACKEND=onnx             # 本地 CPU 向量
 | HEALTH_CACHE_TTL | 5 | 健康检查结果缓存秒数，避免探针穿透下游 |
 | READY_TIMEOUT_SECONDS | 10 | 就绪探针（/api/ready）硬超时，防止依赖卡死 |
 | INGEST_MAX_PENDING | 100 | 异步入库排队上限；超出拒绝新任务（背压） |
-| RAG_CHROMA_CACHE_MAX | 32 | 进程内缓存的 Chroma 实例上限（LRU，防多知识库涨内存） |
+| RAG_CHROMA_CACHE_MAX | 32 | 进程内缓存的向量库句柄上限（LRU，防多知识库涨内存） |
 
 健康探针分工：
 
-- GET /api/health/live：轻量存活探针，只证明进程/事件循环存活，不碰 DB/Redis/Chroma/磁盘，适合 livenessProbe 或外部高频监控。
-- GET /api/health：全量体检（DB / Chroma / LLM 配置 / 磁盘 / 内存 / Redis / 存储），带 TTL 缓存。
-- GET /api/ready：就绪探针，只查 DB + Chroma，带 READY_TIMEOUT_SECONDS 硬超时。
+- GET /api/health/live：轻量存活探针，只证明进程/事件循环存活，不碰 DB/Redis/向量库/磁盘，适合 livenessProbe 或外部高频监控。
+- GET /api/health：全量体检（DB / 向量库（Chroma 或 pgvector）/ LLM 配置 / 磁盘 / 内存 / Redis / 存储），带 TTL 缓存。
+- GET /api/ready：就绪探针，只查 DB + 向量库（含 pgvector 真实查询探测），带 READY_TIMEOUT_SECONDS 硬超时。
 - GET /api/v1/system/capabilities：机器可读的回答能力、数据边界、外部依赖、企业功能和部署拓扑。
 
 ---
@@ -519,7 +524,7 @@ EMBEDDING_BACKEND=onnx             # 本地 CPU 向量
 ```bash
 curl http://127.0.0.1:8000/api/health/live   # 进程存活
 curl http://127.0.0.1:8000/api/health        # 完整依赖体检
-curl http://127.0.0.1:8000/api/ready         # DB + Chroma 就绪
+curl http://127.0.0.1:8000/api/ready         # DB + 向量库就绪
 ```
 
 `/api/health` 会根据实际后端展示 LLM 模型与地址，API Key 只返回是否配置；
@@ -597,6 +602,11 @@ compose 默认配置为 `LLM_BACKEND=extractive` + `EMBEDDING_BACKEND=onnx`，
 两个镜像都不安装 torch；需要完全离线的生成式模型时，按「可选能力安装」另行安装运行库。
 API 与入库 worker 默认共用 PostgreSQL 中的 SQL 任务队列，worker 探针读取数据库心跳。
 
+Compose 是可重复的单机编排示例：它把应用的全部可变状态集中到 PostgreSQL 与
+Redis，因而可以运行多个 API worker，并为迁移到多副本部署提供同一套配置；
+其中自带的单个 PostgreSQL、Redis 容器本身并不提供数据库故障切换。生产环境仍需
+部署高可用 PostgreSQL/pgvector、Redis，以及相应备份与恢复方案。
+
 Compose 同时启动固定版本 OpenSERP。API 与入库 worker 通过容器网络访问
 `http://openserp:7000`；宿主机只映射 `127.0.0.1:7000`，不会对公网直接暴露搜索服务。
 
@@ -607,22 +617,40 @@ Kubernetes 清单见 `k8s/`。
 
 ### 生产边界
 
-当前正式支持的是**单节点生产**。入库任务和 worker 心跳在推荐配置中已进入关系数据库，
-但 Chroma 向量库、BM25 缓存和知识图谱仍是本地单写存储，因此 Kubernetes 使用
-`Recreate` 更新策略并固定单副本；发布时会
-有短暂中断，不支持多副本滚动升级或横向扩容。`/api/health` 会明确返回
-`deployment.ha_supported=false`，避免监控系统误判为高可用部署。
+生产默认推荐**共享存储高可用拓扑**：主库使用 PostgreSQL + pgvector（向量与
+FTS 词法索引同在 `rag_chunks`），原文存入 `stored_document_blobs`，知识图谱存入
+`kg_entities` / `kg_relations`，入库任务与 worker 心跳存入 `ingest_jobs`，
+答案缓存、限流与租户配额统一使用共享 Redis。
 
-代码保留了 pgvector 适配层，但集中式图谱、共享 BM25 状态和 pgvector 端到端回归
-尚未形成经过验证的完整高可用路径，不能仅切换一个配置项就宣称可多副本运行。
+这套组合下，API 上传、异步 Worker、连接器同步、首次体验与 CLI 入库产生的向量、
+FTS 词法索引、台账、版本、资产、知识库统计与原文激活在**同一个 PostgreSQL 事务**
+中提交，任一步失败整体回滚；删除知识库、文档、版本发布/恢复与连接器增量同步也走
+同一事务，不再依赖本地文件锁或跨文件补偿。运行中的入库任务由 worker 心跳续约，
+进程异常退出后其他副本会在 `INGEST_WORKER_LEASE_SECONDS`（默认 180 秒）过期时中断
+遗留任务；正常 SIGTERM 滚动退出会完成当前任务或标记未完成任务并立即清理心跳。
+多个 API 副本的内容治理后台循环通过 PostgreSQL 事务级 advisory lock 互斥，
+同一周期只有一个副本执行。
 
-`/api/v1/system/capabilities` 会把当前拓扑、单写存储原因、恢复方式和各外部依赖
-边界一并返回。若显式设置 `ZHIGE_DEPLOYMENT_MODE=ha`，而本地单写状态尚未迁移，
-服务会拒绝启动，避免监控和发布流程误报高可用。
+Docker Compose 与 `k8s/` 清单默认使用上述共享存储拓扑：Kubernetes Deployment 为 3 副本、
+`RollingUpdate`（`maxUnavailable: 0` / `maxSurge: 1`）、HPA 2–6 副本，API 与 worker
+都不挂载持久卷。`/api/v1/system/capabilities` 会按实际配置返回
+`topology=shared-state-ha`、`ha_supported=true`、`transaction_mode=postgres_acid`；
+显式设置 `ZHIGE_DEPLOYMENT_MODE=ha` 但仍有本地单写存储或 Redis 未全部共享时，
+API 与入库 worker 会拒绝启动，避免监控和发布流程误报高可用。
+这里的 `ha_supported` 表示应用副本已无本地单写状态，可以在健康的外部依赖之上滚动
+和水平扩容，不表示部署方提供的 PostgreSQL/pgvector 与 Redis 已完成主从切换验证。
+共享拓扑下 `/api/ready` 还会要求限流 Redis 保持连接、租户配额不使用本地回退；
+任一共享依赖降级时 Pod 会被摘除，避免各副本独立计数。
 
-一次入库仍会跨关系数据库、Chroma、BM25 文件和原始文件写入。本次修复了数据库回调
-失败时旧向量恢复与 BM25 缓存失效的缺陷，但整个链路仍是带恢复机制的补偿事务，
-不是跨存储 ACID。进程中断后应按恢复流程核验孤儿数据或重建索引。
+上线前需由部署方提供高可用 PostgreSQL 15+（预先安装 `vector` 扩展并具备备份/
+PITR），执行 `alembic upgrade head` 完成迁移，再滚动发布应用。备份任务通过
+`pg_dump` 导出整库；恢复会重写共享表，必须安排维护窗口并停止全部 API/worker
+副本，不能把滚动重启当作在线恢复。
+
+本地开发与兼容模式仍可使用 Chroma、本地 BM25 文件、SQLite 图谱和 `data/raw`
+目录，此时保持原有补偿事务语义。`/api/v1/system/capabilities` 会返回
+`ha_supported=false` 及具体单写原因；该模式适合单机/开发，不应作为多副本生产拓扑。
+若图谱选择外部 Neo4j，Neo4j 与主数据库不在同一个 ACID 事务中，需要另行保证一致性。
 
 ---
 
@@ -646,7 +674,10 @@ Zhige-RAG/
 │   ├── llm_provider.py      LLM 后端抽象（local / ollama / openai）
 │   ├── embeddings_provider.py  Embedding 后端抽象
 │   ├── http_client.py       标准库实现的零依赖 HTTP / SSE 客户端
-│   ├── vector_store.py      Chroma + BM25 + RRF 混合检索
+│   ├── vector_store.py      Chroma + BM25 + RRF 混合检索（本地兼容）
+│   ├── vector_store_pgvector.py  pgvector + PostgreSQL FTS 统一事务存储
+│   ├── raw_storage.py       原文 blob 生命周期（pending/active/superseded）
+│   ├── ingest_transaction.py 统一事务与兼容回调适配
 │   ├── document_loader.py   多格式解析（含扫描件 OCR 兜底）
 │   ├── web_loader.py        网页抓取与正文提取（含 SSRF 防护）
 │   ├── web_search.py        OpenSERP 搜索、状态与正文渲染提取
@@ -667,7 +698,7 @@ Zhige-RAG/
 │   ├── web/                 Web 前端（由 FastAPI 挂载在 /）
 │   └── app.py               Streamlit 控制台
 ├── config/config.yaml       主配置
-├── data/                    知识库、向量库、上传文件
+├── data/                    本地兼容模式的知识库、向量库、上传文件
 ├── requirements.txt         直接依赖声明
 ├── requirements.lock.txt   核心运行层（文本解析、ONNX、Chroma）
 ├── requirements-server.lock.txt  服务端层（PostgreSQL/Redis/Neo4j/S3）
@@ -721,12 +752,15 @@ Zhige-RAG/
   不同，可由网关验签后转发。Webhook 丢失时仍由 CronJob 或手动同步兜底。
 - **连接器凭据不随备份导出**：恢复工作区时需要保持同一个 `ZHIGE_SECRETS_KEY`
   或密钥文件，否则需重新填写外部数据源凭据。
-- **正式支持的向量后端是 ChromaDB**：适合单节点 / 中小规模。代码包含 pgvector
-  适配层，但尚未纳入正式高可用发布路径；多副本部署需要同时迁移向量库、图谱、
-  任务锁与共享缓存。
+- **生产多副本与本地兼容是两条存储路径**：多副本生产使用 PostgreSQL +
+  pgvector、PostgreSQL 生成列 FTS、PostgreSQL 图谱表、PostgreSQL 原文 blob 与
+  SQL 任务队列；单机/开发兼容模式仍使用本地 Chroma、BM25 文件、SQLite 图谱和
+  `data/raw`，其写入仍是补偿事务。若启用外部 Neo4j 图谱，它不参与主库事务。
 - **工作区恢复仍以重启为安全边界**：恢复包先校验并隔离暂存，下一次启动、数据库
   初始化前才应用；应用前会自动再生成当前数据备份。Docker/K8s/gunicorn 部署可
   在恢复请求中传 `auto_restart=true`，响应后自动重启；本地前台进程仍需手工拉起。
+  多副本共享部署恢复 PostgreSQL 会重写共享表，需先停止全部 API/worker 副本并在
+  维护窗口执行，恢复完成后再统一拉起。
 - **MCP 隔离取决于部署配置**：默认 `process` 模式仍运行在本机；设置
   `MCP_SANDBOX_MODE=container` 后使用无网络、只读根文件系统、capability 丢弃和资源
   上限。配置 `MCP_SANDBOX_DOCKER_HOST` 可转到另一台 Docker 主机。它不等同于经过
