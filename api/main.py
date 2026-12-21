@@ -75,6 +75,7 @@ from src.middleware.logging import (
     PerformanceMonitorMiddleware,
     RequestLoggingMiddleware,
 )
+from src.middleware.network_guard import LocalAuthNetworkGuard
 from src.utils import get_logger
 from src.runtime_profile import validate_runtime_profile
 from src.version import APP_NAME, APP_VERSION
@@ -316,6 +317,7 @@ app = FastAPI(
 
 
 # =========================== 全局中间件 ===========================
+app.add_middleware(LocalAuthNetworkGuard)
 app.add_middleware(RequestIDMiddleware)
 
 app.add_middleware(
