@@ -71,6 +71,33 @@ def test_revision_refreshes_count_bm25_and_reset_across_instances(tmp_path):
     assert reader.count() == 0
 
 
+def test_failed_metadata_commit_restores_chroma_and_discards_new_bm25(tmp_path):
+    store = _store(tmp_path, "rollback_consistency")
+    store.add_chunks(
+        [_Chunk("旧版报销上限 500 元", 0, {"source": "policy.md", "acl": "*"})]
+    )
+    assert "500" in store._ensure_bm25().texts[0]
+    assert store._bm25_path.exists()
+
+    def fail_metadata_commit() -> None:
+        raise RuntimeError("database write failed")
+
+    with pytest.raises(RuntimeError) as error:
+        store.replace_chunks_for_sources(
+            [_Chunk("新版报销上限 800 元", 0, {"source": "policy.md", "acl": "*"})],
+            ["policy.md"],
+            on_commit=fail_metadata_commit,
+        )
+    assert str(error.value) == "database write failed"
+
+    # The visible vector record is restored; the lexical cache must also be
+    # rebuilt from that restored record instead of reusing the failed write.
+    assert store._bm25 is None
+    assert not store._bm25_path.exists()
+    assert "500" in store._ensure_bm25().texts[0]
+    assert all("800" not in text for text in store._ensure_bm25().texts)
+
+
 def test_concurrent_writers_do_not_lose_chunks(tmp_path):
     stores = [_store(tmp_path, "concurrent") for _ in range(2)]
 

@@ -1377,16 +1377,29 @@ class ChromaStore(BaseVectorStore):
                 if new_only:
                     self.collection.delete(ids=new_only)
                 if old_ids:
+                    # Chroma returns embeddings as a NumPy array.  Using
+                    # ``value or []`` raises "truth value is ambiguous" for an
+                    # array and made every rollback fail before restoring rows.
+                    old_documents = old.get("documents")
+                    old_metadatas = old.get("metadatas")
+                    old_embeddings = old.get("embeddings")
                     self.collection.upsert(
                         ids=old_ids,
-                        documents=old.get("documents") or [],
-                        metadatas=old.get("metadatas") or [],
+                        documents=[] if old_documents is None else list(old_documents),
+                        metadatas=[] if old_metadatas is None else list(old_metadatas),
                         embeddings=[
                             list(map(float, vector))
-                            for vector in (old.get("embeddings") or [])
+                            for vector in (
+                                [] if old_embeddings is None else old_embeddings
+                            )
                         ],
                     )
-                self._invalidate_count_cache()
+                # The in-memory/file BM25 index may already contain the failed
+                # new text.  Saving it here would leave a same-count lexical
+                # cache that passes the N check and overrides the restored
+                # Chroma collection.  Discard it and force a rebuild instead.
+                self._invalidate_count_cache(invalidate_bm25=False)
+                self._invalidate_bm25(discard_disk=True)
                 self._bump_mutation()
 
             try:
