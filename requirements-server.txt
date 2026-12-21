@@ -1,0 +1,9 @@
+# Production server and connector profile.
+# Includes the core runtime, relational task queue, shared cache, Neo4j and S3.
+-r requirements.txt
+
+psycopg[binary]==3.3.9
+redis==5.3.1
+neo4j==6.4.1
+boto3==1.44.13
+httpx==0.28.1

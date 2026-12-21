@@ -13,8 +13,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies
-COPY requirements.lock.txt .
-RUN pip install --no-cache-dir --user -r requirements.lock.txt
+COPY requirements-server.lock.txt requirements-ocr.lock.txt ./
+RUN pip install --no-cache-dir --user \
+    -r requirements-server.lock.txt \
+    -r requirements-ocr.lock.txt
 
 # ---- Stage 2: Runtime ----
 FROM python:3.11-slim

@@ -1,0 +1,9 @@
+# Optional OCR runtime.  It deliberately extends the core profile rather than
+# the server profile so installing scanned-PDF support does not bring in
+# PostgreSQL, Redis, Neo4j or S3 clients.  The full image and CI install the
+# server and OCR lock files together.
+-r requirements.txt
+
+pymupdf==1.28.2
+rapidocr-onnxruntime==1.4.4
+opencv-python==4.11.0.86

@@ -1,14 +1,12 @@
 # ============================================================
 # Zhige Dockerfile.lite —— 无 LLM 轻量部署（不安装 torch）
 # ============================================================
-# 与 Dockerfile（全量）的主要区别：不安装需要 PyTorch 的本地生成式运行时。
-# 也就是不打进 torch（2~3 GB），镜像体积从 ~10 GB 降到 ~1 GB 量级。
+# 与 Dockerfile（全量）的主要区别：默认不安装扫描件 OCR / OpenCV。
+# 两个镜像都不安装 torch；需要完全离线的生成式模型时，请按 README 单独安装运行库。
 #
 # 适用场景：
 #   - 默认 extractive 回答 + 本地 ONNX CPU 向量
 #   - 需要生成式回答时再显式覆盖 LLM_BACKEND
-#
-# 需要完全离线本地推理时，请改用全量 Dockerfile。
 #
 # 启动示例：
 #   docker build -f Dockerfile.lite -t zhige:lite .
@@ -24,9 +22,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# 只装核心 + 可选能力依赖，不含 torch
-COPY requirements.lock.txt ./
-RUN pip install --no-cache-dir --user -r requirements.lock.txt
+# 默认安装核心 + 服务端能力，不含 torch 与 OCR/OpenCV。
+# 需要扫描件 OCR 时：docker build --build-arg INSTALL_OCR=1 -f Dockerfile.lite .
+ARG INSTALL_OCR=0
+COPY requirements-server.lock.txt requirements-ocr.lock.txt ./
+RUN if [ "$INSTALL_OCR" = "1" ]; then \
+      pip install --no-cache-dir --user -r requirements-ocr.lock.txt; \
+    else \
+      pip install --no-cache-dir --user -r requirements-server.lock.txt; \
+    fi
 
 # ---- Stage 2: Runtime ----
 FROM python:3.11-slim

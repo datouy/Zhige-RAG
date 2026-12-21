@@ -73,10 +73,39 @@ def test_runtime_images_include_postgres_backup_tools():
         assert "postgresql-client" in text
 
 
-def test_ingest_worker_healthcheck_uses_worker_heartbeat():
+def test_ingest_worker_uses_sql_queue_and_healthcheck_reads_the_same_backend():
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    api_env = compose["services"]["api"]["environment"]
+    worker_env = compose["services"]["ingest-worker"]["environment"]
     worker_healthcheck = compose["services"]["ingest-worker"]["healthcheck"]["test"]
-    assert any("ingest_worker_heartbeat.json" in item for item in worker_healthcheck)
+    assert api_env.count("INGEST_JOB_BACKEND=sql") == 1
+    assert worker_env.count("INGEST_JOB_BACKEND=sql") == 1
+    assert any("worker_health(60)" in item for item in worker_healthcheck)
+    assert not any("ingest_worker_heartbeat.json" in item for item in worker_healthcheck)
+
+
+def test_dependency_profiles_keep_optional_stacks_separate():
+    def locked_packages(filename: str) -> set[str]:
+        names = set()
+        for line in (ROOT / filename).read_text(encoding="utf-8").splitlines():
+            if "==" in line and not line.startswith(("#", " ")):
+                names.add(line.split("==", 1)[0].lower())
+        return names
+
+    core = locked_packages("requirements.lock.txt")
+    server = locked_packages("requirements-server.lock.txt")
+    ocr = locked_packages("requirements-ocr.lock.txt")
+    dev = locked_packages("requirements-dev.lock.txt")
+    # httpx is also pulled in transitively by Chroma; the split still removes
+    # the explicit server pin.  These packages are genuinely absent from
+    # the core lock and appear only in their intended profiles.
+    server_only = {"psycopg", "redis", "neo4j", "boto3"}
+    ocr_only = {"pymupdf", "rapidocr-onnxruntime", "opencv-python"}
+
+    assert core.isdisjoint(server_only | ocr_only)
+    assert server_only <= server and server.isdisjoint(ocr_only)
+    assert ocr_only <= ocr and ocr.isdisjoint(server_only)
+    assert (server_only | ocr_only) <= dev
 
 
 def test_incremental_connector_schema_and_cronjob_are_available():

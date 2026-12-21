@@ -2,8 +2,9 @@
 # 知阁 Zhige 依赖清单（开箱即用，单文件）
 # ============================================================
 # 由 uv pip compile 生成 requirements.lock.txt 后安装锁定依赖：
-#   PDF / Word / Excel / PPT / Markdown / TXT 上传解析 + 扫描件 OCR，
-#   BM25 + 向量混合检索 + 本地 ONNX Embedding + 可选云端 API 生成式回答。
+#   PDF / Word / Excel / PPT / Markdown / TXT 上传解析，
+#   BM25 + 向量混合检索 + 本地 ONNX Embedding + 云端 API 生成式回答。
+#   扫描件 OCR、PostgreSQL/Redis 和外部连接器按需安装对应 requirements-*.txt。
 # 不含 torch。本地生成式大模型 / GPU 量化 / 重排模型等可选能力见 README。
 #
 #     pip install -r requirements.lock.txt
@@ -22,13 +23,16 @@ aiofiles>=23.3.0
 # ---------- 数据校验 / ORM ----------
 pydantic>=2.0.0
 sqlalchemy>=2.0.0
-psycopg[binary]>=3.2.0,<4.0.0   # PostgreSQL 同步驱动（Docker / K8s）
 
 # ---------- 数据库迁移 ----------
 alembic>=0.9.0
 
 # ---------- 向量库 ----------
 chromadb==1.5.0
+# Keep Chroma's Kubernetes client compatible with boto3's dateutil 2.x pin.
+# kubernetes 37.x requires python-dateutil>=3, which conflicts in the server
+# and development profiles even though a universal lock can still be emitted.
+kubernetes>=28.1.0,<37
 
 # ---------- 中文分词（BM25 混合检索）----------
 jieba>=0.42.1
@@ -50,18 +54,6 @@ slowapi>=0.1.9
 psutil>=5.9.0
 prometheus-client>=0.19.0
 
-# ---------- 跨进程共享缓存 / 限流（Docker / K8s 多副本） ----------
-redis>=4.0,<6.0
-
-# ---------- 可选异步 HTTP 后端（ollama / openai 高并发） ----------
-httpx>=0.24,<0.29
-
-# ---------- 知识图谱 Neo4j 后端（默认 SQLite，仅集中式部署需要） ----------
-neo4j>=5.20.0
-
-# ---------- 增量数据源 ----------
-boto3>=1.34,<2.0          # S3 / MinIO / OSS S3-compatible connector
-
 # ---------- 文档解析 ----------
 pdfplumber>=0.10.0,<0.11.8
 pypdf>=4.0.0
@@ -71,8 +63,3 @@ openpyxl>=3.1.0
 markdown>=3.6
 beautifulsoup4>=4.12.0
 lxml>=4.9.0
-
-# ---------- 扫描件 OCR ----------
-pymupdf>=1.24.0,<2.0
-rapidocr-onnxruntime>=1.3.0
-opencv-python>=4.5.1.48,<4.12
