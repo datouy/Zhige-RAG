@@ -26,7 +26,8 @@ if str(ROOT) not in sys.path:
 from src.db.models import Base  # noqa: E402
 
 
-def _convert(value: Any, column: Any) -> Any:
+def convert_value(value: Any, column: Any) -> Any:
+    """Convert one reflected SQLite value to the target model column type."""
     if value is None:
         return None
     if isinstance(column.type, DateTime) and isinstance(value, str):
@@ -44,17 +45,33 @@ def _convert(value: Any, column: Any) -> Any:
     return value
 
 
-def _snapshot(source: Path, output: Path) -> str:
+def snapshot_sqlite(source: Path, output: Path) -> str:
+    """Create and hash a transactionally consistent SQLite backup."""
     output.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(source), timeout=30) as src:
-        with sqlite3.connect(output) as dst:
+    # Open the source read-only so taking a snapshot cannot trigger a WAL
+    # checkpoint or mutate the local deployment we promise to leave untouched.
+    source_uri = source.resolve().as_uri() + "?mode=ro"
+    src = sqlite3.connect(source_uri, uri=True, timeout=30)
+    dst = sqlite3.connect(output)
+    try:
+        try:
             src.backup(dst)
             dst.execute("PRAGMA wal_checkpoint(FULL)")
+        finally:
+            dst.commit()
+    finally:
+        dst.close()
+        src.close()
     digest = hashlib.sha256()
     with open(output, "rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+# Backward-compatible names used by older operational helpers.
+_convert = convert_value
+_snapshot = snapshot_sqlite
 
 
 def migrate(
@@ -70,9 +87,11 @@ def migrate(
         raise ValueError("目标 DATABASE_URL 必须是 PostgreSQL")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     snapshot = snapshot_dir / f"sqlite-before-postgres-{stamp}.db"
-    snapshot_sha256 = _snapshot(sqlite_path, snapshot)
+    snapshot_sha256 = snapshot_sqlite(sqlite_path, snapshot)
 
-    source_engine = create_engine(f"sqlite:///{sqlite_path}")
+    # Read only the immutable snapshot. Opening the live database here could
+    # copy a different state than the one whose SHA-256 was recorded above.
+    source_engine = create_engine(f"sqlite:///{snapshot}")
     target_engine = create_engine(database_url, pool_pre_ping=True)
     source_meta = MetaData()
     source_meta.reflect(bind=source_engine)
@@ -101,7 +120,7 @@ def migrate(
                 rows = source_connection.execute(select(source_table)).mappings()
                 for row in rows:
                     batch.append(
-                        {col.name: _convert(row[col.name], col) for col in target_columns}
+                        {col.name: convert_value(row[col.name], col) for col in target_columns}
                     )
                     source_count += 1
                     if len(batch) >= 500:
