@@ -11,6 +11,10 @@ from src.utils import get_logger
 
 logger = get_logger("governance_service")
 
+# Multiple API replicas run the same reconciliation loop. A transaction-scoped
+# PostgreSQL advisory lock lets exactly one of them reconcile a given cycle.
+_GOVERNANCE_SYNC_LOCK_ID = 1566939267
+
 REMINDER_LABELS = {
     "expiring": "即将过期",
     "expired": "已经过期",
@@ -179,6 +183,21 @@ def governance_summary(reminders: Iterable[GovernanceReminder], now: Optional[da
     }
 
 
+def _try_acquire_governance_sync_lock(db: Session) -> bool:
+    """Return whether this transaction owns the cluster-wide sync slot."""
+    bind = db.get_bind()
+    dialect = str(getattr(getattr(bind, "dialect", None), "name", "")).lower()
+    if dialect != "postgresql":
+        return True
+    from sqlalchemy import text
+
+    return bool(
+        db.execute(
+            text(f"SELECT pg_try_advisory_xact_lock({_GOVERNANCE_SYNC_LOCK_ID})")
+        ).scalar()
+    )
+
+
 def sync_governance_once(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, int]:
     """Apply due-date status changes and reconcile reminders for all documents.
 
@@ -197,49 +216,69 @@ def sync_governance_once(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, int]
     expired = 0
     reactivated = 0
     try:
-        records = db.query(DocumentRecord).all()
-        kb_by_id = {
-            kb.id: kb
-            for kb in db.query(KnowledgeBase)
-            .filter(KnowledgeBase.id.in_({record.kb_id for record in records if record.kb_id}))
-            .all()
-        }
-        for record in records:
-            if not record.valid_until:
-                continue
-            status_changed = False
-            if record.valid_until <= now and record.doc_status == "active":
-                record.doc_status = "expired"
-                expired += 1
-                status_changed = True
-            elif record.valid_until > now and record.doc_status == "expired" and record.current_version_id:
-                # A versioned document that received a new validity window after
-                # being expired can return to active automatically.
-                record.doc_status = "active"
-                reactivated += 1
-                status_changed = True
+        with db.begin():
+            if not _try_acquire_governance_sync_lock(db):
+                return {
+                    "documents": 0,
+                    "expired": 0,
+                    "reactivated": 0,
+                    "skipped": 1,
+                }
+            records = db.query(DocumentRecord).all()
+            kb_by_id = {
+                kb.id: kb
+                for kb in db.query(KnowledgeBase)
+                .filter(KnowledgeBase.id.in_({record.kb_id for record in records if record.kb_id}))
+                .all()
+            }
+            for record in records:
+                if not record.valid_until:
+                    continue
+                status_changed = False
+                if record.valid_until <= now and record.doc_status == "active":
+                    record.doc_status = "expired"
+                    expired += 1
+                    status_changed = True
+                elif record.valid_until > now and record.doc_status == "expired" and record.current_version_id:
+                    # A versioned document that received a new validity window after
+                    # being expired can return to active automatically.
+                    record.doc_status = "active"
+                    reactivated += 1
+                    status_changed = True
 
-            if not status_changed:
-                continue
-            kb = kb_by_id.get(record.kb_id)
-            if kb is None:
-                continue
-            try:
+                if not status_changed:
+                    continue
+                kb = kb_by_id.get(record.kb_id)
+                if kb is None:
+                    continue
                 store = TenantAwareFactory.get_chroma_store_by_name(kb.collection_name, cfg)
-                store.update_metadata_for_source(
-                    record.source, {"doc_status": record.doc_status}
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("同步文档过期状态到向量库失败 %s: %s", record.source, exc)
-        sync_reminders(db, records, now=now, warning_days=warning_days)
-        db.commit()
+                from src.ingest_transaction import is_unified_store
+
+                if is_unified_store(store):
+                    # Never swallow a SQL error inside a PostgreSQL transaction:
+                    # it would abort the whole transaction and hide the real cause.
+                    store.update_metadata_for_source(
+                        record.source,
+                        {"doc_status": record.doc_status},
+                        session=db,
+                    )
+                else:
+                    try:
+                        store.update_metadata_for_source(
+                            record.source, {"doc_status": record.doc_status}
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "同步文档过期状态到向量库失败 %s: %s", record.source, exc
+                        )
+            sync_reminders(db, records, now=now, warning_days=warning_days)
         return {
             "documents": len(records),
             "expired": expired,
             "reactivated": reactivated,
+            "skipped": 0,
         }
     except Exception:
-        db.rollback()
         logger.exception("内容治理周期同步失败")
         raise
     finally:

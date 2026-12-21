@@ -109,6 +109,22 @@ def write_worker_heartbeat(worker_id: str) -> None:
     os.replace(tmp, path)
 
 
+def remove_worker_heartbeat(worker_id: str) -> None:
+    """Remove the heartbeat of a worker that reached a clean shutdown."""
+    if job_backend() == "sql":
+        _sql_jobs().remove_worker_heartbeat(worker_id)
+        return
+    path = _heartbeat_file()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if str(payload.get("worker_id") or "") == str(worker_id):
+            path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("入库 worker 心跳清理失败: %s", exc)
+
+
 def worker_health(max_age_seconds: float = 30.0) -> Dict[str, Any]:
     """Return worker lease state without exposing filesystem paths."""
     mode = execution_mode()
@@ -253,7 +269,13 @@ def _get_executor() -> ThreadPoolExecutor:
         return _EXECUTOR
 
 
-def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> str:
+def create_job(
+    kind: str,
+    label: str,
+    meta: Optional[Dict[str, Any]] = None,
+    *,
+    session: Any = None,
+) -> str:
     if job_backend() == "sql":
         sql_jobs = _sql_jobs()
         try:
@@ -265,6 +287,7 @@ def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> 
                 max_jobs=_MAX_JOBS,
                 max_pending=_MAX_PENDING,
                 stale_seconds=_STALE_SECONDS,
+                session=session,
             )
         except sql_jobs.QueueFullError as exc:
             raise IngestQueueFullError(str(exc)) from exc
@@ -493,6 +516,44 @@ def dispatch(
     return True
 
 
+def interrupt_owner(owner_id: str, message: str) -> int:
+    """Interrupt unfinished jobs owned by one API process or worker."""
+    if job_backend() == "sql":
+        return _sql_jobs().interrupt_owner(str(owner_id), message)
+
+    changed = 0
+    blob_ids: List[str] = []
+    with _state_lock():
+        state = _read_state_unlocked()
+        now = time.time()
+        for job in state.values():
+            if (
+                job.get("owner") == str(owner_id)
+                and job.get("status") not in _TERMINAL
+            ):
+                job.update(
+                    status="interrupted",
+                    stage="interrupted",
+                    error=message,
+                    updated_at=now,
+                )
+                changed += 1
+                meta = job.get("meta") if isinstance(job.get("meta"), dict) else {}
+                blob_id = str(meta.get("blob_id") or "")
+                if blob_id:
+                    blob_ids.append(blob_id)
+        if changed:
+            _write_state_unlocked(state)
+    for blob_id in dict.fromkeys(blob_ids):
+        try:
+            from src.raw_storage import discard_pending_blob
+
+            discard_pending_blob(blob_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("中断任务清理 pending 原文失败 %s: %s", blob_id, exc)
+    return changed
+
+
 def shutdown(wait: bool = False) -> None:
     """关闭线程池，并只中断本进程拥有的未完成任务。"""
     global _EXECUTOR
@@ -506,37 +567,8 @@ def shutdown(wait: bool = False) -> None:
         if not fut.done():
             fut.cancel()
 
-    if job_backend() == "sql":
-        try:
-            _sql_jobs().interrupt_owner(_OWNER_ID, "服务关闭，任务中断；请重新提交")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("入库任务关闭状态写入失败: %s", exc)
-        if executor is not None:
-            try:
-                executor.shutdown(wait=wait, cancel_futures=True)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("入库线程池关闭失败: %s", exc)
-        return
-
     try:
-        with _state_lock():
-            state = _read_state_unlocked()
-            changed = False
-            now = time.time()
-            for job in state.values():
-                if (
-                    job.get("owner") == _OWNER_ID
-                    and job.get("status") not in _TERMINAL
-                ):
-                    job.update(
-                        status="interrupted",
-                        stage="interrupted",
-                        error="服务关闭，任务中断；请重新提交",
-                        updated_at=now,
-                    )
-                    changed = True
-            if changed:
-                _write_state_unlocked(state)
+        interrupt_owner(_OWNER_ID, "服务关闭，任务中断；请重新提交")
     except Exception as exc:  # noqa: BLE001
         logger.warning("入库任务关闭状态写入失败: %s", exc)
 
@@ -602,8 +634,10 @@ __all__ = [
     "dispatch",
     "execution_mode",
     "get_job",
+    "interrupt_owner",
     "job_backend",
     "list_jobs",
+    "remove_worker_heartbeat",
     "shutdown",
     "stats",
     "submit",
