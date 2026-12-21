@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -175,3 +176,219 @@ def test_sql_store_bounds_recovery_and_lease_health(monkeypatch, tmp_path):
     sql_jobs.write_worker_heartbeat("worker-a")
     assert sql_jobs.worker_health(max_age_seconds=30)["status"] == "healthy"
     assert sql_jobs.get_job(fourth)["status"] == "queued"
+    sql_jobs.remove_worker_heartbeat("worker-a")
+    assert sql_jobs.worker_health(max_age_seconds=30)["status"] == "missing"
+
+
+def test_interrupted_jobs_release_pending_original_blobs(monkeypatch, tmp_path):
+    from src import ingest_jobs_sql as sql_jobs
+    from src.db.models import Base, IngestJob, IngestWorkerHeartbeat, StoredDocumentBlob
+    from src.raw_storage import store_pending_blob
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'blob-jobs.db'}")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            IngestJob.__table__,
+            IngestWorkerHeartbeat.__table__,
+            StoredDocumentBlob.__table__,
+        ],
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(sql_jobs, "SessionLocal", factory)
+
+    def pending_blob(source: str) -> str:
+        db = factory()
+        try:
+            with db.begin():
+                return store_pending_blob(
+                    db,
+                    user_id="u1",
+                    kb_id="kb1",
+                    source=source,
+                    original_name=source,
+                    content=b"pending-content",
+                )
+        finally:
+            db.close()
+
+    stale_blob = pending_blob("stale.md")
+    stale_job = sql_jobs.create_job(
+        "file",
+        "stale",
+        {"blob_id": stale_blob},
+        owner_id="api",
+        max_jobs=10,
+        max_pending=10,
+        stale_seconds=60,
+    )
+    assert sql_jobs.claim_next_job("worker-a", stale_seconds=60)["job_id"] == stale_job
+    with factory.begin() as session:
+        session.query(IngestJob).filter(IngestJob.id == stale_job).update(
+            {IngestJob.updated_at: 0.0}
+        )
+    trigger_job = sql_jobs.create_job(
+        "file",
+        "trigger-normalize",
+        {},
+        owner_id="api",
+        max_jobs=10,
+        max_pending=10,
+        stale_seconds=60,
+    )
+    assert sql_jobs.get_job(stale_job)["status"] == "interrupted"
+    check = factory()
+    try:
+        assert check.get(StoredDocumentBlob, stale_blob) is None
+    finally:
+        check.close()
+    sql_jobs.claim_next_job("setup-worker", stale_seconds=60)
+    sql_jobs.update_job(trigger_job, {"status": "done"})
+
+    shutdown_blob = pending_blob("shutdown.md")
+    shutdown_job = sql_jobs.create_job(
+        "file",
+        "shutdown",
+        {"blob_id": shutdown_blob},
+        owner_id="api",
+        max_jobs=10,
+        max_pending=10,
+        stale_seconds=60,
+    )
+    claimed = sql_jobs.claim_next_job("worker-b", stale_seconds=60)
+    assert claimed is not None and claimed["job_id"] == shutdown_job
+    assert sql_jobs.interrupt_owner("worker-b", "服务关闭") == 1
+    assert sql_jobs.get_job(shutdown_job)["status"] == "interrupted"
+    verify = factory()
+    try:
+        assert verify.get(StoredDocumentBlob, shutdown_blob) is None
+    finally:
+        verify.close()
+
+
+def test_expired_worker_heartbeat_interrupts_running_job_before_long_stale_window(
+    monkeypatch, tmp_path
+):
+    from src import ingest_jobs_sql as sql_jobs
+    from src.db.models import Base, IngestJob, IngestWorkerHeartbeat
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'lease-heartbeat.db'}")
+    Base.metadata.create_all(
+        engine,
+        tables=[IngestJob.__table__, IngestWorkerHeartbeat.__table__],
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(sql_jobs, "SessionLocal", factory)
+
+    job_id = sql_jobs.create_job(
+        "file",
+        "长任务",
+        {},
+        owner_id="api",
+        max_jobs=10,
+        max_pending=10,
+        stale_seconds=3600,
+    )
+    claimed = sql_jobs.claim_next_job("dead-worker", stale_seconds=3600)
+    assert claimed is not None and claimed["job_id"] == job_id
+    sql_jobs.write_worker_heartbeat("dead-worker")
+    with factory.begin() as session:
+        session.query(IngestWorkerHeartbeat).filter(
+            IngestWorkerHeartbeat.worker_id == "dead-worker"
+        ).update({IngestWorkerHeartbeat.updated_at: time.time() - 1000})
+
+    trigger = sql_jobs.create_job(
+        "file",
+        "触发租约检查",
+        {},
+        owner_id="api",
+        max_jobs=10,
+        max_pending=10,
+        stale_seconds=3600,
+    )
+    interrupted = sql_jobs.get_job(job_id)
+    assert interrupted is not None
+    assert interrupted["status"] == "interrupted"
+    assert "心跳失联" in interrupted["error"]
+    assert sql_jobs.get_job(trigger)["status"] == "queued"
+    engine.dispose()
+
+
+def test_normalize_only_releases_pending_blobs_from_interrupted_jobs(
+    monkeypatch, tmp_path
+):
+    from src import ingest_jobs_sql as sql_jobs
+    from src.db.models import Base, IngestJob, IngestWorkerHeartbeat, StoredDocumentBlob
+    from src.raw_storage import store_pending_blob
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'normalize-targets.db'}")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            IngestJob.__table__,
+            IngestWorkerHeartbeat.__table__,
+            StoredDocumentBlob.__table__,
+        ],
+    )
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr(sql_jobs, "SessionLocal", factory)
+
+    def pending_blob(source: str) -> str:
+        db = factory()
+        try:
+            with db.begin():
+                return store_pending_blob(
+                    db,
+                    user_id="u1",
+                    kb_id="kb1",
+                    source=source,
+                    original_name=source,
+                    content=b"content",
+                )
+        finally:
+            db.close()
+
+    stale_blob = pending_blob("stale.md")
+    stale_job = sql_jobs.create_job(
+        "file",
+        "stale",
+        {"blob_id": stale_blob},
+        owner_id="api",
+        max_jobs=10,
+        max_pending=10,
+        stale_seconds=60,
+    )
+    assert sql_jobs.claim_next_job("dead-worker", stale_seconds=60)["job_id"] == stale_job
+
+    fresh_blob = pending_blob("fresh.md")
+    fresh_job = sql_jobs.create_job(
+        "file",
+        "fresh",
+        {"blob_id": fresh_blob},
+        owner_id="api",
+        max_jobs=10,
+        max_pending=10,
+        stale_seconds=60,
+    )
+    claimed = sql_jobs.claim_next_job("live-worker", stale_seconds=60)
+    assert claimed is not None and claimed["job_id"] == fresh_job
+    sql_jobs.write_worker_heartbeat("live-worker")
+    with factory.begin() as session:
+        session.query(IngestJob).filter(IngestJob.id == stale_job).update(
+            {IngestJob.updated_at: 0.0}
+        )
+
+    with factory.begin() as session:
+        assert sql_jobs._normalize(session, 60) == 1
+
+    assert sql_jobs.get_job(stale_job)["status"] == "interrupted"
+    assert sql_jobs.get_job(fresh_job)["status"] == "running"
+    check = factory()
+    try:
+        assert check.get(StoredDocumentBlob, stale_blob) is None
+        assert check.get(StoredDocumentBlob, fresh_blob) is not None
+    finally:
+        check.close()
+
+    assert sql_jobs.interrupt_owner("live-worker", "cleanup") == 1
+    engine.dispose()

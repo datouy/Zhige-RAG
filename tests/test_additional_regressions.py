@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import signal
+import threading
+
 import pytest
 import yaml
 
@@ -191,6 +194,73 @@ def test_ingest_worker_job_helpers_and_executor(monkeypatch):
     assert [item["status"] for item in updates] == ["running", "done"]
     with pytest.raises(ValueError, match="不支持"):
         ingest_worker.execute_job({"job_id": "job-2", "kind": "missing"})
+
+
+def test_ingest_worker_turns_termination_signal_into_stop_event(monkeypatch):
+    registered = {}
+    monkeypatch.setattr(
+        ingest_worker.signal,
+        "getsignal",
+        lambda signum: ("previous", signum),
+    )
+    monkeypatch.setattr(
+        ingest_worker.signal,
+        "signal",
+        lambda signum, handler: registered.__setitem__(signum, handler),
+    )
+
+    stop_event = threading.Event()
+    restore = ingest_worker._install_stop_handlers(stop_event)
+    termination_handler = registered[signal.SIGTERM]
+    termination_handler(signal.SIGTERM, None)
+    assert stop_event.is_set()
+
+    restore()
+    assert registered[signal.SIGTERM] == ("previous", signal.SIGTERM)
+    assert registered[signal.SIGINT] == ("previous", signal.SIGINT)
+
+
+def test_ingest_worker_releases_jobs_and_heartbeat_on_graceful_stop(monkeypatch):
+    stop_event = threading.Event()
+    events = []
+    monkeypatch.setattr(ingest_worker, "_validate_worker_runtime", lambda: None)
+    monkeypatch.setattr(ingest_worker, "_ensure_job_database", lambda: None)
+    monkeypatch.setattr(
+        ingest_worker,
+        "write_worker_heartbeat",
+        lambda worker_id: events.append(("heartbeat", worker_id)),
+    )
+    monkeypatch.setattr(
+        ingest_worker,
+        "remove_worker_heartbeat",
+        lambda worker_id: events.append(("remove", worker_id)),
+    )
+    monkeypatch.setattr(
+        ingest_worker,
+        "interrupt_owner",
+        lambda worker_id, message: events.append(("interrupt", worker_id)) or 0,
+    )
+    monkeypatch.setattr(
+        ingest_worker,
+        "_install_stop_handlers",
+        lambda _event: (lambda: events.append(("restore", "signals"))),
+    )
+
+    def stop_after_one_poll():
+        events.append(("poll", ingest_worker.WORKER_ID))
+        stop_event.set()
+        return False
+
+    monkeypatch.setattr(ingest_worker, "_run_once_impl", stop_after_one_poll)
+    ingest_worker.run_forever(0.2, stop_event=stop_event)
+
+    assert events == [
+        ("heartbeat", ingest_worker.WORKER_ID),
+        ("poll", ingest_worker.WORKER_ID),
+        ("restore", "signals"),
+        ("interrupt", ingest_worker.WORKER_ID),
+        ("remove", ingest_worker.WORKER_ID),
+    ]
 
 
 def test_web_search_normalization_status_and_partial_engine_failures(monkeypatch):
