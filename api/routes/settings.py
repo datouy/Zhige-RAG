@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends
@@ -35,6 +36,19 @@ from src.utils import get_logger
 logger = get_logger("api.routes.settings")
 
 router = APIRouter()
+
+
+def _ensure_runtime_model_settings_writable() -> None:
+    """Block per-Pod drift when model settings are managed by deployment."""
+    raw = os.getenv("ZHIGE_MODEL_SETTINGS_READONLY", "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "当前为多副本共享存储部署，模型设置由 ConfigMap/环境变量统一管理；"
+                "请修改部署配置后滚动发布，避免不同副本使用不同模型。"
+            ),
+        )
 
 
 class BackendSection(BaseModel):
@@ -96,6 +110,7 @@ async def api_update_model_settings(
     返回体里的 ``warnings`` 要展示给用户 —— 尤其是切换 Embedding 后端时，
     向量库会切到独立 collection，旧文档需要重新入库。
     """
+    _ensure_runtime_model_settings_writable()
     try:
         payload = body.model_dump(exclude_none=True)
         return update_model_settings(payload)
@@ -140,6 +155,7 @@ async def api_clear_model_settings(
     """清除界面覆盖，恢复到 ``config/config.yaml`` 的配置。"""
     from api.deps import _reset_cached_config, reset_all_singletons
 
+    _ensure_runtime_model_settings_writable()
     clear_overrides()
     _reset_cached_config()
     reset_all_singletons()

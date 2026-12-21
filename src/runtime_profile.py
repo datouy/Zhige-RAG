@@ -70,14 +70,28 @@ def answer_capabilities(cfg: Dict[str, Any]) -> Dict[str, Any]:
 def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
     vector_cfg = cfg.get("vector_store") or {}
     kg_cfg = cfg.get("knowledge_graph") or {}
-    vector_backend = _backend(
+    raw_cfg = cfg.get("raw_storage") or {}
+
+    vector_raw = _backend(
         os.getenv("VECTOR_STORE_BACKEND") or vector_cfg.get("backend"),
         "chroma",
     )
-    graph_backend = _backend(
-        os.getenv("KG_BACKEND") or kg_cfg.get("backend"),
-        "sqlite",
-    )
+    if vector_raw in {"pgvector", "pg", "postgres", "postgresql", "database"}:
+        vector_backend = "pgvector"
+    else:
+        vector_backend = "chroma"
+
+    graph_raw = _backend(os.getenv("KG_BACKEND") or kg_cfg.get("backend"), "sqlite")
+    graph_backend = "postgres" if graph_raw in {"postgres", "postgresql", "database", "sql"} else graph_raw
+    graph_env = os.getenv("KG_ENABLED")
+    if graph_env is not None and graph_env.strip() != "":
+        graph_enabled = graph_env.strip().lower() in {"1", "true", "yes", "on"}
+    else:
+        graph_enabled = bool(kg_cfg.get("enabled", False))
+
+    raw_raw = _backend(os.getenv("RAW_STORAGE_BACKEND") or raw_cfg.get("backend"), "local")
+    raw_backend = "postgres" if raw_raw in {"postgres", "postgresql", "database", "db", "sql"} else "local"
+
     task_backend_raw = _backend(os.getenv("INGEST_JOB_BACKEND"), "json")
     if task_backend_raw in {"sql", "database", "postgres", "postgresql"}:
         task_backend = "sql"
@@ -85,31 +99,100 @@ def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
         task_backend = "json"
     else:
         task_backend = task_backend_raw
-    local_vector = vector_backend in {"chroma", "local"}
-    local_graph = graph_backend in {"sqlite", "local"}
+    local_vector = vector_backend != "pgvector"
+    # ``knowledge_graph.enabled`` controls automatic extraction, while the
+    # KG API can still lazily create its backend on demand.  Treat a local
+    # SQLite backend as single-writer even when auto-build is disabled.
+    local_graph = graph_backend not in {"postgres", "neo4j"}
     local_tasks = task_backend in {"json", "local", "file"}
-    locally_bound = local_vector or local_graph or local_tasks
+    local_raw = raw_backend != "postgres"
+
+    # 多副本下答案缓存、限流与租户配额各自读取不同的环境变量。三者都
+    # 必须指向共享 Redis；只配置其中一个不足以让所有 Pod 看到相同计数。
+    def _shared_redis_url(raw_url: str) -> bool:
+        value = str(raw_url or "").strip()
+        if not value or value.startswith("memory://"):
+            return False
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower()
+        return parsed.scheme in {"redis", "rediss"} and bool(host) and host not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "host.docker.internal",
+        }
+
+    redis_url = os.getenv("REDIS_URL", "").strip()
+    cache_url = os.getenv("CACHE_STORAGE_URL", "").strip() or redis_url
+    rate_url = os.getenv("RATE_LIMIT_STORAGE_URL", "").strip() or redis_url
+    quota_url = redis_url or os.getenv("RATE_LIMIT_STORAGE_URL", "").strip()
+    shared_cache = _shared_redis_url(cache_url)
+    shared_rate_limit = _shared_redis_url(rate_url)
+    shared_quota = _shared_redis_url(quota_url)
+    shared_redis = shared_cache and shared_rate_limit and shared_quota
+
+    locally_bound = local_vector or local_graph or local_tasks or local_raw
     declared_mode = _backend(os.getenv("ZHIGE_DEPLOYMENT_MODE"), "single-node")
-    reasons = []
+    reasons: list[str] = []
     if local_vector:
         reasons.append("本地 Chroma 单写向量库")
     if local_graph:
         reasons.append("本地 SQLite 知识图谱")
     if local_tasks:
         reasons.append("本地文件入库任务状态")
+    if local_raw:
+        reasons.append("本地原始文件目录单写存储")
+    if not shared_redis:
+        missing = [
+            label
+            for label, ready in (
+                ("答案缓存", shared_cache),
+                ("限流", shared_rate_limit),
+                ("租户配额", shared_quota),
+            )
+            if not ready
+        ]
+        reasons.append("限流/缓存/配额未全部配置共享 Redis（缺少" + "、".join(missing) + "）")
+    if vector_backend == "pgvector":
+        database_url = os.getenv("DATABASE_URL", "").strip().lower()
+        if not database_url.startswith(("postgres://", "postgresql")):
+            reasons.append("pgvector 要求主数据库 DATABASE_URL 指向 PostgreSQL")
+
+    ha_supported = not reasons
+    transaction_mode = (
+        "postgres_acid"
+        if vector_backend == "pgvector"
+        and raw_backend == "postgres"
+        and task_backend == "sql"
+        and graph_backend == "postgres"
+        else "compensating"
+    )
     return {
         "declared_mode": declared_mode,
-        "topology": "single-node",
-        "ha_supported": False,
-        "horizontal_scaling_supported": False,
-        "rolling_upgrade_supported": False,
-        "upgrade_downtime": "brief" if locally_bound else "unverified",
+        "topology": "shared-state-ha" if ha_supported else "single-node",
+        "ha_supported": ha_supported,
+        "horizontal_scaling_supported": ha_supported,
+        "rolling_upgrade_supported": ha_supported,
+        "upgrade_downtime": "none" if ha_supported else ("brief" if locally_bound else "unverified"),
         "vector_backend": vector_backend,
+        "lexical_backend": "postgres_fts" if vector_backend == "pgvector" else "local_bm25",
+        "raw_backend": raw_backend,
         "graph_backend": graph_backend,
+        "graph_enabled": graph_enabled,
         "task_state_backend": task_backend,
+        "shared_cache_backend": "redis" if shared_redis else "memory",
+        "shared_cache": shared_cache,
+        "shared_rate_limit": shared_rate_limit,
+        "shared_quota": shared_quota,
+        "transaction_mode": transaction_mode,
         "local_single_writer_storage": locally_bound,
         "reasons": reasons,
-        "restore_mode": "restart_required",
+        # Restoring a PostgreSQL dump rewrites shared tables; running API or
+        # worker replicas must be stopped first even when normal rollouts are
+        # zero-downtime.
+        "restore_mode": (
+            "maintenance_window_required" if ha_supported else "restart_required"
+        ),
     }
 
 
@@ -187,8 +270,10 @@ def validate_runtime_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
         )
     declared = profile["declared_mode"]
     if declared in {"ha", "multi-node", "multi-node-ha"} and not profile["ha_supported"]:
+        detail = "；".join(profile.get("reasons") or [])
         raise RuntimeError(
-            "ZHIGE_DEPLOYMENT_MODE 请求高可用，但向量库、图谱或任务状态仍使用本地单写存储"
+            "ZHIGE_DEPLOYMENT_MODE 请求高可用，但存在本地单写存储或未共享的运行状态"
+            + (f"：{detail}" if detail else "")
         )
     return profile
 

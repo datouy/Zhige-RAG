@@ -139,6 +139,95 @@ def _storage_health_details(
     }
 
 
+def _vector_backend_name(store: Any) -> str:
+    """Resolve the vector backend without assuming a Chroma ``client``."""
+    explicit = str(getattr(store, "backend_name", "") or "").strip().lower()
+    if explicit:
+        return explicit
+    return "chroma" if hasattr(store, "client") else "unknown"
+
+
+def _pgvector_storage_snapshot() -> tuple[list[str], int]:
+    """Return collection names and chunk count from shared PostgreSQL tables."""
+    from sqlalchemy import inspect as _sa_inspect
+
+    from src.db.database import engine as _engine
+
+    names: set[str] = set()
+    chunks = 0
+    with _engine.connect() as conn:
+        inspector = _sa_inspect(conn)
+        if inspector.has_table("rag_chunks"):
+            row = conn.execute(_sa_text("SELECT COUNT(*) FROM rag_chunks")).first()
+            chunks = int(row[0] or 0) if row else 0
+            for item in conn.execute(
+                _sa_text("SELECT DISTINCT collection_name FROM rag_chunks")
+            ).fetchall():
+                if item[0]:
+                    names.add(str(item[0]))
+        if inspector.has_table("rag_collection_revisions"):
+            for item in conn.execute(
+                _sa_text(
+                    "SELECT DISTINCT collection_name FROM rag_collection_revisions"
+                )
+            ).fetchall():
+                if item[0]:
+                    names.add(str(item[0]))
+    return sorted(names), chunks
+
+
+def _vector_collection_names(store: Any) -> list[str]:
+    if _vector_backend_name(store) == "pgvector":
+        names, _ = _pgvector_storage_snapshot()
+        return names
+    client = getattr(store, "client", None)
+    if client is None:
+        raise RuntimeError("向量库缺少可用的存储句柄")
+    return sorted(
+        {str(getattr(item, "name", item)) for item in client.list_collections()}
+    )
+
+
+def _orphan_kg_files(active_users: set[str], cfg: Dict[str, Any]) -> list[str]:
+    """Legacy local graph files owned by users that no longer exist."""
+    from src.factories import _kg_backend
+
+    if _kg_backend(cfg) == "postgres":
+        return []
+    data_dir = resolve_path("data")
+    if not data_dir.exists():
+        return []
+    kg_cfg = cfg.get("knowledge_graph", {}) or {}
+    default_kg_name = Path(str(kg_cfg.get("sqlite_path", "data/kg.db"))).name
+    orphans: list[str] = []
+    for path in sorted(data_dir.glob("kg_*.db")):
+        if path.name == default_kg_name:
+            continue
+        uid = path.name[len("kg_") : -len(".db")]
+        if uid not in active_users:
+            orphans.append(str(path))
+    return orphans
+
+
+def _orphan_pg_graph_tenants(active_users: set[str]) -> list[str]:
+    from sqlalchemy import inspect as _sa_inspect
+
+    from src.db.database import engine as _engine
+
+    tenants: set[str] = set()
+    with _engine.connect() as conn:
+        inspector = _sa_inspect(conn)
+        for table in ("kg_entities", "kg_relations"):
+            if not inspector.has_table(table):
+                continue
+            for row in conn.execute(
+                _sa_text(f"SELECT DISTINCT tenant_id FROM {table}")
+            ).fetchall():
+                if row[0]:
+                    tenants.add(str(row[0]))
+    return sorted(name for name in tenants if name not in active_users)
+
+
 @router.get("/api/health")
 async def health_check():
     """健康检查（带 TTL 缓存，避免高频探针穿透）。
@@ -195,33 +284,60 @@ async def health_check():
                 overall_healthy = False
             checks["database"] = {"status": db_status, "details": db_details}
 
-            # ---- Chroma ----
-            chroma_status = "unknown"
-            chroma_details: Dict[str, Any] = {}
+            # ---- Vector store (Chroma compatibility or shared pgvector) ----
+            vector_status = "unknown"
+            vector_details: Dict[str, Any] = {}
+            vector_backend = "unknown"
             try:
-                from src.vector_store import probe_collections
-
-                report = probe_collections(get_vector_store().client)
-                chunks_total = int(report.get("chunks", 0))
-                if report.get("status") == "healthy":
-                    chroma_status = "healthy"
-                    chroma_details = {
-                        "collections": report.get("collections", 0),
-                        "chunks": chunks_total,
+                store = get_vector_store()
+                vector_backend = _vector_backend_name(store)
+                if vector_backend == "pgvector":
+                    report = store.health_check(query_probe=False)
+                    all_names, total_chunks = _pgvector_storage_snapshot()
+                    chunks_total = total_chunks
+                    vector_status = "healthy"
+                    vector_details = {
+                        "backend": "pgvector",
+                        "collections": len(all_names),
+                        "chunks": total_chunks,
+                        "transaction_mode": report.get("transaction_mode"),
+                        "pgvector_version": report.get("pgvector_version"),
+                        "shared": report.get("shared"),
                     }
                 else:
-                    chroma_status = "unhealthy"
-                    chroma_details = {
-                        "collections": report.get("collections", 0),
-                        "errors": len(report.get("errors", [])),
-                    }
-                    overall_healthy = False
+                    from src.vector_store import probe_collections
+
+                    report = probe_collections(store.client)
+                    chunks_total = int(report.get("chunks", 0))
+                    if report.get("status") == "healthy":
+                        vector_status = "healthy"
+                        vector_details = {
+                            "backend": "chroma",
+                            "collections": report.get("collections", 0),
+                            "chunks": chunks_total,
+                        }
+                    else:
+                        vector_status = "unhealthy"
+                        vector_details = {
+                            "backend": "chroma",
+                            "collections": report.get("collections", 0),
+                            "errors": len(report.get("errors", [])),
+                        }
+                        overall_healthy = False
             except Exception as e:
-                chroma_status = "unhealthy"
-                chroma_details["error"] = "vector store probe failed"
+                vector_status = "unhealthy"
+                vector_details = {
+                    "backend": vector_backend,
+                    "error": "vector store probe failed",
+                }
                 logger.error("健康检查中的向量库探测失败: %s", e)
                 overall_healthy = False
-            checks["chroma"] = {"status": chroma_status, "details": chroma_details}
+            checks["vector_store"] = {
+                "status": vector_status,
+                "details": vector_details,
+            }
+            # Backward-compatible alias for existing dashboards.
+            checks["chroma"] = checks["vector_store"]
 
             # ---- LLM 配置校验 ----
             llm_status = "unknown"
@@ -308,15 +424,25 @@ async def health_check():
                             _sa("SELECT collection_name FROM knowledge_bases")
                         ).fetchall()
                     }
-                client = get_vector_store().client
-                all_names = [str(getattr(c, "name", c)) for c in client.list_collections()]
-                data_dir = resolve_path("data")
-                kg_files = (
-                    len(list(data_dir.glob("kg_*.db"))) if data_dir.exists() else 0
-                )
+                store = get_vector_store()
+                backend = _vector_backend_name(store)
+                all_names = _vector_collection_names(store)
+                # Local graph files are only meaningful for the SQLite graph
+                # backend; PostgreSQL graphs have no per-user files to audit.
+                from src.factories import _kg_backend
+
+                kg_files = 0
+                if _kg_backend(cfg) != "postgres":
+                    data_dir = resolve_path("data")
+                    kg_files = (
+                        len(list(data_dir.glob("kg_*.db")))
+                        if data_dir.exists()
+                        else 0
+                    )
                 storage_details = _storage_health_details(
                     all_names, active_names, kg_files
                 )
+                storage_details["backend"] = backend
             except Exception as e:
                 storage_details["error_code"] = "storage_consistency_check_failed"
                 logger.error("健康检查中的存储一致性探测失败: %s", e)
@@ -395,16 +521,20 @@ async def maintenance_cleanup(
     dry_run: bool = Query(True, description="true=仅预览；false=实际删除孤儿资源"),
     current_user: User = Depends(get_current_user),
 ) -> Dict[str, Any]:
-    """清理孤儿资源：未被任何知识库引用的 Chroma collection 与无主 KG 文件。
+    """清理孤儿资源：未被任何知识库引用的向量 collection 与无主图谱数据。
 
     安全设计：默认 dry_run=true 只返回预览；只有显式传 dry_run=false
     才真正删除。删除对象仅限：
 
-    - Chroma 中不在 knowledge_bases.collection_name 里的 collection；
-    - data/kg_*.db 中不属于任何 users 记录、且非配置默认 kg.db 的文件。
+    - 向量库中不在 knowledge_bases.collection_name 里的 collection
+      （Chroma collection 或 PostgreSQL rag_chunks/修订行）；
+    - PostgreSQL 图谱中 tenant_id 不属于任何 users 记录的实体与关系；
+    - 本地 SQLite 图谱模式下，data/kg_*.db 中不属于任何 users 记录的遗留文件。
     """
+    from sqlalchemy import inspect as _sa_inspect
     from sqlalchemy import text as _sa
     from src.db.database import engine as _engine
+    from src.factories import _kg_backend
 
     with _engine.connect() as conn:
         active_names = {
@@ -418,25 +548,26 @@ async def maintenance_cleanup(
             for row in conn.execute(_sa("SELECT id FROM users")).fetchall()
         }
 
-    client = get_vector_store().client
-    all_names = [str(getattr(c, "name", c)) for c in client.list_collections()]
+    cfg = get_runtime_config()
+    store = get_vector_store()
+    backend = _vector_backend_name(store)
+    all_names = _vector_collection_names(store)
     orphan_collections = sorted(n for n in all_names if n and n not in active_names)
 
-    data_dir = resolve_path("data")
-    kg_cfg = get_runtime_config().get("knowledge_graph", {}) or {}
-    default_kg_name = Path(str(kg_cfg.get("sqlite_path", "data/kg.db"))).name
-    orphan_kg_files = []
-    for f in sorted(data_dir.glob("kg_*.db")):
-        if f.name == default_kg_name:
-            continue
-        uid = f.name[len("kg_") : -len(".db")]
-        if uid not in active_users:
-            orphan_kg_files.append(str(f))
+    orphan_kg_files = _orphan_kg_files(active_users, cfg)
+    orphan_graph_tenants = (
+        _orphan_pg_graph_tenants(active_users)
+        if _kg_backend(cfg) == "postgres"
+        else []
+    )
 
     preview = {
         "dry_run": dry_run,
+        "vector_backend": backend,
         "orphaned_collections": len(orphan_collections),
         "orphaned_collections_sample": orphan_collections[:20],
+        "orphaned_graph_tenants": len(orphan_graph_tenants),
+        "orphaned_graph_tenants_sample": orphan_graph_tenants[:20],
         "orphaned_kg_files": len(orphan_kg_files),
         "orphaned_kg_files_sample": [Path(p).name for p in orphan_kg_files[:20]],
     }
@@ -444,12 +575,61 @@ async def maintenance_cleanup(
         return preview
 
     removed_collections = 0
-    for name in orphan_collections:
+    if backend == "pgvector" and orphan_collections:
         try:
-            client.delete_collection(name)
-            removed_collections += 1
+            with _engine.begin() as conn:
+                inspector = _sa_inspect(conn)
+                has_chunks = inspector.has_table("rag_chunks")
+                has_revisions = inspector.has_table("rag_collection_revisions")
+                for name in orphan_collections:
+                    if has_chunks:
+                        conn.execute(
+                            _sa("DELETE FROM rag_chunks WHERE collection_name = :c"),
+                            {"c": name},
+                        )
+                    if has_revisions:
+                        conn.execute(
+                            _sa(
+                                "DELETE FROM rag_collection_revisions "
+                                "WHERE collection_name = :c"
+                            ),
+                            {"c": name},
+                        )
+                    removed_collections += 1
         except Exception as exc:
-            logger.warning("删除孤儿 collection %s 失败: %s", name, exc)
+            logger.warning("清理 PostgreSQL 孤儿 collection 失败: %s", exc)
+            removed_collections = 0
+    else:
+        client = getattr(store, "client", None)
+        for name in orphan_collections:
+            if client is None:
+                break
+            try:
+                client.delete_collection(name)
+                removed_collections += 1
+            except Exception as exc:
+                logger.warning("删除孤儿 collection %s 失败: %s", name, exc)
+
+    removed_graph_tenants = 0
+    if orphan_graph_tenants:
+        try:
+            with _engine.begin() as conn:
+                inspector = _sa_inspect(conn)
+                for name in orphan_graph_tenants:
+                    if inspector.has_table("kg_relations"):
+                        conn.execute(
+                            _sa("DELETE FROM kg_relations WHERE tenant_id = :t"),
+                            {"t": name},
+                        )
+                    if inspector.has_table("kg_entities"):
+                        conn.execute(
+                            _sa("DELETE FROM kg_entities WHERE tenant_id = :t"),
+                            {"t": name},
+                        )
+                    removed_graph_tenants += 1
+        except Exception as exc:
+            logger.warning("清理 PostgreSQL 孤儿图谱租户失败: %s", exc)
+            removed_graph_tenants = 0
 
     removed_kg = 0
     for path in orphan_kg_files:
@@ -462,6 +642,7 @@ async def maintenance_cleanup(
     return {
         **preview,
         "removed_collections": removed_collections,
+        "removed_graph_tenants": removed_graph_tenants,
         "removed_kg_files": removed_kg,
     }
 
@@ -484,8 +665,12 @@ async def readiness_check():
 
     async def _probe() -> Dict[str, Any]:
         db_status = "unknown"
-        chroma_status = "unknown"
-        chroma_detail: Dict[str, Any] = {}
+        vector_status = "unknown"
+        vector_detail: Dict[str, Any] = {}
+        deployment: Dict[str, Any] = {
+            "ha_supported": False,
+            "declared_mode": "single-node",
+        }
 
         def _check_db() -> bool:
             from src.db.database import engine
@@ -505,20 +690,26 @@ async def readiness_check():
                 return get_vector_store().health_check()
 
             report = await run_in_threadpool(_probe_vector_store)
-            chroma_status = "connected"
-            chroma_detail = {
+            vector_status = "connected"
+            backend = str(
+                report.get("backend")
+                or getattr(get_vector_store(), "backend_name", "chroma")
+            )
+            vector_detail = {
+                "backend": backend,
                 "collections": report.get("collections", 0),
                 "chunks": report.get("chunks", 0),
                 "query_probe": report.get("query_probe", False),
             }
         except Exception as e:
             logger.error("向量库就绪探测失败: %s", e)
-            chroma_status = "error"
-            chroma_detail = {"error": "vector store probe failed"}
+            vector_status = "error"
+            vector_detail = {"error": "vector store probe failed"}
 
         llm_status = "available"
         try:
             cfg = get_runtime_config()
+            deployment = deployment_profile(cfg)
             cache_dir = cfg.get("llm", {}).get("cache_dir")
             if cache_dir:
                 resolve_path(cache_dir)
@@ -533,6 +724,15 @@ async def readiness_check():
 
         ingest_worker_status = worker_health()
         quota_status = quota_health()
+        shared_ha = bool(deployment.get("ha_supported")) or deployment.get(
+            "declared_mode"
+        ) in {"ha", "multi-node", "multi-node-ha"}
+        rate_limit_ready = (
+            limiter_status["status"] == "connected"
+            if shared_ha
+            else limiter_status["status"] in ("connected", "degraded")
+        )
+        quota_ready = not bool(quota_status.get("fallback")) if shared_ha else True
         auth_status: Dict[str, Any] = {"status": "not_required"}
         try:
             from src.team_auth import team_mode
@@ -563,7 +763,7 @@ async def readiness_check():
 
             metrics_collector.update_dependency("database", db_status == "connected")
             metrics_collector.update_dependency(
-                "vector_store", chroma_status in ("connected", "not_initialized")
+                "vector_store", vector_status in ("connected", "not_initialized")
             )
             metrics_collector.update_dependency(
                 "rate_limit", limiter_status["status"] == "connected"
@@ -581,23 +781,27 @@ async def readiness_check():
         except Exception:
             pass
 
-        is_ready = db_status == "connected" and chroma_status in (
+        is_ready = db_status == "connected" and vector_status in (
             "connected",
             "not_initialized",
-        ) and limiter_status["status"] in ("connected", "degraded") and (
+        ) and rate_limit_ready and quota_ready and (
             ingest_worker_status["status"] in ("not_required", "healthy")
         ) and auth_status["status"] in ("ready", "not_required")
         return {
             "is_ready": is_ready,
             "checks": {
                 "database": db_status,
-                "chroma": chroma_status,
-                "chroma_detail": chroma_detail,
+                "vector_store": vector_status,
+                "vector_store_detail": vector_detail,
+                # Backward-compatible aliases for existing probes/dashboards.
+                "chroma": vector_status,
+                "chroma_detail": vector_detail,
                 "llm": llm_status,
                 "rate_limit": limiter_status,
                 "ingest_worker": ingest_worker_status,
                 "tenant_quota": quota_status,
                 "team_auth": auth_status,
+                "shared_ha": shared_ha,
             },
         }
 

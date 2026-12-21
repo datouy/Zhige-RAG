@@ -213,6 +213,13 @@ async def lifespan(app: FastAPI):
             )
             logger.info("配置预热完成（%d 个顶级字段）", len(cfg))
         except Exception as cfg_err:
+            if os.getenv("ZHIGE_DEPLOYMENT_MODE", "").strip().lower() in {
+                "ha",
+                "multi-node",
+                "multi-node-ha",
+            }:
+                logger.error("高可用配置校验失败，拒绝启动: %s", cfg_err)
+                raise
             logger.warning("配置预热失败（继续启动）: %s", cfg_err)
 
         try:
