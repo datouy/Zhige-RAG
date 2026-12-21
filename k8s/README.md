@@ -25,6 +25,14 @@
 #      alembic upgrade head
 #    需要至少数据库迁移版本 011_shared_rag_storage。pgvector 扩展可由 DBA 预装；
 #    应用账号还需拥有目标 schema 的建表/索引权限（或由迁移/管理员预先创建 HNSW 索引）。
+# 1b. 若从旧本地单节点升级，先停止全部 API/worker，再运行共享存储迁移：
+#      python scripts/migrate_to_shared_postgres.py --sqlite data/users.db \
+#        --database-url "$DATABASE_URL" --snapshot-dir data/migrations/shared-cutover \
+#        --chroma-dir data/chroma_db --raw-dir data/raw --kg-dir data \
+#        --jobs-file data/ingest_jobs.json --strict
+#    脚本在一个 PostgreSQL 事务中迁移关系表、终态任务、Chroma 向量/FTS、原文和图谱；
+#    未完成任务、非空目标或迁移期间仍在变化的源文件会使迁移失败并整体回滚。
+#    成功标准是输出 status=migrated，并核对 manifest 中的计数、哈希和跳过项。
 # 2. 编辑 secret.yaml：DATABASE_URL 指向上述 PostgreSQL 主库，REDIS_URL 指向共享
 #    Redis，并替换 ZHIGE_BOOTSTRAP_TOKEN / ZHIGE_BACKUP_KEY / ZHIGE_SECRETS_KEY。
 #    统一事务要求 DATABASE_URL、pgvector 向量、原文、图谱与任务表是同一个库。

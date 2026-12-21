@@ -647,6 +647,56 @@ PITR），执行 `alembic upgrade head` 完成迁移，再滚动发布应用。�
 `pg_dump` 导出整库；恢复会重写共享表，必须安排维护窗口并停止全部 API/worker
 副本，不能把滚动重启当作在线恢复。
 
+#### 从本地单节点切换到共享 PostgreSQL
+
+已有 SQLite + Chroma + 本地 BM25 + `data/raw` + `kg_*.db` 的部署，不能只改环境变量
+就切到多副本：旧向量、原文和图谱不会自动出现在新库。使用
+`scripts/migrate_to_shared_postgres.py` 在一个维护窗口内完成数据搬迁：
+
+```powershell
+# 1. 停止全部 API 与入库 worker，确认没有正在上传、同步或重建图谱的任务。
+# 2. 在空的 PostgreSQL 目标库执行 alembic upgrade head。
+$env:DATABASE_URL = "postgresql+psycopg://<用户>:<口令>@<主机>:5432/<数据库>"
+python scripts/migrate_to_shared_postgres.py `
+  --sqlite data/users.db `
+  --database-url $env:DATABASE_URL `
+  --snapshot-dir data/migrations/shared-cutover `
+  --chroma-dir data/chroma_db `
+  --raw-dir data/raw `
+  --kg-dir data `
+  --jobs-file data/ingest_jobs.json `
+  --strict
+```
+
+脚本先对业务 SQLite、SQL 图谱和 JSON 任务状态制作带 SHA-256 的快照，并把
+Chroma 持久化目录复制到快照目录；复制前后会比对目录内容并持续检查源文件状态，
+发现服务仍在写入就中止。全部目标写入在**同一个 PostgreSQL 事务**中完成：
+
+- 业务关系表复制到 PostgreSQL，SQL 与 JSON 中已完成的任务历史进入 `ingest_jobs`；
+  仍在 `queued/running` 的任务会直接拒绝迁移，临时 worker 心跳不会复制；
+- 每个 Chroma collection 的 chunk id、文本、metadata、embedding 进入 `rag_chunks`，
+  同时生成 PostgreSQL FTS 字段；原 BM25 缓存不搬迁，词法索引由分块文本重建；
+- `document_records` 能找到的本地原文按原始字节写入 `stored_document_blobs`，
+  状态设为 `active` 并绑定 `document_id`，提交前会再次校验文件哈希；
+- `kg_<tenant>.db` 的实体和关系进入同一数据库的 `kg_entities` / `kg_relations`，
+  旧 `kg.db` 归属可通过 `--kg-default-tenant` 指定。
+
+目标业务表默认必须全空；`--allow-nonempty` 只用于合并主键和活动原文位置均不冲突的
+数据。`--strict` 会把本地原文缺失、默认知识库缺失或已声明分块但 collection 缺失
+视为错误；不加时这些项目会写入迁移清单。成功输出的 `status` 应为 `migrated`，
+`manifest` 指向包含快照哈希、各表行数、向量维度、跳过项和回滚说明的 JSON。
+
+迁移成功后，把共享拓扑所需的 `DATABASE_URL`、`VECTOR_STORE_BACKEND=pgvector`、
+`KG_BACKEND=postgres`、`RAW_STORAGE_BACKEND=postgres`、
+`INGEST_JOB_BACKEND=sql`、`INGEST_EXECUTION_MODE=worker` 与共享 `REDIS_URL` 配好，
+先启动一个 API/worker 验证 `/api/ready`、`/api/v1/system/capabilities` 和实际检索，
+再按 `k8s/README.md` 扩到 3 副本。源文件在迁移期间不会被修改；只要还没向共享库写入
+新数据，仍可用旧配置回退。共享库开始接收新写入后，回退需要从迁移前数据库备份或
+PITR 恢复，并停止全部副本，不能把旧单机目录重新接上充当双向同步。
+
+快照包含业务数据库、原文/Chroma 副本和任务状态，敏感级别与原数据相同；应放在
+受控目录并按备份策略加密、保留和清理。
+
 本地开发与兼容模式仍可使用 Chroma、本地 BM25 文件、SQLite 图谱和 `data/raw`
 目录，此时保持原有补偿事务语义。`/api/v1/system/capabilities` 会返回
 `ha_supported=false` 及具体单写原因；该模式适合单机/开发，不应作为多副本生产拓扑。
