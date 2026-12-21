@@ -155,8 +155,74 @@ def check_config(config_path: Path) -> Optional[Dict[str, Any]]:
             validate_config(cfg)
             add(OK, "配置 schema 校验通过")
         except Exception as exc:  # noqa: BLE001
-            add(WARN, f"配置 schema 校验未通过：{str(exc)[:160]}", "不影响启动，但建议修正。")
+            add(
+                FAIL,
+                f"配置 schema 校验未通过：{str(exc)[:160]}",
+                "API 会拒绝这份配置；请按错误字段修正后重新运行 doctor。",
+            )
     return cfg
+
+
+def check_runtime_topology(cfg: Dict[str, Any]) -> None:
+    """Diagnose the deployment combination before the service starts."""
+    try:
+        from src.runtime_profile import validate_runtime_profile
+
+        profile = validate_runtime_profile(cfg)
+    except Exception as exc:  # noqa: BLE001
+        add(
+            FAIL,
+            f"部署组合不受支持：{exc}",
+            "保持 ZHIGE_DEPLOYMENT_MODE=single-node，并把 INGEST_JOB_BACKEND 设为 json 或 sql。",
+        )
+        return
+
+    task_backend = str(profile.get("task_state_backend") or "json")
+    auth_mode = os.getenv("ZHIGE_AUTH_MODE", "local").strip().lower()
+    execution = os.getenv("INGEST_EXECUTION_MODE", "thread").strip().lower()
+    remote_local = os.getenv("ZHIGE_ALLOW_LOCAL_AUTH_REMOTE", "0").strip().lower()
+
+    add(
+        INFO,
+        f"检索拓扑：{profile.get('vector_backend')} 向量 / {profile.get('graph_backend')} 图谱 / {task_backend} 任务",
+    )
+    add(
+        WARN,
+        "当前为单节点部署，不支持无中断滚动升级",
+        (
+            "Chroma、BM25 与本地图谱仍依赖单写存储；不要把副本数直接调到 2。"
+            "迁移路径：向量改 pgvector，图谱改 Neo4j，至少完成共享存储与恢复演练后再启用多副本。"
+        ),
+    )
+    if execution == "worker" and task_backend != "sql":
+        add(
+            WARN,
+            "隔离入库 worker 仍使用 JSON 任务文件",
+            "生产环境设置 INGEST_JOB_BACKEND=sql，让任务状态与 worker 心跳进入关系数据库。",
+        )
+    if auth_mode != "team":
+        if remote_local in {"1", "true", "yes", "on"}:
+            add(
+                WARN,
+                "免登录模式显式允许了远程来源",
+                "仅应在物理隔离的可信内网使用；公网或办公网请改 ZHIGE_AUTH_MODE=team 并配置 HTTPS。",
+            )
+        else:
+            add(
+                OK,
+                "本机免登录网络边界已启用（远程来源与跨站写入会被拒绝）",
+            )
+    elif os.getenv("ZHIGE_COOKIE_SECURE", "0").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        add(
+            WARN,
+            "团队模式未启用 Secure Cookie",
+            "HTTPS 部署请设置 ZHIGE_COOKIE_SECURE=1；仅本机 HTTP 调试可暂时关闭。",
+        )
 
 
 def _resolve(path_str: str) -> Path:
@@ -549,6 +615,7 @@ def main() -> int:
 
     cfg = check_config(_resolve(args.config))
     if cfg is not None:
+        check_runtime_topology(cfg)
         check_llm_backend(cfg)
         check_embedding(cfg)
         check_reranker(cfg)
@@ -610,8 +677,8 @@ def check_doc_group(cfg: Dict[str, Any]) -> None:
             add(
                 WARN,
                 "未安装 OCR 依赖：图片型 PDF（扫描件/拍照件）无法提取文字",
-        "需要时安装：pip install -r requirements.lock.txt "
-                "（约 100~150 MB，纯 CPU 可跑；不装不影响文本型 PDF 与 Word）。",
+            "需要时安装：pip install -r requirements-ocr.lock.txt "
+            "（纯 CPU 可跑；不装不影响文本型 PDF 与 Word）。",
             )
     except Exception as exc:  # noqa: BLE001
         add(INFO, f"OCR 能力检测跳过：{type(exc).__name__}")
