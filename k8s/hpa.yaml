@@ -11,10 +11,9 @@ spec:
     kind: Deployment
     name: zhige-api
 
-  # 当前存储层是单写文件库。仅在迁移到集中式向量库并补充分布式锁后，
-  # 才允许把 maxReplicas 调高；否则扩容会放大锁冲突和索引损坏风险。
-  minReplicas: 1
-  maxReplicas: 1
+  # 共享 PostgreSQL(pgvector/FTS/原文/图谱/任务) 与 Redis 下可水平扩容。
+  minReplicas: 2
+  maxReplicas: 6
 
   # Metrics for scaling decisions
   metrics:
@@ -68,9 +67,8 @@ spec:
       selectPolicy: Min
 
 ---
-# PDB for the single replica. Recreate updates still have brief downtime; this
-# budget prevents voluntary node drains from removing the only healthy pod
-# without an explicit change window.
+# Keep at least one replica serving during voluntary node drains and rolling
+# upgrades; the Deployment itself uses maxUnavailable=0.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -86,6 +84,8 @@ spec:
       component: api
 
 ---
+# 可选：VPA 与 HPA 的 CPU/内存指标同时启用会互相争抢控制权。仅在改用
+# 自定义指标扩缩容、或把 updateMode 改为 Off/Initial 后再启用本段。
 # VerticalPodAutoscaler (optional - enables automatic resource adjustment)
 apiVersion: autoscaling.k8s.io/v1
 kind: VerticalPodAutoscaler

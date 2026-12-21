@@ -1,3 +1,6 @@
+# 生产 HA 模式下 API/Worker 不挂载任何 PVC：向量、词法索引、原文、图谱、
+# 台账与任务全部位于 PostgreSQL，缓存/限流位于 Redis。
+# zhige-data 仅保留给兼容本地文件的备份/同步 CronJob 使用，不是共享状态卷。
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -15,6 +18,7 @@ spec:
       storage: 50Gi
 
 ---
+# 可选：共享只读模型缓存（如部署方自行挂载）；当前 Deployment 默认使用 emptyDir。
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

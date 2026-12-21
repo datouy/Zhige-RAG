@@ -9,8 +9,9 @@ metadata:
 data:
   # Application settings
   APP_VERSION: "0.4.0"
-  # This release supports one API replica with local single-writer state.
-  ZHIGE_DEPLOYMENT_MODE: "single-node"
+  # All mutable retrieval state lives in shared PostgreSQL + Redis, so API and
+  # worker pods can roll and scale horizontally.
+  ZHIGE_DEPLOYMENT_MODE: "ha"
   LOG_LEVEL: "INFO"
   LOG_FORMAT: "json"
 
@@ -18,14 +19,15 @@ data:
   DB_TYPE: "postgresql"
 
   # Vector store settings
-  VECTOR_STORE_BACKEND: "chroma"
-  VECTOR_STORE_PERSIST_DIR: "/data/chroma"
-  # 设置页写入 /data 持久卷，避免写入只读配置层。
-  ZHIGE_LOCAL_OVERRIDES_PATH: "/data/local_overrides.yaml"
+  VECTOR_STORE_BACKEND: "pgvector"
+  RAW_STORAGE_BACKEND: "postgres"
+  # 多副本下模型设置统一由 ConfigMap/环境变量管理，禁止各 Pod 写入各自
+  # 的临时盘导致模型配置漂移。修改后滚动发布即可。
+  ZHIGE_MODEL_SETTINGS_READONLY: "1"
 
   # Knowledge graph settings
   KG_ENABLED: "true"
-  KG_BACKEND: "sqlite"
+  KG_BACKEND: "postgres"
 
   # Task state and worker leases live in PostgreSQL with the business ledger.
   INGEST_JOB_BACKEND: "sql"
@@ -60,6 +62,9 @@ data:
   INGEST_EXECUTION_MODE: "worker"
   INGEST_WORKERS: "1"
   INGEST_MAX_PENDING: "100"
+  # Heartbeats renew every 10s; orphaned running jobs recover after 180s
+  # without waiting for the hourly progress-based stale fallback.
+  INGEST_WORKER_LEASE_SECONDS: "180"
 
   # Optional MCP isolation. Set mode=container and provide a trusted image,
   # plus MCP_SANDBOX_DOCKER_HOST to run on a separate Docker host.

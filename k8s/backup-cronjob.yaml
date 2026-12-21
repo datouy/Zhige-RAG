@@ -1,3 +1,6 @@
+# 生产 HA：备份主体是 DATABASE_URL 指向的 PostgreSQL（含原文、向量、词法索引、
+# 图谱、任务与台账）；pg_dump 需要与服务端兼容的客户端版本。
+# zhige-data 仅兼容旧版本地文件（Chroma/SQLite/日志），不是共享在线状态。
 apiVersion: batch/v1
 kind: CronJob
 metadata:

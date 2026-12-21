@@ -1,3 +1,4 @@
+# 生产 HA：连接器状态、原文与向量都在 PostgreSQL；/data 仅保留给兼容本地模式。
 apiVersion: batch/v1
 kind: CronJob
 metadata:

@@ -8,18 +8,18 @@ metadata:
     component: api
     version: v1
 spec:
-  # Chroma 与用户级知识图谱使用单写 SQLite/本地文件。增加副本前必须迁移到
-  # 集中式向量库与共享图数据库，否则多个 Pod 并发写同一目录会损坏索引。
-  replicas: 1
+  # 向量/词法索引、原文、图谱、台账与任务状态均在共享 PostgreSQL；
+  # 缓存、限流与配额使用共享 Redis，可安全滚动发布与水平扩容。
+  replicas: 3
   selector:
     matchLabels:
       app: zhige
       component: api
-  # Chroma 与用户级知识图谱当前共享本地单写文件。RollingUpdate 会让新旧
-  # Pod 同时打开数据卷；跨节点文件锁与网络文件系统语义无法保证安全。
-  # 在迁移到集中式向量库前，用短暂停机换取数据一致性。
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   template:
     metadata:
       labels:
@@ -44,19 +44,18 @@ spec:
             - sh
             - -c
             - |
-              until PGPASSWORD=$POSTGRES_PASSWORD psql -h "postgresql" -U "$POSTGRES_USER" -d "postgres" -c '\q'; do
+              url=$(printf '%s' "$DATABASE_URL" | sed -e 's#^postgresql+psycopg://#postgresql://#' -e 's#^postgresql+psycopg2://#postgresql://#' -e 's#^postgres://#postgresql://#')
+              until psql "$url" -v ON_ERROR_STOP=1 -c 'SELECT 1' >/dev/null 2>&1; do
                 echo "Waiting for PostgreSQL..."
                 sleep 2
               done
               echo "PostgreSQL is ready!"
           env:
-            - name: POSTGRES_PASSWORD
+            - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: zhige-secrets
-                  key: POSTGRES_PASSWORD
-            - name: POSTGRES_USER
-              value: "raguser"
+                  key: DATABASE_URL
           resources:
             requests:
               cpu: 100m
@@ -84,6 +83,18 @@ spec:
                   name: zhige-secrets
                   key: DATABASE_URL
             - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+                  optional: true
+            - name: CACHE_STORAGE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+                  optional: true
+            - name: RATE_LIMIT_STORAGE_URL
               valueFrom:
                 secretKeyRef:
                   name: zhige-secrets
@@ -131,11 +142,6 @@ spec:
                 configMapKeyRef:
                   name: zhige-config
                   key: APP_VERSION
-            - name: VECTOR_STORE_PERSIST_DIR
-              valueFrom:
-                configMapKeyRef:
-                  name: zhige-config
-                  key: VECTOR_STORE_PERSIST_DIR
 
           envFrom:
             - configMapRef:
@@ -158,7 +164,7 @@ spec:
               port: http
             initialDelaySeconds: 10
             periodSeconds: 5
-            # 首次探测会初始化 persistent client 并检查全部 collection。
+            # 探测主库、向量后端（Chroma 或 pgvector）与共享依赖；失败即摘除该 Pod。
             timeoutSeconds: 8
             failureThreshold: 3
             successThreshold: 1
@@ -215,6 +221,18 @@ spec:
                   name: zhige-secrets
                   key: REDIS_URL
                   optional: true
+            - name: CACHE_STORAGE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+                  optional: true
+            - name: RATE_LIMIT_STORAGE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: zhige-secrets
+                  key: REDIS_URL
+                  optional: true
             - name: OPENAI_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -248,8 +266,8 @@ spec:
       # Volumes
       volumes:
         - name: data
-          persistentVolumeClaim:
-            claimName: zhige-data
+          emptyDir:
+            sizeLimit: 1Gi
         - name: cache
           emptyDir: {}
         - name: tmp
@@ -264,6 +282,15 @@ spec:
                   matchLabels:
                     app: zhige
                 topologyKey: kubernetes.io/hostname
+
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: zhige
+              component: api
 
       # Security
       securityContext:
