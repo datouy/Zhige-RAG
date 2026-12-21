@@ -14,9 +14,11 @@
 # replica and updates use Recreate, so there is brief downtime. pgvector support
 # exists in code but is not a supported HA release path yet.
 #
-# The same facts are exposed by GET /api/v1/system/capabilities. Do not raise
-# the API replica count or change ZHIGE_DEPLOYMENT_MODE to ha until Chroma,
-# graph state, task state and cross-node locks have all moved to shared stores.
+# Ingestion jobs and worker heartbeats already live in PostgreSQL
+# (INGEST_JOB_BACKEND=sql in the ConfigMap). The same facts are exposed by
+# GET /api/v1/system/capabilities. Do not raise the API replica count or change
+# ZHIGE_DEPLOYMENT_MODE to ha until Chroma, BM25 and graph state have all moved
+# to shared stores and the full read/write path has passed failover tests.
 
 # Quick Start
 # 1. Create namespace
@@ -48,8 +50,8 @@ kubectl -n zhige logs -l app=zhige -f
 # Scaling
 # 当前 Chroma 与用户级知识图谱是本地单写文件库，必须保持 replicas=1。
 # 不要手动扩容，也不要提高 hpa.yaml 的 maxReplicas。
-# 如需多副本，先迁移到集中式向量库/图数据库，并为任务、限流和缓存提供
-# 分布式存储，再同步修改 Deployment 与 HPA。
+# 任务与心跳已使用 PostgreSQL，限流和缓存使用 Redis；如需多副本，仍须先迁移到
+# 集中式向量库、共享 BM25 状态与图数据库，再同步修改 Deployment 与 HPA。
 
 # Capability checks
 # 发布后先确认接口返回 topology=single-node、ha_supported=false：

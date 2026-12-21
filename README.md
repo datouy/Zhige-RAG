@@ -138,8 +138,10 @@ python -m venv .venv
 # macOS / Linux
 source .venv/bin/activate
 
-# 一次装齐：服务 + 文档解析（PDF/Word/Excel/PPT/MD/TXT）+ 扫描件 OCR，不含 torch
-pip install -r requirements.lock.txt
+# 推荐：核心服务 + 文档解析 + 扫描件 OCR，不含 torch（适合中文办公文档）
+pip install -r requirements-ocr.lock.txt
+# 只需要文本型 PDF / Office 文件时可换用更轻的核心锁：
+# pip install -r requirements.lock.txt
 ```
 
 > 不确定缺什么就跑 python scripts/doctor.py，它会逐项告诉你。
@@ -319,6 +321,11 @@ ZHIGE_AUTH_MODE=team
 
 > 本地模式继续兼容不携带 Token 的 REST / WebSocket 请求，也不会注册旧版
 > `/api/v1/auth/*` 接口；团队入口统一在 `/api/v1/team/*`。
+>
+> 为防止误绑 `0.0.0.0` 后把本机管理员能力暴露给局域网，`local` 模式现在只接受
+> 回环连接；代理链中出现非回环 `X-Forwarded-For` / `Forwarded` 地址也会被拒绝。
+> 浏览器跨站写请求和 WebSocket 握手同样会被拦截。确实处于物理隔离内网的场景可显式
+> 设置 `ZHIGE_ALLOW_LOCAL_AUTH_REMOTE=1`；办公网和公网仍应使用 `team` 模式与 HTTPS。
 
 ### 在界面上换模型
 
@@ -426,7 +433,16 @@ data_quality:
 
 ## 可选能力安装
 
-默认 `requirements.lock.txt` 已覆盖开箱即用能力（服务、文档解析、扫描件 OCR）。以下能力默认不装，需要时再单独安装：
+依赖按部署需要拆成四个带哈希的锁定配置，避免只做文本检索时也安装 OCR、数据库驱动和连接器：
+
+| 文件 | 内容 | 典型场景 |
+|------|------|----------|
+| `requirements.lock.txt` | Web 服务、文本解析、ONNX Embedding、Chroma | 轻量本地文本知识库 |
+| `requirements-server.lock.txt` | 核心层 + PostgreSQL、Redis、Neo4j、S3、httpx | Compose / K8s 服务端 |
+| `requirements-ocr.lock.txt` | 核心层 + PyMuPDF、RapidOCR、OpenCV | 本地安装扫描件 OCR |
+| `requirements-dev.lock.txt` | 服务端层 + OCR + 测试工具 | CI 与开发 |
+
+完整的生成式本地模型、重排与其他可选能力仍按需安装：
 
 - 本地生成式大模型（llm.backend: local，完全离线）：pip install "torch>=2.0,<2.5" "transformers>=4.40,<4.46" sentence-transformers；NVIDIA 4bit 量化再加 pip install bitsandbytes。
 - 重排模型（reranker.backend: bge）：pip install FlagEmbedding。
@@ -448,6 +464,8 @@ data_quality:
 | `memory.enabled` | 多轮对话记忆 | 默认开启 |
 | `ZHIGE_AUTH_MODE` | `local` / `team` | 默认 `local`，团队协作时改为 `team` |
 | `ZHIGE_COOKIE_SECURE` | 团队 Cookie 是否仅走 HTTPS | HTTPS 部署设为 `1` |
+| `INGEST_JOB_BACKEND` | `json` / `sql` | 生产设为 `sql`，把任务和心跳存入关系数据库 |
+| `INGEST_EXECUTION_MODE` | `thread` / `worker` | 生产用 `worker` 隔离解析、OCR 与向量写入 |
 | `ZHIGE_SESSION_DAYS` | 团队会话有效天数 | 默认 7 |
 | `ZHIGE_BACKUP_MAX_MB` | 备份包大小上限 | 默认 2048 MB |
 | `ZHIGE_RESTORE_MAX_MB` | 恢复包解压后大小上限 | 默认 4096 MB |
@@ -510,7 +528,7 @@ curl http://127.0.0.1:8000/api/ready         # DB + Chroma 就绪
 
 ### 检索与回答评估
 
-当前 CI 运行 102 项 Python 回归测试，覆盖率下限为 36%，并另跑 3 个 Chromium
+当前 CI 运行 116 项 Python 回归测试，覆盖率下限为 37%，并另跑 3 个 Chromium
 浏览器 E2E；任何一项失败都会阻断发布。
 
 固定评估流程会先在隔离工作区创建专用评测库。来源文件缺失、集合选错或数据
@@ -539,7 +557,7 @@ python scripts/evaluate.py \
 
 门禁会检查可回答样本数、hard 样本数、拒答样本数、检索覆盖率、可验证率和
 应答题误拒率。CI 会用 42 条 `enterprise_readiness_v1` 做快速回归，再用独立的
-16 条 `enterprise_holding_out_v1` 做留出集门禁。仓库还包含 150 条公开企业开发集和
+32 条 `enterprise_holding_out_v1` 做留出集门禁。仓库还包含 150 条公开企业开发集和
 50 条公开企业留出集；它们需要先导入对应 GitLab Handbook 语料后再运行。
 `data/eval/manifest.json` 记录每个集合的来源、样本数和适用范围。
 
@@ -563,8 +581,8 @@ python scripts/load_test.py --base-url http://localhost:8000 --requests 150
 
 | 镜像 | 依赖 | 体积 | 适用 |
 |------|------|------|------|
-| `Dockerfile.lite` | 不含 torch | ~1 GB | **默认推荐**：extractive + ONNX，也可切换 Ollama / 云端 API |
-| `Dockerfile` | 含 torch | ~10 GB | 需要在容器内做本地推理 |
+| `Dockerfile.lite` | 核心 + 服务端层；默认不含 OCR | ~1 GB | **默认推荐**：文本型文档；构建时设 `--build-arg INSTALL_OCR=1` 启用扫描件 |
+| `Dockerfile` | 核心 + 服务端层 + OCR | 较大（含 OpenCV） | 需要开箱即用扫描件处理 |
 
 ```bash
 cp .env.example .env
@@ -576,6 +594,8 @@ docker compose up -d
 
 compose 默认配置为 `LLM_BACKEND=extractive` + `EMBEDDING_BACKEND=onnx`，
 不需要宿主机上的 Ollama，也不需要 GPU。
+两个镜像都不安装 torch；需要完全离线的生成式模型时，按「可选能力安装」另行安装运行库。
+API 与入库 worker 默认共用 PostgreSQL 中的 SQL 任务队列，worker 探针读取数据库心跳。
 
 Compose 同时启动固定版本 OpenSERP。API 与入库 worker 通过容器网络访问
 `http://openserp:7000`；宿主机只映射 `127.0.0.1:7000`，不会对公网直接暴露搜索服务。
@@ -587,17 +607,22 @@ Kubernetes 清单见 `k8s/`。
 
 ### 生产边界
 
-当前正式支持的是**单节点生产**。Chroma 向量库、知识图谱和部分运行状态仍是
-本地单写存储，因此 Kubernetes 使用 `Recreate` 更新策略并固定单副本；发布时会
+当前正式支持的是**单节点生产**。入库任务和 worker 心跳在推荐配置中已进入关系数据库，
+但 Chroma 向量库、BM25 缓存和知识图谱仍是本地单写存储，因此 Kubernetes 使用
+`Recreate` 更新策略并固定单副本；发布时会
 有短暂中断，不支持多副本滚动升级或横向扩容。`/api/health` 会明确返回
 `deployment.ha_supported=false`，避免监控系统误判为高可用部署。
 
-代码保留了 pgvector 适配层，但集中式图谱、跨节点任务锁和 pgvector 端到端回归
-尚未形成正式发布路径，不能仅切换一个配置项就宣称可多副本运行。
+代码保留了 pgvector 适配层，但集中式图谱、共享 BM25 状态和 pgvector 端到端回归
+尚未形成经过验证的完整高可用路径，不能仅切换一个配置项就宣称可多副本运行。
 
 `/api/v1/system/capabilities` 会把当前拓扑、单写存储原因、恢复方式和各外部依赖
 边界一并返回。若显式设置 `ZHIGE_DEPLOYMENT_MODE=ha`，而本地单写状态尚未迁移，
 服务会拒绝启动，避免监控和发布流程误报高可用。
+
+一次入库仍会跨关系数据库、Chroma、BM25 文件和原始文件写入。本次修复了数据库回调
+失败时旧向量恢复与 BM25 缓存失效的缺陷，但整个链路仍是带恢复机制的补偿事务，
+不是跨存储 ACID。进程中断后应按恢复流程核验孤儿数据或重建索引。
 
 ---
 
@@ -611,6 +636,8 @@ Zhige-RAG/
 │   └── routes/              各业务路由（含 web.py 全网搜索）
 ├── src/                     领域层
 │   ├── rag_pipeline.py      检索 → 重排 → 组装上下文 → 生成 → 校验
+│   ├── ingest_jobs_sql.py   关系数据库任务队列、原子领取与 worker 心跳
+│   ├── middleware/          身份、安全网络边界、日志与指标中间件
 │   ├── decision_provider.py d1 决策原语（noul/choice/score）抽象与后端
 │   ├── connectors/           GitHub / S3 / Feishu / Confluence 增量同步
 │   ├── reranker.py          重排（bge 交叉编码 / d1 决策打分）
@@ -642,8 +669,10 @@ Zhige-RAG/
 ├── config/config.yaml       主配置
 ├── data/                    知识库、向量库、上传文件
 ├── requirements.txt         直接依赖声明
-├── requirements.lock.txt    锁定的运行依赖（含哈希）
-├── requirements-dev.txt     CI 与开发工具依赖
+├── requirements.lock.txt   核心运行层（文本解析、ONNX、Chroma）
+├── requirements-server.lock.txt  服务端层（PostgreSQL/Redis/Neo4j/S3）
+├── requirements-ocr.lock.txt     核心层 + 扫描件 OCR
+├── requirements-dev.lock.txt     CI 与开发全量工具
 └── tests/                   测试
 ```
 
@@ -670,9 +699,9 @@ Zhige-RAG/
 效果显著优于小参数量本地推理。
 
 **Q：上传 PDF 没反应**
-上传 PDF / Word / Excel / PPT 的解析、扫描件 OCR 都已包含在锁定依赖里。
-若 PDF 仍是扫描件提取不出文本，说明依赖没装全，pip install -r requirements.lock.txt
-后重新入库（OCR 只在入库时补文本，不会回头处理已入库的旧文件）。
+文本型 PDF / Word / Excel / PPT 的解析包含在核心锁中。扫描件需要 OCR：
+`pip install -r requirements-ocr.lock.txt`，或构建 lite 镜像时设置 `INSTALL_OCR=1`。
+安装后重新入库（OCR 只在入库时补文本，不会回头处理已入库的旧文件）。
 
 **Q：切换了 Embedding 模型后检索结果不对**
 向量维度变了。非 `local` 后端会自动使用带指纹的 collection 名（如
@@ -683,7 +712,7 @@ Zhige-RAG/
 
 ## 已知限制
 
-- **扫描件依赖 OCR**：图片型 PDF 的文本提取需要 OCR（已包含在锁定依赖中）。
+- **扫描件依赖 OCR**：图片型 PDF 需要 `requirements-ocr.lock.txt`，lite 镜像默认未装。
 - **公网搜索受上游影响**：搜索引擎可能触发限流、验证码或单引擎失败；多引擎聚合会返回
   可用结果并提示失败引擎，可稍后重试或切换指定引擎。
 - **网页提取受页面形态影响**：登录页、付费墙、反爬页面或极重的交互式站点仍可能无法提取正文。
@@ -715,6 +744,9 @@ Zhige-RAG/
 
 ## 最近更新
 
+- 2026-12-21：本地免登录模式增加回环与同源网络边界；入库任务和 worker 心跳新增
+  关系数据库后端并接入 Compose/K8s；修复向量回滚和 BM25 缓存一致性缺陷；依赖拆为
+  核心、服务端、OCR、开发四层；中文留出集扩充到 32 条并提高覆盖率门禁。
 - 2026-12-01：发布 0.4.0。新增文档 ACL 模板、SCIM 用户同步、连接器 Webhook、
   可选 MCP 容器沙箱与远程 Docker 主机；CI 覆盖率门槛提高到 36%，新增 Playwright
   浏览器 E2E 和 16 条留出集门禁；内部标识、镜像和 Kubernetes 资源统一为 `Zhige`。
