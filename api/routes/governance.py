@@ -530,13 +530,16 @@ def api_review_document(
     else:
         db.commit()
         store.update_metadata_for_source(record.source, review_patch)
-    _invalidate_document_runtime(kb)
     sync_reminders(
         db,
         [record],
         warning_days=int((cfg.get("governance") or {}).get("expiry_warning_days", 30) or 30),
     )
     db.commit()
+    # A concurrent reader can repopulate the process cache as soon as it is
+    # cleared.  Commit the record, chunk metadata and reminders first so a
+    # post-commit load cannot observe the previous committed generation.
+    _invalidate_document_runtime(kb)
     return {
         "document_id": record.id,
         "last_reviewed_at": record.last_reviewed_at.isoformat(),
