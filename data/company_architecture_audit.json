@@ -1,0 +1,399 @@
+{
+  "status": "ready",
+  "company": "知阁部门岗位数字员工公司",
+  "user": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "username": "local"
+  },
+  "expected_roles": 38,
+  "persisted_roles": 38,
+  "role_counts": {
+    "decision": 1,
+    "executive": 7,
+    "middle": 9,
+    "worker": 21
+  },
+  "config_files": 38,
+  "knowledge_files": 21,
+  "missing_roles": [],
+  "unmodeled_agents": [
+    "product-owner",
+    "quality-risk-officer",
+    "solution-architect"
+  ],
+  "errors": [],
+  "warnings": [
+    "存在未纳入公司模型的既有 Agent（保留历史，不应为 active）: product-owner, quality-risk-officer, solution-architect"
+  ],
+  "roles": [
+    {
+      "role_code": "algorithm-engineer",
+      "agent_id": "9522b5da-ef79-4378-934e-37d988e9e192",
+      "name": "算法工程师数字员工",
+      "department": "technology_data",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "backend-engineer",
+      "agent_id": "8347d529-2a49-479c-ae55-520c873527eb",
+      "name": "后端工程师数字员工",
+      "department": "technology_data",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "compliance-manager",
+      "agent_id": "76dbfec4-c796-4faf-bc3d-820d2749b836",
+      "name": "合规经理数字员工",
+      "department": "legal_security",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "contract-reviewer",
+      "agent_id": "3c7f23bf-ccec-4235-b181-25c4abe3fff9",
+      "name": "合同审阅员数字员工",
+      "department": "legal_security",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "customer-success-manager",
+      "agent_id": "3d0397b5-e0ce-4b47-a1cd-71cd10512c9e",
+      "name": "客户成功经理数字员工",
+      "department": "product_customer",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "customer-success-ops",
+      "agent_id": "7dbf28d6-aa3d-4c59-a2c4-ecd92782271d",
+      "name": "客户成功运营数字员工",
+      "department": "product_customer",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "data-analyst",
+      "agent_id": "3eb38280-74cf-49a4-98fe-327622978c4f",
+      "name": "数据分析师数字员工",
+      "department": "technology_data",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "data-manager",
+      "agent_id": "327e0bb5-d29a-4d4e-a3a9-25c45b438a22",
+      "name": "数据经理数字员工",
+      "department": "technology_data",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "delivery-executive",
+      "agent_id": "f56e600f-6388-4391-9def-4d45e7879eab",
+      "name": "交付与运营总监数字员工",
+      "department": "delivery_operations",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "delivery-manager",
+      "agent_id": "54b75e42-ccce-4986-9e9a-3fa668ee1139",
+      "name": "交付经理数字员工",
+      "department": "delivery_operations",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "engineering-manager",
+      "agent_id": "f3b60423-9dc7-47c3-b15d-a7e97ede7887",
+      "name": "研发经理数字员工",
+      "department": "technology_data",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "faq-specialist",
+      "agent_id": "dc9ea28a-3261-48b9-a273-c1dae614804e",
+      "name": "FAQ 专员数字员工",
+      "department": "product_customer",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "finance-executive",
+      "agent_id": "77fc8921-493e-4de0-8197-5f43aa0ef0c3",
+      "name": "财务总监数字员工",
+      "department": "finance_procurement",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "finance-manager",
+      "agent_id": "b9a9660c-1b1b-48f5-9b9e-d49c427c72e7",
+      "name": "财务经理数字员工",
+      "department": "finance_procurement",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "finance-risk-officer",
+      "agent_id": "c8b7f1fc-7ad8-449c-aaca-2c5e12c6b127",
+      "name": "财务风险官数字员工",
+      "department": "finance_procurement",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "incident-coordinator",
+      "agent_id": "300e5c56-1736-4344-af84-8120c612c19c",
+      "name": "事件协调员数字员工",
+      "department": "delivery_operations",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "knowledge-ops",
+      "agent_id": "60c37cdf-61a3-40b8-86b1-a7b87b8d418c",
+      "name": "知识运营专员数字员工",
+      "department": "knowledge_quality",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "knowledge-quality-manager",
+      "agent_id": "9d9d114d-53fc-474a-8772-699752881c0f",
+      "name": "知识质量经理数字员工",
+      "department": "knowledge_quality",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "legal-security-executive",
+      "agent_id": "25f6e51c-4194-4a19-998b-c9389c25edbc",
+      "name": "法务合规与安全总监数字员工",
+      "department": "legal_security",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "management-committee",
+      "agent_id": "6ee5b254-f32e-425b-90a2-8a5ee658eda2",
+      "name": "经营管理委员会数字员工",
+      "department": "strategy_pmo",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "mlops-engineer",
+      "agent_id": "51430d7a-ff45-40d3-8690-190a9cdbea48",
+      "name": "MLOps 工程师数字员工",
+      "department": "technology_data",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "operations-analyst",
+      "agent_id": "062dbb00-7b8d-4815-862d-d97cf7723332",
+      "name": "运营分析师数字员工",
+      "department": "delivery_operations",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "planner",
+      "agent_id": "b427144a-0c25-4f5c-9f1d-9f7fc5ee812e",
+      "name": "计划与里程碑专员数字员工",
+      "department": "strategy_pmo",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "pmo-executive",
+      "agent_id": "e0dfc8e8-df7e-453c-a10b-bb204c6ddf9b",
+      "name": "项目管理总监数字员工",
+      "department": "strategy_pmo",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "privacy-officer",
+      "agent_id": "bd2e8f4d-f9c2-490e-b3f9-11a72b5023ba",
+      "name": "隐私专员数字员工",
+      "department": "legal_security",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "process-designer",
+      "agent_id": "31df3f4a-66c0-43f8-9092-7dd574498400",
+      "name": "流程设计师数字员工",
+      "department": "delivery_operations",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "procurement-specialist",
+      "agent_id": "b0b29570-f750-4f70-8614-b3aabbb1ded3",
+      "name": "采购专员数字员工",
+      "department": "finance_procurement",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "product-customer-executive",
+      "agent_id": "d51352d7-b09f-48ba-99d9-c2c2c1ca9991",
+      "name": "产品与客户成功总监数字员工",
+      "department": "product_customer",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "product-manager",
+      "agent_id": "9ee1fb38-b3a6-4a8b-9c98-411b72ae30ec",
+      "name": "产品经理数字员工",
+      "department": "product_customer",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "product-specialist",
+      "agent_id": "451fcd0e-d72c-4d40-a8d6-5928ea51a00a",
+      "name": "产品专员数字员工",
+      "department": "product_customer",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "project-program-manager",
+      "agent_id": "83bf93d3-8944-4ebd-9cec-6ba9c685877f",
+      "name": "项目经理数字员工",
+      "department": "strategy_pmo",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "quality-analyst",
+      "agent_id": "3c3d13c0-81aa-49ec-8741-9e2d7d135933",
+      "name": "质量评估员数字员工",
+      "department": "knowledge_quality",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "quality-executive",
+      "agent_id": "924a2d8d-6297-47e1-b8ec-a5f9174c608e",
+      "name": "知识与质量总监数字员工",
+      "department": "knowledge_quality",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "requirement-analyst",
+      "agent_id": "de7310cb-fd0f-4c75-b14e-4bcecbbad12e",
+      "name": "需求分析师数字员工",
+      "department": "strategy_pmo",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "security-reviewer",
+      "agent_id": "66081f78-947b-4b6e-8a03-7a34c60050b1",
+      "name": "安全审阅员数字员工",
+      "department": "legal_security",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "technology-executive",
+      "agent_id": "bbc0c2f0-6207-46e7-add7-a3fdb4a840a8",
+      "name": "技术总监数字员工",
+      "department": "technology_data",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "test-analyst",
+      "agent_id": "17c20133-455c-44c5-81dc-232f2f1725df",
+      "name": "测试分析师数字员工",
+      "department": "knowledge_quality",
+      "status": "active",
+      "audit": "ready"
+    },
+    {
+      "role_code": "ux-researcher",
+      "agent_id": "77d48247-cef3-4686-91c0-ad1dd0d29700",
+      "name": "用户研究员数字员工",
+      "department": "product_customer",
+      "status": "active",
+      "audit": "ready"
+    }
+  ],
+  "knowledge_bases": [
+    {
+      "code": "delivery_operations",
+      "name": "交付与运营部知识库",
+      "kb_id": "4c605f15-fb6c-4963-8d09-7886d7a4e948",
+      "department": "delivery_operations",
+      "role_count": 5,
+      "doc_count": 3,
+      "chunk_count": 33
+    },
+    {
+      "code": "finance_procurement",
+      "name": "财务与采购部知识库",
+      "kb_id": "8aae6833-6cfe-4231-bdef-06ea0d9f9a95",
+      "department": "finance_procurement",
+      "role_count": 4,
+      "doc_count": 3,
+      "chunk_count": 29
+    },
+    {
+      "code": "knowledge_quality",
+      "name": "知识与质量部知识库",
+      "kb_id": "8e535b9f-b10b-4bbc-875f-910ee7d9f038",
+      "department": "knowledge_quality",
+      "role_count": 5,
+      "doc_count": 3,
+      "chunk_count": 35
+    },
+    {
+      "code": "legal_security",
+      "name": "法务合规与安全部知识库",
+      "kb_id": "b2953af2-00c2-4874-8da1-4cfa75afc7d3",
+      "department": "legal_security",
+      "role_count": 5,
+      "doc_count": 3,
+      "chunk_count": 35
+    },
+    {
+      "code": "product_customer",
+      "name": "产品与客户成功部知识库",
+      "kb_id": "12246d97-61c8-4f6f-921b-7d79e41a6f24",
+      "department": "product_customer",
+      "role_count": 7,
+      "doc_count": 3,
+      "chunk_count": 47
+    },
+    {
+      "code": "strategy_pmo",
+      "name": "战略与项目管理部知识库",
+      "kb_id": "35f8b69b-bfd5-44a9-a170-ce3e644efc19",
+      "department": "strategy_pmo",
+      "role_count": 5,
+      "doc_count": 3,
+      "chunk_count": 38
+    },
+    {
+      "code": "technology_data",
+      "name": "技术与数据部知识库",
+      "kb_id": "852be5e6-03cd-4778-907c-d3d3f7d5ba17",
+      "department": "technology_data",
+      "role_count": 7,
+      "doc_count": 3,
+      "chunk_count": 47
+    }
+  ]
+}

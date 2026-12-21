@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -10,6 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from api.routes import agent as routes
 from src.agent_orchestration import _task_for_agent
+from src.agent_runs import AgentPolicyError, enforce_agent_request_policy
 from src.db.models import AgentDelegation, AgentRun, Base, DecisionCase, KnowledgeBase, SavedAgent, User
 from src.decision_auto import DecisionDraft
 from src.employee_routing import route_agents
@@ -335,3 +338,91 @@ def test_algorithm_engineer_claim_uses_technical_rollout_task():
     assert "P95" in task
     assert "回滚" in task
     assert "列出可引用依据" not in task
+
+
+def test_team_chat_generic_intake_claims_active_specialists(monkeypatch):
+    client, factory = _client()
+    specialized_types = {
+        "agent-product": ["product_strategy"],
+        "agent-algorithm": ["rag_evaluation"],
+        "agent-finance": ["budget_review"],
+    }
+    with factory() as db:
+        for agent_id, decision_types in specialized_types.items():
+            agent = db.query(SavedAgent).filter(SavedAgent.id == agent_id).one()
+            agent.scope_json = json.dumps(
+                {
+                    "decision_types": decision_types,
+                    "source_channels": ["agent_chat"],
+                    "allowed_action_modes": ["assisted"],
+                }
+            )
+        db.commit()
+
+    monkeypatch.setattr(
+        "api.deps.get_runtime_pipeline",
+        lambda user_id, kb: SimpleNamespace(answer=lambda *args, **kwargs: None),
+    )
+
+    def draft_for_agent(*, agent, **kwargs):
+        return DecisionDraft(
+            evidence=[],
+            options=[],
+            recommendation=f"{agent.name}已认领通用业务问题。",
+            decision_basis="测试证据",
+            risk_level="medium",
+            source="test",
+        )
+
+    monkeypatch.setattr("src.team_chat.generate_decision_draft", draft_for_agent)
+
+    with client:
+        response = client.post(
+            "/api/v1/agent/team/chat",
+            json={
+                "query": "请评估 RAG 产品上线方案、预算和人工审批",
+                "session_id": "specialized-company-team",
+            },
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["mode"] == "team_chat"
+        assert data["routing"]["excluded"] == []
+        assert "agent-algorithm" in data["routing"]["required_agent_ids"]
+        assert all(item["status"] == "succeeded" for item in data["claims"])
+
+
+def test_explicit_task_type_still_enforces_employee_scope():
+    agent = SavedAgent(
+        user_id="u",
+        kb_id="kb",
+        name="算法工程师数字员工",
+        role_code="algorithm-engineer",
+        department="algorithm",
+        status="active",
+        scope_json=json.dumps(
+            {
+                "decision_types": ["rag_evaluation"],
+                "source_channels": ["agent_chat"],
+                "allowed_action_modes": ["assisted"],
+            }
+        ),
+    )
+
+    plan = route_agents(
+        [agent],
+        "优化 RAG 分词与召回",
+        decision_type="contract_exception",
+        allow_generic_intake=True,
+    )
+    assert plan.selected == []
+    assert plan.excluded[0].exclusion == "岗位范围不包含任务类型 contract_exception"
+
+    with pytest.raises(AgentPolicyError, match="任务类型"):
+        enforce_agent_request_policy(
+            agent,
+            decision_type="contract_exception",
+            action_mode="assisted",
+            source_channel="agent_chat",
+            allow_generic_intake=True,
+        )

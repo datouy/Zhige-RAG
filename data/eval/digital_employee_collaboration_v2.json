@@ -1,0 +1,303 @@
+{
+  "id": "c288fa8e-80e0-4c7f-80fc-ed4c50c5afcd",
+  "created_by": "00000000-0000-0000-0000-000000000001",
+  "assigned_to": null,
+  "kb_id": "a5149b3d-e907-4c56-a534-fa90acb1ef1b",
+  "agent_id": "18552d9c-7390-4b38-b633-bb0946012be5",
+  "title": "知识库问答全量发布跨岗位评审",
+  "decision_type": "business_event",
+  "question": "是否应在 12 月 27 日前把企业知识库问答从 50 人内测扩大到全公司 3000 人？请三位数字员工根据各自职责认领任务，并形成发布决策、放行条件和责任分工。",
+  "event_summary": "业务方希望 12 月 27 日前全公司上线。当前内测运行 30 天，收到 120 份反馈，满意度 87%；研发称常规检索 P95 为 1.8 秒，但尚未完成 3000 人容量压测；运维已有回滚脚本但未演练；知识库文档尚无完整权限审计记录；产品希望先全量发布，再补容量测试与权限整改。",
+  "risk_level": "high",
+  "action_mode": "assisted",
+  "status": "pending_review",
+  "impact": "若仓促全量，可能出现检索超时、错误文档权限暴露，以及事故发生后无法快速回滚，影响全员知识检索与数据安全。",
+  "evidence": [],
+  "options": [
+    {
+      "id": "recommended",
+      "label": "按知识建议处理",
+      "description": "未检索到足够的知识依据。建议转人工补充制度或业务数据后再决策，不应自动执行。",
+      "recommended": true
+    },
+    {
+      "id": "human_override",
+      "label": "人工调整方案",
+      "description": "审批人根据未入库的业务信息调整建议并记录理由。",
+      "recommended": false
+    },
+    {
+      "id": "hold",
+      "label": "暂缓处理",
+      "description": "等待补充材料或跨部门确认。",
+      "recommended": false
+    }
+  ],
+  "recommendation": "主 Agent 建议：未检索到足够的知识依据。建议转人工补充制度或业务数据后再决策，不应自动执行。\n\n协作意见：\n- product：未检索到足够的知识依据。建议转人工补充制度或业务数据后再决策，不应自动执行。\n- quality：未检索到足够的知识依据。建议转人工补充制度或业务数据后再决策，不应自动执行。\n- engineering：未检索到足够的知识依据。建议转人工补充制度或业务数据后再决策，不应自动执行。",
+  "decision_basis": "检索未命中可引用的知识片段。",
+  "requires_approval": true,
+  "visibility": "organization",
+  "department": null,
+  "amount": null,
+  "currency": "CNY",
+  "cost_budget_amount": 1.5,
+  "cost_amount": 0.00255,
+  "token_usage": {
+    "input_tokens": 747,
+    "output_tokens": 132,
+    "total_tokens": 879
+  },
+  "source_event_id": "test-knowledge-rollout-20261214-0015",
+  "source_channel": "event_api",
+  "auto_generated": true,
+  "approval_chain": [
+    {
+      "step": 0,
+      "required_role": "editor",
+      "label": "业务负责人复核",
+      "requires_knowledge_access": true
+    },
+    {
+      "step": 1,
+      "required_role": "editor",
+      "label": "风险或金额复核"
+    }
+  ],
+  "approval_snapshot": {
+    "captured_at": "2026-12-13T16:01:03.108029",
+    "risk_level": "high",
+    "amount": null,
+    "currency": "CNY",
+    "steps": [
+      {
+        "step": 0,
+        "required_role": "editor",
+        "label": "业务负责人复核",
+        "requires_knowledge_access": true
+      },
+      {
+        "step": 1,
+        "required_role": "editor",
+        "label": "风险或金额复核"
+      }
+    ]
+  },
+  "sla_snapshot": {
+    "source": "employee_collaboration",
+    "risk_level": "high",
+    "due_at": "2026-12-13T20:01:03.10703",
+    "members": [
+      {
+        "source": "agent",
+        "agent_id": "d99c5975-076d-4dae-8812-f00222be2105",
+        "risk_level": "high",
+        "hours": 6.0,
+        "due_at": "2026-12-13T22:01:03.10603",
+        "captured_at": "2026-12-13T16:01:03.10603",
+        "config": {
+          "hours_by_risk": {
+            "low": 48,
+            "medium": 16,
+            "high": 6,
+            "critical": 2
+          }
+        },
+        "employee_name": "周衡｜技术架构师"
+      },
+      {
+        "source": "agent",
+        "agent_id": "18552d9c-7390-4b38-b633-bb0946012be5",
+        "risk_level": "high",
+        "hours": 8.0,
+        "due_at": "2026-12-14T00:01:03.10603",
+        "captured_at": "2026-12-13T16:01:03.10603",
+        "config": {
+          "hours_by_risk": {
+            "low": 72,
+            "medium": 24,
+            "high": 8,
+            "critical": 2
+          }
+        },
+        "employee_name": "沈知秋｜产品需求负责人"
+      },
+      {
+        "source": "agent",
+        "agent_id": "7a4e7236-a4af-45c2-9db7-e1a53e532d61",
+        "risk_level": "high",
+        "hours": 4.0,
+        "due_at": "2026-12-13T20:01:03.10703",
+        "captured_at": "2026-12-13T16:01:03.10703",
+        "config": {
+          "hours_by_risk": {
+            "low": 48,
+            "medium": 12,
+            "high": 4,
+            "critical": 1
+          }
+        },
+        "employee_name": "陈稳｜质量与风险官"
+      }
+    ]
+  },
+  "escalation_chain": [
+    {
+      "level": 1,
+      "assigned_to": null,
+      "department": "product",
+      "required_role": "admin",
+      "label": "产品负责人复核"
+    }
+  ],
+  "current_approval_step": 0,
+  "sla_due_at": "2026-12-13T20:01:03.10703",
+  "sla_overdue": false,
+  "sla_escalation_level": 0,
+  "sla_last_notified_at": null,
+  "reviewed_by": null,
+  "reviewed_at": null,
+  "review_note": "",
+  "execution_adapter": null,
+  "execution_payload": {},
+  "execution_idempotency_key": "test-knowledge-rollout-20261214-0015-v1",
+  "execution_status": null,
+  "execution_attempts": 0,
+  "execution_receipt": {},
+  "execution_last_error": null,
+  "execution_next_retry_at": null,
+  "compensation_receipt": {},
+  "compensated_at": null,
+  "executed_at": null,
+  "outcome_status": null,
+  "outcome_summary": "",
+  "outcome_metrics": {},
+  "created_at": "2026-12-13T16:01:03.108029",
+  "updated_at": "2026-12-13T16:01:03.108029",
+  "version": 1,
+  "approvals": [
+    {
+      "id": "5a30b57a-09eb-47e0-97e2-202bd99e077a",
+      "step_index": 0,
+      "required_role": "editor",
+      "assigned_to": null,
+      "status": "pending",
+      "reviewer_id": null,
+      "acting_for": null,
+      "note": "",
+      "decided_at": null,
+      "created_at": "2026-12-13T16:01:03.110029"
+    },
+    {
+      "id": "88c9e917-2c54-4c98-b001-7bece1abc1bf",
+      "step_index": 1,
+      "required_role": "editor",
+      "assigned_to": null,
+      "status": "waiting",
+      "reviewer_id": null,
+      "acting_for": null,
+      "note": "",
+      "decided_at": null,
+      "created_at": "2026-12-13T16:01:03.110029"
+    }
+  ],
+  "events": [
+    {
+      "id": "c45a55d9-ed4e-4ae8-97c6-75d2e58ee7e9",
+      "case_id": "c288fa8e-80e0-4c7f-80fc-ed4c50c5afcd",
+      "sequence": 1,
+      "event_type": "case.created",
+      "actor_id": "00000000-0000-0000-0000-000000000001",
+      "actor_type": "user",
+      "summary": "创建决策案例",
+      "payload": {
+        "status": "pending_review",
+        "risk_level": "high",
+        "action_mode": "assisted",
+        "visibility": "organization",
+        "approval_chain": [
+          {
+            "step": 0,
+            "required_role": "editor",
+            "label": "业务负责人复核",
+            "requires_knowledge_access": true
+          },
+          {
+            "step": 1,
+            "required_role": "editor",
+            "label": "风险或金额复核"
+          }
+        ],
+        "sla_snapshot": {
+          "source": "employee_collaboration",
+          "risk_level": "high",
+          "due_at": "2026-12-13T20:01:03.10703",
+          "members": [
+            {
+              "source": "agent",
+              "agent_id": "d99c5975-076d-4dae-8812-f00222be2105",
+              "risk_level": "high",
+              "hours": 6.0,
+              "due_at": "2026-12-13T22:01:03.10603",
+              "captured_at": "2026-12-13T16:01:03.10603",
+              "config": {
+                "hours_by_risk": {
+                  "low": 48,
+                  "medium": 16,
+                  "high": 6,
+                  "critical": 2
+                }
+              },
+              "employee_name": "周衡｜技术架构师"
+            },
+            {
+              "source": "agent",
+              "agent_id": "18552d9c-7390-4b38-b633-bb0946012be5",
+              "risk_level": "high",
+              "hours": 8.0,
+              "due_at": "2026-12-14T00:01:03.10603",
+              "captured_at": "2026-12-13T16:01:03.10603",
+              "config": {
+                "hours_by_risk": {
+                  "low": 72,
+                  "medium": 24,
+                  "high": 8,
+                  "critical": 2
+                }
+              },
+              "employee_name": "沈知秋｜产品需求负责人"
+            },
+            {
+              "source": "agent",
+              "agent_id": "7a4e7236-a4af-45c2-9db7-e1a53e532d61",
+              "risk_level": "high",
+              "hours": 4.0,
+              "due_at": "2026-12-13T20:01:03.10703",
+              "captured_at": "2026-12-13T16:01:03.10703",
+              "config": {
+                "hours_by_risk": {
+                  "low": 48,
+                  "medium": 12,
+                  "high": 4,
+                  "critical": 1
+                }
+              },
+              "employee_name": "陈稳｜质量与风险官"
+            }
+          ]
+        },
+        "escalation_chain": [
+          {
+            "level": 1,
+            "assigned_to": null,
+            "department": "product",
+            "required_role": "admin",
+            "label": "产品负责人复核"
+          }
+        ],
+        "source_channel": "event_api",
+        "auto_generated": true
+      },
+      "created_at": "2026-12-13T16:01:03.110029"
+    }
+  ]
+}

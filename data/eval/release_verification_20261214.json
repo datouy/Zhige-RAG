@@ -1,0 +1,43 @@
+{
+  "verified_at": "2026-12-14T13:12:05Z",
+  "branch": "feat/decision-case-loop",
+  "working_tree_committed": false,
+  "python": {
+    "command": "python -m pytest -q --disable-warnings",
+    "passed": 158,
+    "warnings": 1
+  },
+  "ruff": {
+    "command": "ruff check src api scripts ui alembic tests",
+    "status": "passed"
+  },
+  "javascript_syntax": {
+    "command": "node --check ui/web/js/app.js",
+    "status": "passed"
+  },
+  "browser": {
+    "node_version": "24.20.0",
+    "command": "npm run test:e2e",
+    "passed": 7
+  },
+  "migration": {
+    "sqlite": "015_collaboration_dag",
+    "postgresql": "015_collaboration_dag",
+    "postgres_version_column_length": 64
+  },
+  "operator_browser": {
+    "verified_at": "2026-12-14T13:12:05Z",
+    "case_id": "2893da80-267b-49c5-ae72-db36bcdd981c",
+    "case_status": "pending_review",
+    "risk_level": "high",
+    "agent_runs": 3,
+    "evidence_count": 15,
+    "page_errors": []
+  },
+  "not_run": [
+    "git commit and push",
+    "remote GitHub CI",
+    "Docker image build",
+    "staging deployment and production rollback"
+  ]
+}

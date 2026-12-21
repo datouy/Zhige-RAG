@@ -11,14 +11,19 @@ from sqlalchemy.pool import StaticPool
 
 from src.agent_runs import (
     AgentPolicyError,
+    _period_start,
     agent_run_metrics,
     enforce_agent_budget,
+    enforce_agent_request_policy,
+    fail_running_runs_for_trigger,
     finish_agent_run,
+    link_agent_runs_to_case,
     start_agent_run,
 )
 from src.agent_orchestration import _task_for_agent, collaborate_on_decision
 from src.db.models import (
     Base,
+    AgentRun,
     CostLedger,
     DecisionEvent,
     DecisionShare,
@@ -257,6 +262,116 @@ def test_rag_intake_creates_grounded_case(db_session):
     assert duplicate.id == row.id
 
 
+def test_agent_scope_blocks_out_of_job_requests(db_session):
+    user = _user("owner", department="algorithm")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-1",
+        name="算法工程师",
+        max_steps=5,
+        scope_json=json.dumps(
+            {
+                "decision_types": ["algorithm_code_review"],
+                "source_channels": ["event_api"],
+                "allowed_action_modes": ["assisted"],
+                "max_amount": 1000,
+            }
+        ),
+    )
+    with pytest.raises(AgentPolicyError, match="任务类型"):
+        enforce_agent_request_policy(
+            agent,
+            decision_type="contract_payment",
+            amount=100,
+            action_mode="assisted",
+            source_channel="event_api",
+        )
+    with pytest.raises(AgentPolicyError, match="金额"):
+        enforce_agent_request_policy(
+            agent,
+            decision_type="algorithm_code_review",
+            amount=5000,
+            action_mode="assisted",
+            source_channel="event_api",
+        )
+
+
+def test_daily_budget_period_uses_company_timezone(monkeypatch):
+    monkeypatch.setenv("ZHIGE_TIMEZONE", "Asia/Shanghai")
+    from datetime import datetime
+
+    utc_now = datetime(2026, 12, 13, 17, 30)
+    assert _period_start("daily", utc_now) == datetime(2026, 12, 13, 16, 0)
+
+
+def test_agent_intake_writes_run_sla_and_escalation_snapshot(db_session):
+    user = _user("owner", department="algorithm")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-1",
+        name="算法工程师",
+        role_code="algorithm-engineer",
+        department="algorithm",
+        instructions="评估模型方案",
+        max_steps=5,
+        scope_json=json.dumps(
+            {
+                "decision_types": ["model_evaluation"],
+                "source_channels": ["event_api"],
+                "allowed_action_modes": ["assisted"],
+            }
+        ),
+        sla_json=json.dumps({"hours_by_risk": {"high": 3}}),
+        escalation_json=json.dumps(
+            [{"level": 1, "department": "algorithm", "label": "算法负责人复核"}]
+        ),
+    )
+    db_session.add_all([user, agent])
+    db_session.commit()
+
+    prompts = []
+
+    class Pipeline:
+        def answer(self, *args, **kwargs):
+            prompts.append(args[0])
+            return SimpleNamespace(
+                answer="建议先建立强基线并固定评测切分。",
+                sources=[{"source": "模型评测规范.md", "snippet": "必须防止数据泄漏。"}],
+            )
+
+    before = utcnow()
+    row = create_decision_from_event(
+        db_session,
+        user=user,
+        pipeline=Pipeline(),
+        body={
+            "source_event_id": "algo-evt-1",
+            "agent_id": agent.id,
+            "title": "模型评测方案",
+            "decision_type": "model_evaluation",
+            "question": "新模型能否进入灰度？",
+            "event_summary": "离线指标提升",
+            "risk_level": "high",
+            "action_mode": "assisted",
+            "source_channel": "event_api",
+        },
+    )
+    assert row.status == "pending_review"
+    assert "评估模型方案" in prompts[0]
+    assert row.sla_due_at is not None
+    assert 2 <= (row.sla_due_at - before).total_seconds() / 3600 <= 3.1
+    assert json.loads(row.sla_snapshot_json)["hours"] == 3
+    assert json.loads(row.escalation_snapshot_json)[0]["department"] == "algorithm"
+
+    run = db_session.query(AgentRun).filter_by(agent_id=agent.id).one()
+    assert run.case_id == row.id
+    assert run.status == "succeeded"
+    assert "模型评测规范" in run.evidence_json
+    ledger = db_session.query(CostLedger).filter_by(run_id=run.id).one()
+    assert ledger.case_id == row.id
+    assert ledger.kind == "decision_intake"
+
+
 def test_multi_agent_collaboration_records_delegations_and_conflicts(db_session):
     user = _user("owner", department="sales")
     risk_agent = SavedAgent(
@@ -298,6 +413,34 @@ def test_multi_agent_collaboration_records_delegations_and_conflicts(db_session)
     )
     assert len(result.delegations) == 2
     assert all(item.status == "succeeded" for item in result.delegations)
+    assert len(result.run_ids) == 2
+    assert all(item.run_id for item in result.delegations)
+    assert db_session.query(AgentRun).filter(AgentRun.id.in_(result.run_ids)).count() == 2
+    assert db_session.query(CostLedger).filter(CostLedger.run_id.in_(result.run_ids)).count() == 2
+    case = create_decision_case(
+        db_session,
+        created_by=user.id,
+        title="跨团队交付评估",
+        decision_type="delivery_commitment",
+        question="是否承诺两周交付？",
+        risk_level="high",
+        action_mode="assisted",
+    )
+    assert link_agent_runs_to_case(
+        db_session,
+        run_ids=result.run_ids,
+        case_id=case.id,
+    ) == 2
+    assert all(
+        row.case_id == case.id
+        for row in db_session.query(AgentRun).filter(AgentRun.id.in_(result.run_ids)).all()
+    )
+    assert all(
+        row.case_id == case.id
+        for row in db_session.query(CostLedger)
+        .filter(CostLedger.run_id.in_(result.run_ids))
+        .all()
+    )
     assert result.conflicts
     assert result.draft.risk_level == "high"
     assert "协作意见" in result.draft.recommendation
@@ -608,6 +751,7 @@ def test_agent_run_records_tools_tokens_cost_and_metrics(db_session):
         db_session,
         run=run,
         events=[
+            {"event": "llm", "data": {"step": 1, "latency_ms": 120.5}},
             {"event": "action", "data": {"tool": "search_documents"}},
             {"event": "observation", "data": {"latency_ms": 12.5, "ok": True}},
             {"event": "done", "data": {"answer": "建议补充三家比价。"}},
@@ -618,6 +762,10 @@ def test_agent_run_records_tools_tokens_cost_and_metrics(db_session):
     )
     assert run.status == "succeeded"
     assert "search_documents" in run.tool_calls_json
+    timings = json.loads(run.timings_json)
+    assert timings["llm_total_ms"] == 120.5
+    assert timings["tool_total_ms"] == 12.5
+    assert timings["total_ms"] >= 0
     usage = json.loads(run.token_usage_json)
     assert usage["total_tokens"] > 0
     assert run.cost_amount > 0
@@ -625,6 +773,66 @@ def test_agent_run_records_tools_tokens_cost_and_metrics(db_session):
     assert metrics["runs"] == 1
     assert metrics["success_rate"] == 1.0
     assert metrics["total_cost"] > 0
+
+
+def test_failed_event_intake_can_reconcile_open_agent_runs(db_session):
+    user = _user("owner")
+    agent = SavedAgent(
+        user_id=user.id,
+        kb_id="kb-1",
+        name="算法员工",
+        max_steps=5,
+    )
+    db_session.add_all([user, agent])
+    db_session.commit()
+    run = start_agent_run(
+        db_session,
+        user=user,
+        agent=agent,
+        kb_id="kb-1",
+        input_text="模型评测",
+        trigger_type="decision_intake",
+        trigger_ref="failed-event-1",
+    )
+    assert run.status == "running"
+    assert fail_running_runs_for_trigger(
+        db_session,
+        trigger_type="decision_intake",
+        trigger_ref="failed-event-1",
+        error_code="decision_intake_failed",
+        error_summary="模拟下游事务失败",
+    ) == 1
+    db_session.refresh(run)
+    assert run.status == "failed"
+    assert run.error_code == "decision_intake_failed"
+
+
+def test_agent_run_ledgers_remain_valid_json_when_tool_output_is_large(db_session):
+    user = _user("owner")
+    agent = SavedAgent(user_id=user.id, kb_id="kb-1", name="算法员工", max_steps=5)
+    db_session.add_all([user, agent])
+    db_session.commit()
+    run = start_agent_run(
+        db_session,
+        user=user,
+        agent=agent,
+        kb_id="kb-1",
+        input_text="检查大型输出",
+    )
+    run = finish_agent_run(
+        db_session,
+        run=run,
+        events=[
+            {
+                "event": "observation",
+                "data": {"latency_ms": 1, "result": "x" * 100_000},
+            }
+        ],
+        answer="完成",
+    )
+    tool_calls = json.loads(run.tool_calls_json)
+    assert isinstance(tool_calls, list)
+    assert tool_calls[0]["data"]["result"].endswith("[truncated]")
 
 
 def test_outcome_creates_retrospective_eval_and_knowledge_gap(db_session):
@@ -728,4 +936,52 @@ def test_sla_scan_escalates_idempotently_and_can_auto_close(db_session, monkeypa
     db_session.expire_all()
     row = db_session.query(type(row)).filter_by(id=row.id).one()
     assert row.outcome_status == "inconclusive"
+
+
+def test_sla_scan_uses_snapshotted_department_target(db_session, monkeypatch):
+    creator = _user("creator", role="admin")
+    algorithm_owner = _user("algorithm-owner", department="algorithm")
+    db_session.add_all([creator, algorithm_owner])
+    db_session.commit()
+    row = create_decision_case(
+        db_session,
+        created_by=creator.id,
+        title="算法线上事故",
+        decision_type="model_incident_analysis",
+        question="是否回滚模型？",
+        risk_level="high",
+        action_mode="auto",
+        requires_approval=False,
+        sla_due_at=utcnow() - timedelta(hours=2),
+    )
+    row.escalation_snapshot_json = json.dumps(
+        [{"level": 1, "department": "algorithm", "required_role": "editor"}]
+    )
+    db_session.commit()
+    engine = db_session.get_bind()
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    monkeypatch.setattr("src.decision_sla.SessionLocal", factory)
+
+    result = scan_decision_slas_once(
+        cfg={
+            "enabled": True,
+            "reminder_minutes": 60,
+            "escalation_minutes": 60,
+            "max_escalation_level": 3,
+            "manual_after_level": 1,
+            "auto_close_after_hours": 0,
+        },
+        now=utcnow(),
+    )
+    assert result["escalated"] == 1
+    db_session.expire_all()
+    escalated = db_session.query(type(row)).filter_by(id=row.id).one()
+    assert escalated.assigned_to == algorithm_owner.id
+    event = (
+        db_session.query(DecisionEvent)
+        .filter_by(case_id=row.id, event_type="sla.escalated")
+        .one()
+    )
+    payload = json.loads(event.payload_json)
+    assert payload["escalation_target"]["department"] == "algorithm"
 

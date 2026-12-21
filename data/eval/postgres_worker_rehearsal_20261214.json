@@ -1,0 +1,49 @@
+{
+  "status": "passed",
+  "finished_at": "2026-12-14T13:09:34.010689",
+  "database": {
+    "version": "PostgreSQL 16.2",
+    "max_connections": 100,
+    "alembic_revision": "015_collaboration_dag (head)",
+    "pool_size": 8,
+    "max_overflow": 8
+  },
+  "workers": [
+    {
+      "worker_id": "pg-worker-0-28660-b65630",
+      "attempted": 20
+    },
+    {
+      "worker_id": "pg-worker-1-38100-3627c9",
+      "attempted": 20
+    },
+    {
+      "worker_id": "pg-worker-2-22580-5cc7c0",
+      "attempted": 20
+    }
+  ],
+  "tasks": {
+    "enqueued": 60,
+    "completed": 60,
+    "unique_processed": 60,
+    "duplicate_processing": 0,
+    "all_first_claim_succeeded": true,
+    "distinct_workers_observed": 3,
+    "supplemental_jsonl_lines": 45,
+    "jsonl_is_not_authoritative": true
+  },
+  "stale_lease_recovery": {
+    "reconcile_result": {
+      "recovered": 1,
+      "queued_executions": 0
+    },
+    "final_status": "completed",
+    "attempts": 1,
+    "locked_by_after_completion": null
+  },
+  "limitations": [
+    "This proves PostgreSQL-backed task claiming and stale-lease recovery.",
+    "Vector and graph stores are not moved to pgvector/Neo4j by this rehearsal.",
+    "Customer-scale throughput, network partitions and database failover still require a customer test environment."
+  ]
+}

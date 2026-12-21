@@ -43,3 +43,51 @@ test("opens the decision operations workbench and loads API state", async ({ pag
   expect(await response.json()).toHaveProperty("total");
   expect(pageErrors).toEqual([]);
 });
+
+test("starts a durable collaboration DAG from the decision workbench", async ({ page }) => {
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  const kbResponse = await page.request.get("/api/v1/kb");
+  const kbData = await kbResponse.json();
+  const kb = kbData.knowledge_bases.find((item) => item.is_default) || kbData.knowledge_bases[0];
+  const employeeResponse = await page.request.post("/api/v1/agents", {
+    data: {
+      name: `DAG 产品经理 ${Date.now()}`,
+      kb_id: kb.id,
+      role_code: "product-manager-e2e",
+      department: "product",
+      instructions: "负责发布目标、验收标准和回滚体验。",
+      allowed_tools: ["search_documents"],
+      max_steps: 5,
+      status: "active",
+    },
+  });
+  expect(employeeResponse.ok()).toBeTruthy();
+  const employee = await employeeResponse.json();
+  const title = `持久 DAG 发布评审 ${Date.now()}`;
+
+  await page.goto("/");
+  await page.locator("#decision-btn").click();
+  await page.locator("#decision-intake-form").waitFor();
+  await page.locator("#decision-event-summary").fill(title);
+  await page.locator("#decision-question").fill("是否允许进入 5% 灰度？");
+  await page.locator("#decision-type").fill("release_review");
+  await page.locator("#decision-agent").selectOption(employee.id);
+  await page.locator("#decision-collaborate").check();
+  await page.locator("#decision-durable").check();
+  await page.getByRole("button", { name: "启动协作并创建案例" }).click();
+
+  await expect.poll(async () => {
+    const response = await page.request.get("/api/v1/collaboration-runs?limit=50");
+    const data = await response.json();
+    return data.items.find((item) => item.title === title)?.status;
+  }, { timeout: 90_000 }).toMatch(/succeeded|failed/);
+
+  const response = await page.request.get("/api/v1/collaboration-runs?limit=50");
+  const data = await response.json();
+  const run = data.items.find((item) => item.title === title);
+  expect(run.status).toBe("succeeded");
+  expect(run.case_id).toBeTruthy();
+  expect(run.tasks).toHaveLength(1);
+  expect(pageErrors).toEqual([]);
+});

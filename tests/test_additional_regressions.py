@@ -160,6 +160,23 @@ def test_settings_round_trip_masking_and_clear(tmp_path, monkeypatch):
     assert settings.load_overrides() == {}
 
 
+def test_settings_view_uses_environment_over_interface_override(tmp_path, monkeypatch):
+    override = tmp_path / "settings.yaml"
+    monkeypatch.setenv("ZHIGE_LOCAL_OVERRIDES_PATH", str(override))
+    monkeypatch.setattr("src.secret_crypto.encrypt_secret", lambda value: "enc:" + value)
+    monkeypatch.setattr(
+        "src.secret_crypto.decrypt_secret",
+        lambda value: value[4:] if isinstance(value, str) and value.startswith("enc:") else value,
+    )
+    settings.save_overrides({"llm": {"backend": "openai"}})
+    monkeypatch.setenv("LLM_BACKEND", "extractive")
+
+    view = settings.get_model_settings()
+
+    assert view["llm"]["backend"] == "extractive"
+    assert view["overrides_active"] is True
+
+
 def test_ingest_worker_job_helpers_and_executor(monkeypatch):
     job = {
         "meta": {

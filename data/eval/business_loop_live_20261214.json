@@ -1,0 +1,173 @@
+{
+  "status": "succeeded",
+  "started_at": "2026-12-14T12:38:07.607881+00:00",
+  "runtime_dir": "C:\\Users\\Dtou\\AppData\\Local\\Temp\\zhige-business-loop-aeuen3_2",
+  "business_adapter": "http://127.0.0.1:53449",
+  "scope": "隔离数据库 + 真实本地 HTTP 写请求；使用确定性岗位草案替代外部大模型，仍执行真实 DAG、审批、适配器、回执、结果与组织学习链路。",
+  "run_id": "eac2785b-8f37-425e-bfc3-5b946cb97576",
+  "case_id": "522ef4e6-247b-435f-b150-23838f4066db",
+  "dag": {
+    "status": "succeeded",
+    "progress": 1.0,
+    "tasks": [
+      {
+        "agent_id": "0b0e3601-34dc-48a7-9eeb-4536306a73c0",
+        "kind": "worker",
+        "dependencies": [],
+        "status": "succeeded",
+        "agent_run_id": "02bc38f1-d4ad-4f1f-9e55-23ace649cf17",
+        "evidence_count": 1
+      },
+      {
+        "agent_id": "3970ea28-a06d-4b7a-81af-170fda89eea6",
+        "kind": "worker",
+        "dependencies": [],
+        "status": "succeeded",
+        "agent_run_id": "3ad05553-77ed-4e2c-b57b-dd86c4720e66",
+        "evidence_count": 1
+      },
+      {
+        "agent_id": "7082a664-490b-4fe1-a6fa-944f142ca0fc",
+        "kind": "worker",
+        "dependencies": [],
+        "status": "succeeded",
+        "agent_run_id": "67228dc2-aef0-4d32-8ded-d1db93e1bff2",
+        "evidence_count": 1
+      },
+      {
+        "agent_id": "cb53d251-aeb6-4a70-8133-8e07bc851da2",
+        "kind": "manager",
+        "dependencies": [
+          0,
+          1,
+          2
+        ],
+        "status": "succeeded",
+        "agent_run_id": "545d8f92-7a6c-43dd-a9ad-b910cd47988b",
+        "evidence_count": 1
+      }
+    ]
+  },
+  "approval": {
+    "first_status": "pending_review",
+    "final_status": "approved"
+  },
+  "action_proposal": {
+    "state": "awaiting_approval",
+    "action": "release_sandbox",
+    "idempotency_key": "enterprise-kb-release-20261214",
+    "rollback_plan": "feature-flag-off",
+    "compensation_configured": true,
+    "parameter_keys": [
+      "approval_ticket",
+      "change",
+      "cohort",
+      "rollback_plan"
+    ]
+  },
+  "preflight": {
+    "ok": true,
+    "case_id": "522ef4e6-247b-435f-b150-23838f4066db",
+    "adapter": "release_sandbox",
+    "checks": [
+      {
+        "name": "approved_case",
+        "ok": true,
+        "detail": "案例已通过人工审批"
+      },
+      {
+        "name": "action_not_blocked",
+        "ok": true,
+        "detail": "执行模式 assisted"
+      },
+      {
+        "name": "adapter_configured",
+        "ok": true,
+        "detail": "release_sandbox"
+      },
+      {
+        "name": "adapter_url",
+        "ok": true,
+        "detail": "业务系统端点已配置"
+      },
+      {
+        "name": "http_method",
+        "ok": true,
+        "detail": "POST"
+      },
+      {
+        "name": "payload_shape",
+        "ok": true,
+        "detail": "payload keys: ['approval_ticket', 'change', 'cohort', 'rollback_plan']"
+      },
+      {
+        "name": "idempotency",
+        "ok": true,
+        "detail": "enterprise-kb-release-20261214"
+      },
+      {
+        "name": "compensation_plan",
+        "ok": true,
+        "detail": "高风险动作必须配置补偿端点"
+      }
+    ],
+    "payload_preview": {
+      "change": "enterprise-kb-release-5pct",
+      "cohort": 0.05,
+      "approval_ticket": "CAB-20261214-01",
+      "rollback_plan": "feature-flag-off"
+    },
+    "dry_run": true
+  },
+  "execution": {
+    "status": "succeeded",
+    "adapter": "release_sandbox",
+    "attempts": 1,
+    "receipt": {
+      "status_code": 200,
+      "adapter": "release_sandbox",
+      "received_at": "2026-12-14T12:38:08.607732",
+      "idempotency_key": "enterprise-kb-release-20261214",
+      "body": {
+        "ok": true,
+        "business_id": "KB-RELEASE-20261214",
+        "change_set": "enterprise-kb-release-5pct"
+      }
+    }
+  },
+  "outcome": {
+    "status": "succeeded",
+    "summary": "5% 灰度变更创建成功，错误率与 P95 延迟在护栏内。",
+    "metrics": {
+      "error_rate": 0.002,
+      "p95_ms": 380,
+      "rework_count": 0
+    }
+  },
+  "business_http_requests": [
+    {
+      "path": "/changes/release",
+      "idempotency_key": "enterprise-kb-release-20261214",
+      "body": {
+        "change": "enterprise-kb-release-5pct",
+        "cohort": 0.05,
+        "approval_ticket": "CAB-20261214-01",
+        "rollback_plan": "feature-flag-off",
+        "case_id": "522ef4e6-247b-435f-b150-23838f4066db",
+        "decision_type": "release_review",
+        "recommendation": "经理 Agent 汇总：经理 Agent 汇总：三方意见一致支持在补齐回滚演练后进入 5% 灰度；高风险动作必须经过两级审批并记录业务回执。\n\n协作附件：\n- 0b0e3601-34dc-48a7-9eeb-4536306a73c0：产品经理职责认领：建议先补齐未验证项。全量发布不具备条件，必须转人工审批，分批灰度。\n- 3970ea28-a06d-4b7a-81af-170fda89eea6：技术架构师职责认领：建议先补齐未验证项。全量发布不具备条件，必须转人工审批，分批灰度。\n- 7082a664-490b-4fe1-a6fa-944f142ca0fc：质量风险官职责认领：建议先补齐未验证项。全量发布不具备条件，必须转人工审批，分批灰度。",
+        "approved_by": "00000000-0000-0000-0000-000000000001",
+        "idempotency_key": "enterprise-kb-release-20261214"
+      }
+    }
+  ],
+  "agent_runs": 4,
+  "learning_kinds": [
+    "eval_sample",
+    "retrospective",
+    "rule_revision"
+  ],
+  "learning_api_total": 3,
+  "finished_at": "2026-12-14T12:38:08.684732+00:00",
+  "duration_ms": 1076.85
+}
