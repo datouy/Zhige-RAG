@@ -78,7 +78,13 @@ def deployment_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
         os.getenv("KG_BACKEND") or kg_cfg.get("backend"),
         "sqlite",
     )
-    task_backend = _backend(os.getenv("INGEST_JOB_BACKEND"), "json")
+    task_backend_raw = _backend(os.getenv("INGEST_JOB_BACKEND"), "json")
+    if task_backend_raw in {"sql", "database", "postgres", "postgresql"}:
+        task_backend = "sql"
+    elif task_backend_raw in {"json", "local", "file"}:
+        task_backend = "json"
+    else:
+        task_backend = task_backend_raw
     local_vector = vector_backend in {"chroma", "local"}
     local_graph = graph_backend in {"sqlite", "local"}
     local_tasks = task_backend in {"json", "local", "file"}
@@ -175,6 +181,10 @@ def capabilities(cfg: Dict[str, Any]) -> Dict[str, Any]:
 def validate_runtime_profile(cfg: Dict[str, Any]) -> Dict[str, Any]:
     """Fail fast when an operator explicitly requests an unsupported HA topology."""
     profile = deployment_profile(cfg)
+    if profile["task_state_backend"] not in {"json", "sql"}:
+        raise RuntimeError(
+            "不支持的 INGEST_JOB_BACKEND；可选值为 json（本地兼容）或 sql（生产推荐）"
+        )
     declared = profile["declared_mode"]
     if declared in {"ha", "multi-node", "multi-node-ha"} and not profile["ha_supported"]:
         raise RuntimeError(

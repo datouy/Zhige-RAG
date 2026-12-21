@@ -27,8 +27,8 @@ data:
   KG_ENABLED: "true"
   KG_BACKEND: "sqlite"
 
-  # Task state is persisted as a locked JSON file on the shared data volume.
-  INGEST_JOB_BACKEND: "json"
+  # Task state and worker leases live in PostgreSQL with the business ledger.
+  INGEST_JOB_BACKEND: "sql"
 
   # LLM-free answer and local CPU embedding
   LLM_BACKEND: "extractive"

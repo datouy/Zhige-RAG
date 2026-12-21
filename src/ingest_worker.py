@@ -2,8 +2,8 @@
 
 The API persists jobs and never parses, OCRs, embeds or writes vectors when
 ``INGEST_EXECUTION_MODE=worker``. A separately managed process claims jobs
-under the shared file lock, so a large PDF cannot starve health checks or
-request handling in the API workers.
+through the configured durable store (JSON file or relational database), so a
+large PDF cannot starve health checks or request handling in the API workers.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, Optional
 from src.ingest_jobs import (
     claim_next_job,
     execution_mode,
+    job_backend,
     update_job,
     write_worker_heartbeat,
 )
@@ -26,6 +27,18 @@ from src.utils import get_logger
 logger = get_logger("ingest_worker")
 
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+_DATABASE_READY = False
+
+
+def _ensure_job_database() -> None:
+    """Initialize relational job tables for standalone ``--once`` workers."""
+    global _DATABASE_READY
+    if _DATABASE_READY or job_backend() != "sql":
+        return
+    from src.db.database import init_db
+
+    init_db()
+    _DATABASE_READY = True
 
 
 def _reporter(job_id: str) -> Callable[[float, str], None]:
@@ -78,8 +91,8 @@ def _ingest_file(job: Dict[str, Any], report: Callable[[float, str], None]) -> D
     from api.routes.chat import (
         _ingest_guard_provider,
         _maybe_trigger_kg_build,
-        _replace_changed_sources,
     )
+    from api.routes.chat_ingest import _replace_changed_sources
     from api.deps import get_splitter
     from src.data_quality import run_data_pipeline
     from src.acl import apply_acl_template
@@ -166,8 +179,8 @@ def _ingest_url(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
     from api.routes.chat import (
         _ingest_guard_provider,
         _maybe_trigger_kg_build,
-        _replace_changed_sources,
     )
+    from api.routes.chat_ingest import _replace_changed_sources
     from api.deps import get_splitter
     from src.data_quality import run_data_pipeline
     from src.document_loader import Document
@@ -261,8 +274,8 @@ def _ingest_dir(job: Dict[str, Any], report: Callable[[float, str], None]) -> Di
     from api.routes.chat import (
         _ingest_guard_provider,
         _maybe_trigger_kg_build,
-        _replace_changed_sources,
     )
+    from api.routes.chat_ingest import _replace_changed_sources
     from api.deps import get_splitter
     from src.data_quality import run_data_pipeline
     from src.document_loader import load_directory
@@ -410,6 +423,7 @@ def execute_job(job: Dict[str, Any]) -> Dict[str, Any]:
 def run_once() -> bool:
     if execution_mode() != "worker":
         raise RuntimeError("INGEST_EXECUTION_MODE 必须设为 worker 才能启动隔离入库进程")
+    _ensure_job_database()
     job = claim_next_job(WORKER_ID)
     if job is None:
         return False
@@ -419,6 +433,7 @@ def run_once() -> bool:
 
 def run_forever(poll_seconds: float = 2.0) -> None:
     logger.info("隔离入库 worker 启动 id=%s", WORKER_ID)
+    _ensure_job_database()
     stop_heartbeat = threading.Event()
 
     def _heartbeat() -> None:

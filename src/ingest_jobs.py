@@ -46,6 +46,8 @@ _STATE_LOCK_TIMEOUT = max(
     1.0, float(os.getenv("INGEST_STATE_LOCK_TIMEOUT", "30") or 30)
 )
 _TERMINAL = {"done", "failed", "interrupted"}
+_JSON_BACKENDS = {"json", "local", "file"}
+_SQL_BACKENDS = {"sql", "database", "postgres", "postgresql"}
 
 
 def execution_mode() -> str:
@@ -57,6 +59,26 @@ def execution_mode() -> str:
     """
     mode = os.getenv("INGEST_EXECUTION_MODE", "thread").strip().lower()
     return mode if mode in {"thread", "worker"} else "thread"
+
+
+def job_backend() -> str:
+    """Return ``json`` or ``sql`` and fail closed on a misspelled backend."""
+    raw = os.getenv("INGEST_JOB_BACKEND", "json").strip().lower() or "json"
+    if raw in _SQL_BACKENDS:
+        return "sql"
+    if raw in _JSON_BACKENDS:
+        return "json"
+    raise RuntimeError(
+        f"不支持的 INGEST_JOB_BACKEND={raw!r}；可选值为 json 或 sql"
+    )
+
+
+def _sql_jobs():
+    # Lazy import keeps the historical JSON backend usable without touching the
+    # relational engine, and avoids import-order coupling during migrations.
+    from src import ingest_jobs_sql
+
+    return ingest_jobs_sql
 
 
 def _data_dir() -> Path:
@@ -76,6 +98,9 @@ def _heartbeat_file() -> Path:
 
 def write_worker_heartbeat(worker_id: str) -> None:
     """Publish a lease for readiness checks of the isolated worker."""
+    if job_backend() == "sql":
+        _sql_jobs().write_worker_heartbeat(worker_id)
+        return
     path = _heartbeat_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"worker_id": worker_id, "updated_at": time.time()}
@@ -89,6 +114,12 @@ def worker_health(max_age_seconds: float = 30.0) -> Dict[str, Any]:
     mode = execution_mode()
     if mode != "worker":
         return {"status": "not_required", "mode": mode}
+    if job_backend() == "sql":
+        try:
+            return _sql_jobs().worker_health(max_age_seconds)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("SQL 入库 worker 心跳读取失败: %s", exc)
+            return {"status": "unavailable", "mode": mode, "backend": "sql"}
     path = _heartbeat_file()
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -223,6 +254,21 @@ def _get_executor() -> ThreadPoolExecutor:
 
 
 def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> str:
+    if job_backend() == "sql":
+        sql_jobs = _sql_jobs()
+        try:
+            return sql_jobs.create_job(
+                kind,
+                label,
+                meta,
+                owner_id=_OWNER_ID,
+                max_jobs=_MAX_JOBS,
+                max_pending=_MAX_PENDING,
+                stale_seconds=_STALE_SECONDS,
+            )
+        except sql_jobs.QueueFullError as exc:
+            raise IngestQueueFullError(str(exc)) from exc
+
     job_id = uuid.uuid4().hex[:12]
     now = time.time()
     with _state_lock():
@@ -269,6 +315,8 @@ def create_job(kind: str, label: str, meta: Optional[Dict[str, Any]] = None) -> 
 
 
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
+    if job_backend() == "sql":
+        return _sql_jobs().get_job(job_id)
     state = _read_state()
     job = state.get(job_id)
     if job is not None:
@@ -280,6 +328,8 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
 
 def update_job(job_id: str, **fields: Any) -> bool:
     """Update a durable job; exported for the isolated worker process."""
+    if job_backend() == "sql":
+        return _sql_jobs().update_job(job_id, fields)
     _update(job_id, **fields)
     return get_job(job_id) is not None
 
@@ -290,6 +340,11 @@ def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
     The file lock spans read, status transition and atomic replace, so two
     independently started worker processes cannot execute the same job.
     """
+    if job_backend() == "sql":
+        return _sql_jobs().claim_next_job(
+            worker_id,
+            stale_seconds=_STALE_SECONDS,
+        )
     now = time.time()
     with _state_lock():
         state = _read_state_unlocked()
@@ -323,6 +378,8 @@ def claim_next_job(worker_id: str) -> Optional[Dict[str, Any]]:
 
 def list_jobs(limit: int = 50, status: Optional[str] = None) -> List[Dict[str, Any]]:
     """返回所有 worker 的最近任务快照，时间倒序。"""
+    if job_backend() == "sql":
+        return _sql_jobs().list_jobs(limit, status)
     capped = max(1, min(int(limit), 200))
     state = _read_state()
     jobs = [
@@ -343,6 +400,9 @@ def list_jobs(limit: int = 50, status: Optional[str] = None) -> List[Dict[str, A
 
 
 def _update(job_id: str, **fields: Any) -> None:
+    if job_backend() == "sql":
+        _sql_jobs().update_job(job_id, fields)
+        return
     now = time.time()
     with _state_lock():
         state = _read_state_unlocked()
@@ -446,6 +506,18 @@ def shutdown(wait: bool = False) -> None:
         if not fut.done():
             fut.cancel()
 
+    if job_backend() == "sql":
+        try:
+            _sql_jobs().interrupt_owner(_OWNER_ID, "服务关闭，任务中断；请重新提交")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("入库任务关闭状态写入失败: %s", exc)
+        if executor is not None:
+            try:
+                executor.shutdown(wait=wait, cancel_futures=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("入库线程池关闭失败: %s", exc)
+        return
+
     try:
         with _state_lock():
             state = _read_state_unlocked()
@@ -476,6 +548,15 @@ def shutdown(wait: bool = False) -> None:
 
 
 def stats() -> Dict[str, Any]:
+    if job_backend() == "sql":
+        result = _sql_jobs().stats()
+        try:
+            from src.monitoring.metrics import metrics_collector
+
+            metrics_collector.update_ingest_queue(result["by_status"])
+        except Exception:
+            pass
+        return result
     state = _read_state()
     statuses: Dict[str, int] = {}
     for job in state.values():
@@ -498,6 +579,10 @@ def stats() -> Dict[str, Any]:
 def _recover() -> None:
     """启动时读取共享任务表；只中断超过租约时限的遗留任务。"""
     try:
+        if job_backend() == "sql":
+            # Tables may not exist until the API lifespan runs init_db(), and a
+            # standalone worker initializes them explicitly before its loop.
+            return
         state = _read_state()
         with _JOBS_LOCK:
             _JOBS.update({job_id: dict(job) for job_id, job in state.items()})
@@ -517,6 +602,7 @@ __all__ = [
     "dispatch",
     "execution_mode",
     "get_job",
+    "job_backend",
     "list_jobs",
     "shutdown",
     "stats",

@@ -17,7 +17,17 @@
 from __future__ import annotations
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, Boolean, DateTime, Integer, Text, UniqueConstraint, Index
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
@@ -522,3 +532,43 @@ class KnowledgeGap(Base):
     __table_args__ = (
         Index("ix_gap_status_updated", "status", "updated_at"),
     )
+
+
+# ======================== 持久化入库任务 ========================
+
+class IngestJob(Base):
+    """跨进程入库任务。
+
+    生产环境使用 ``INGEST_JOB_BACKEND=sql`` 时，任务状态与业务台账落在同一个
+    关系数据库中。JSON 字段仍以文本保存，既兼容 SQLite，也避免绑定 PostgreSQL
+    专属 JSON 类型；并发领取由带状态条件的 UPDATE 保证只有一个 worker 成功。
+    """
+
+    __tablename__ = "ingest_jobs"
+
+    id = Column(String(36), primary_key=True)
+    kind = Column(String(32), nullable=False)
+    label = Column(String(512), default="", nullable=False)
+    status = Column(String(24), default="queued", nullable=False, index=True)
+    stage = Column(String(64), default="queued", nullable=False)
+    progress = Column(Float, default=0.0, nullable=False)
+    owner = Column(String(128), nullable=True)
+    meta_json = Column(Text, default="{}", nullable=False)
+    result_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(Float, nullable=False, index=True)
+    updated_at = Column(Float, nullable=False, index=True)
+
+    __table_args__ = (
+        Index("ix_ingest_jobs_status_created", "status", "created_at"),
+        Index("ix_ingest_jobs_status_updated", "status", "updated_at"),
+    )
+
+
+class IngestWorkerHeartbeat(Base):
+    """独立入库 worker 的在线租约，和任务一起支持关系数据库部署。"""
+
+    __tablename__ = "ingest_worker_heartbeats"
+
+    worker_id = Column(String(160), primary_key=True)
+    updated_at = Column(Float, nullable=False, index=True)
